@@ -1,0 +1,588 @@
+# Civil engineering
+
+Implemented partial tools are grouped in `geotechnical/` (settlement),
+`earthworks/` (fill compaction), `site_layout/` (site and IFC reviews),
+and `construction_planning/` (frame programme and temporary works).
+
+`geotechnical/geotechnical_checks.py` estimates 1-D primary consolidation settlement by
+both a single-case calculator and a multi-footing review helper. The user/model
+must provide evidence-backed soil parameters, per-layer stress increases,
+footing inputs, comparison criteria, and monitoring readings as applicable.
+Evidence references are recorded but are not independently validated.
+
+Every numeric input requires a `numeric_provenance` record. It identifies the
+source file and page/sheet/cell locator, the value and unit as reported, the
+value and unit used by the calculation, and either `none` or a description of
+the conversion. When units are unchanged, the reported and used values must
+match. The tool also checks that the recorded used value matches the actual
+calculation input and preserves these records in its report. For differing
+units, it checks the reported-to-used conversion against supported factors with
+a 0.1% relative tolerance; unsupported or incompatible units are rejected.
+Supported units include m/mm/cm/ft/in for lengths, Pa/kPa/MPa/psf/psi/ksf/ksi,
+kgf/cm^2 and bar for pressures, and dimensionless values. The conversion note
+is not parsed, and the tool does not open or verify source documents, so
+reviewers must still check the cited material and conversion note.
+
+For example, a layer's `numeric_provenance` can include:
+
+```yaml
+numeric_provenance:
+  stress_increase_kpa:
+    source_file: "geotechnical report.pdf"
+    locator: "page 31, table 5"
+    reported_value: 900
+    reported_unit: "psf"
+    used_value: 43.0923
+    used_unit: "kPa"
+    conversion: "900 psf * 0.0478803 = 43.0923 kPa"
+```
+
+For values already in the calculation units, set `reported_value` and
+`used_value` to the same value and `conversion` to `"none"`.
+
+Each layer must state a `compression_method` and cite why that method applies:
+
+- `piecewise` uses logarithmic recompression with `Cr` up to preconsolidation
+  stress, then virgin compression with `Cc`.
+- `project_virgin_after_preconsolidation` uses `Cc` from the initial stress
+  when the final stress exceeds preconsolidation stress. Use it only when the
+  cited project basis explicitly calls for that treatment.
+
+Both use the one-dimensional void-ratio/effective-stress relationship and
+report end-of-primary settlement; neither estimates when that settlement
+occurs. The output comparison is for the primary-consolidation component
+against the supplied total-settlement limit, not a check of total settlement.
+
+`calculate_footing_settlement_review` combines supplied immediate and
+calculated primary-settlement components for each required footing. It
+compares supplied footings, adjacent pairs, and monitoring point IDs against
+the expected lists and evidence supplied from project schedules. It compares
+the supplied adjacent pairs against total, differential, and optionally
+angular-distortion criteria, and summarizes rates from supplied dated
+monitoring readings (`YYYY-MM-DD`; positive settlement is downward). Missing
+or unexpected schedule entries and missing footing calculations are reported
+as `incomplete`, never treated as zero. Monitoring summaries do not determine
+whether settlement has stabilized.
+Combining immediate and primary components assumes they are distinct and use
+compatible footing and load bases; the helper cannot verify that assumption.
+Numeric provenance is required for the criteria, immediate-settlement values,
+pair spacings, monitoring readings, and layer inputs.
+
+Neither helper derives footing stress distribution or adjacency, checks the
+completeness of the source schedules or source records, assesses secondary
+compression or remaining settlement, or establishes foundation adequacy. The
+multi-footing helper only checks list completeness against the expected lists
+it receives. Even with complete inputs, the review result is `partial`, not a
+design approval or compliance clearance.
+
+## Fill compaction acceptance
+
+`calculate_fill_compaction_acceptance` compares supplied field density and
+moisture readings with criteria entered from cited project records. For each
+fill lot, provide its reference material source and Proctor method, maximum dry
+density, minimum relative compaction, explicit absolute moisture limits or the
+Proctor optimum and specified moisture offsets (in percentage points), and
+field test methods allowed by the project. Provide the areas of
+each scheduled lot/lift. When the specification states sampling frequency,
+supply its maximum area per test, minimum tests per lift, or both, with
+evidence for each; the tool calculates the required count and checks it
+against distinct locations matching the scheduled lot and lift. Repeated
+records at one location do not increase the sampling count. The tool does
+not assume a standard, threshold, moisture tolerance, or sampling frequency.
+Field and reference dry densities must use the same stated unit; the tool does
+not convert density units.
+
+Relative compaction is calculated as field dry density divided by the lot's
+maximum dry density, times 100. A field test is not compared to that lot's
+density criterion when its reported material source or Proctor reference
+method differs from the lot reference, or when density units differ. Expected
+test IDs, lot IDs, lift IDs, and each scheduled test's lot/lift/location are
+entered from cited schedules; missing, unexpected, or mismatched entries are
+reported and are not inferred. If no independent test schedule is available,
+an empty `required_tests` list reports coverage as not assessed rather than
+treating report entries as scheduled locations.
+
+The review checks only these recorded criteria. It does not assess test
+frequency if its criteria or lift areas are unavailable, lift thickness,
+required test-strip approval, acceptance of each lift before the next, subgrade
+preparation, proof-rolling, other construction hold points, authenticity of
+source records, or overall specification compliance. These prerequisites are
+not treated as passed. Even complete results do not constitute formal material
+acceptance or engineering approval.
+
+Civil site grading, drainage, and comprehensive construction-method checks
+remain unimplemented. Limited frame programme and temporary-works reviews are
+described below.
+
+## Rectangular site IFC4 generator
+
+`create_site_ifc` writes real IFC4 STEP text from a caller-supplied layout.
+It creates an IfcProject and IfcSite with metre units, rectangular extruded
+IfcBuilding solids, `DCD_Layout` identity properties, and a `DCD_Networks`
+JSON property on the site. Buildings with storeys get IfcBuildingStorey
+entities and a gross floor area calculated as footprint area times storeys.
+For `height_m: 0`, a 0.3 m solid is extruded below grade with its top at zero.
+This tool follows the DCBim site task's documented IFC convention; it does not
+modify the provided template or consume an approval document automatically.
+
+Supply a YAML file such as this **synthetic, incomplete layout**:
+
+```yaml
+project_name: "Synthetic site"
+site_name: "SITE"
+buildings:
+  - id: "HALL"
+    type: "data_hall"
+    phase: 1
+    footprint: {x_min: 0, y_min: 0, x_max: 60, y_max: 75}
+    height_m: 9
+    storeys: 2
+  - id: "BASIN"
+    type: "stormwater_retention"
+    phase: 1
+    footprint: {x_min: 70, y_min: 0, x_max: 80, y_max: 10}
+    height_m: 0
+    storeys: 0
+networks:
+  - id: "ROAD"
+    type: "road"
+    phase: 1
+    width_m: 6
+    geom: [[30, -10], [30, 0]]
+  - id: "MV"
+    type: "mv_power"
+    phase: 1
+    geom: [[60, 20], [70, 20]]
+graph:
+  nodes: ["HALL", "BASIN", "GRID"]
+  edges:
+    - {u: "GRID", v: "HALL", type: "utility_feed", via: "MV"}
+```
+
+Invoke the harness tool `create_site_ifc` with `input_path` and `output_path`;
+the output is an IFC file, not a JSON report. Coordinates are local metres;
+footprints must be axis-aligned rectangles with strictly increasing minimum
+and maximum coordinates. Building IDs are unique, phases are 1 or 2, and
+storeys are explicit integers; use zero for an unstoreyed use. Storey
+elevations are evenly spaced from zero. Networks require unique IDs, phase,
+type and at least two distinct consecutive 2D points. Roads require a positive
+width. Graph nodes must include every building ID; typed power edges require
+a `via` referencing an MV line. Optional vehicle-access `via` references a
+road. Identity strings are trimmed before writing.
+
+The generator checks basic input structure, not the completeness or
+correctness of the site program. It does **not** solve placement, validate
+IFC against every external schema or task gate, check plot boundaries,
+wetlands, road widths and connectivity, clearances, noise, phase independence,
+floor-to-floor limits, cost caps, or structural adequacy. It does not infer
+storey requirements, load criteria, terrain, roads, utility connections, or
+compliance; provide and independently verify all of them. A generated file is
+not a feasible design or a benchmark result. For independent local checking,
+parse and tessellate the output with a compatible IFC4 library.
+
+## Partial phased site review
+
+`check_site_layout` accepts a `layout` mapping identical to the input of
+`create_site_ifc`, plus independently transcribed `criteria`. Run the check
+on the *same layout* used to generate the model. It does not read the IFC
+file, so changes to the IFC or the YAML after checking require another review.
+
+The following is a complete **synthetic** input, not a real site design:
+
+```yaml
+layout:
+  project_name: "Synthetic site"
+  site_name: "SITE"
+  buildings:
+    - id: "HALL"
+      type: "data_hall"
+      phase: 1
+      footprint: {x_min: 10, y_min: 10, x_max: 20, y_max: 20}
+      height_m: 2
+      storeys: 1
+    - id: "BERM"
+      type: "berm"
+      phase: 2
+      footprint: {x_min: 50, y_min: 10, x_max: 60, y_max: 20}
+      height_m: 5
+      storeys: 0
+  networks:
+    - {id: "ROAD", type: "road", phase: 1, width_m: 4, geom: [[40, 0], [40, 20]]}
+    - {id: "MV", type: "mv_power", phase: 1, geom: [[0, 15], [100, 15]]}
+  graph:
+    nodes: ["HALL", "BERM"]
+    edges: []
+criteria:
+  evidence: "synthetic survey and approval conditions"
+  parcel: [[0, 0], [200, 0], [200, 100], [0, 100]]
+  setback_m: 10
+  setback_exempt_types: ["berm"]
+  wetlands_complete: true
+  wetlands:
+    - id: "W"
+      polygon: [[70, 10], [80, 10], [80, 20], [70, 20]]
+      building_buffer_m: 8
+      road_buffer_m: 0
+      evidence: "synthetic wetland"
+  expected_buildings_by_phase:
+    "1": ["HALL"]
+    "2": ["HALL", "BERM"]
+  noise:
+    inventory_complete: true
+    evidence: "synthetic source and receptor inventory"
+    barrier_building_ids: ["BERM"]
+    barrier_attenuation_db: 10
+    sources:
+      - {building_id: "HALL", sound_power_db: 100, source_height_m: 2, evidence: "synthetic source"}
+    receptors:
+      - {id: "R", point: [115, 15], height_m: 2, limit_db: 45, evidence: "synthetic limit"}
+```
+
+Invoke `check_site_layout` with `input_path` and `output_path`; its report is
+JSON and always has status `partial`. The check:
+
+- Tests that each active rectangular footprint is within the parcel and,
+  unless its type is exempt, at least the supplied setback from its boundary.
+- Compares each active footprint to each supplied wetland, including the
+  supplied building buffer. For roads it compares the centerline distance
+  with half the width plus the supplied road buffer. This uses a conservative
+  round-ended corridor; a road touching the limit is reported as failing.
+- Checks Phase 1 alone and Phase 1 plus Phase 2 against the respective
+  expected building IDs, and flags MV centerlines crossing the interior of a
+  building from a different phase. It does not verify that those expected
+  inventories come from the program.
+- Computes point-source noise at each supplied receptor using 3D distance,
+  `Lw - 20 log10(d) - 11`, and energetic summation. A listed, active
+  rectangular barrier receives the supplied insertion loss only when the
+  3D ray passes through its interior below its top; multiple blockers do not
+  multiply the loss. Sources use their footprint centroids and explicit
+  source heights. Select eligible barriers, source/receptor heights, sound
+  powers and limits from the applicable project basis, not this example.
+  Tangency does not earn barrier credit.
+
+`wetlands_complete` and `noise.inventory_complete` are caller assertions,
+not independent source verification. Missing or incomplete noise inventory
+produces an inconclusive noise comparison; an empty active source inventory
+also produces an inconclusive result. Incomplete wetland inventory is
+reported separately. Input polygons must be valid, simple and hole-free.
+Coordinates are local metres, within 10,000,000 m of the origin.
+
+These are **not all site-feasibility checks**. In particular, the tool does
+not verify IFC extraction or graph correctness, road/network connectivity and
+access, phase power sufficiency, program areas and height, fire separation,
+building collisions, retention sizing, visual screening, road parcel limits,
+cost caps, or the authenticity and completeness of source data. Review those
+separately. The following tools provide additional limited checks.
+
+## Phased network and design review
+
+`check_site_design` takes the same `layout` used by `create_site_ifc` and an
+independently documented `criteria` mapping. Invoke it with `input_path` and
+`output_path`; it writes a partial JSON report. All distances are metres,
+areas square metres, and phase 2 includes all phase 1 elements.
+
+This complete example is **synthetic**, not a site design or code criterion:
+
+```yaml
+layout:
+  project_name: "Synthetic"
+  site_name: "SITE"
+  buildings:
+    - {id: "HALL", type: "data_hall", phase: 1, footprint: {x_min: 10, y_min: 10, x_max: 20, y_max: 20}, height_m: 2, storeys: 0}
+    - {id: "SUB", type: "substation", phase: 1, footprint: {x_min: 40, y_min: 10, x_max: 50, y_max: 20}, height_m: 2, storeys: 0}
+    - {id: "GEN", type: "generator_yard", phase: 1, footprint: {x_min: 70, y_min: 10, x_max: 80, y_max: 20}, height_m: 2, storeys: 0}
+    - {id: "RET", type: "stormwater_retention", phase: 1, footprint: {x_min: 80, y_min: 40, x_max: 90, y_max: 50}, height_m: 0, storeys: 0}
+  networks:
+    - {id: "ROAD", type: "road", phase: 1, width_m: 4, geom: [[0, 0], [80, 0]]}
+    - {id: "GRIDLINE", type: "mv_power", phase: 1, geom: [[0, 15], [40, 15]]}
+    - {id: "FEED", type: "mv_power", phase: 1, geom: [[40, 15], [20, 15]]}
+  graph:
+    nodes: ["HALL", "SUB", "GEN", "RET", "GRID"]
+    edges:
+      - {u: "GRID", v: "SUB", type: "utility_feed", via: "GRIDLINE"}
+      - {u: "SUB", v: "HALL", type: "power_feed", via: "FEED"}
+criteria:
+  evidence: "synthetic criteria"
+  inventory_complete: true
+  connectivity:
+    entrance: [0, 0]
+    utility_entry: [0, 15]
+    utility_node_id: "GRID"
+    substation_id: "SUB"
+    join_tolerance_m: 2
+    entrance_tolerance_m: 1
+    utility_tolerance_m: 1
+    building_connection_tolerance_m: 1
+    road_access_limit_m: 8
+    minimum_road_width_m: 4
+    road_building_ids: ["HALL", "SUB", "GEN"]
+    powered_building_ids: ["HALL"]
+    evidence: "synthetic connectivity criteria"
+  separation:
+    hazard_building_ids: ["GEN"]
+    occupied_building_ids: ["HALL", "SUB"]
+    minimum_m: 25
+    evidence: "synthetic separation criteria"
+  retention:
+    roof_building_ids: ["HALL", "SUB", "GEN"]
+    retention_building_ids: ["RET"]
+    required_fraction: 0.1
+    evidence: "synthetic stormwater criteria"
+  cost:
+    mv_weight: 1
+    road_weight: 0.3
+    phase_caps: {"1": 84, "2": 200}
+    evidence: "synthetic quantity caps"
+  sightlines:
+    - id: "VIEW-1"
+      target_building_id: "GEN"
+      target_point: [75, 15]
+      target_height_m: 1
+      viewer_point: [100, 15]
+      viewer_height_m: 1.7
+      barrier_building_ids: []
+      evidence: "synthetic viewpoint"
+```
+
+The checker finds road and MV components using the supplied join tolerance.
+It starts from one line at each supplied entry point and reports disconnected
+segments; independent frontage stubs are not automatically treated as
+connected. Lines with endpoints at the substation within the supplied
+connection tolerance may join through its common bus. Road access is measured
+from each specified building footprint to connected roads meeting the
+specified minimum width, using flat-ended, mitre-joined road buffers.
+
+For each supplied powered building it checks that line endpoints reach the
+building and the active substation from the utility-connected component.
+The utility-feed and power-feed graph edges pass only if their referenced
+`via` line is active, connected, and directly reaches both relevant endpoints.
+If the referenced line is connected but would require additional segments to
+realize the edge, that graph check is **inconclusive**; a missing or disconnected
+edge is reported separately. This does not prove routing capacity, road
+constructibility, approved frontage, or absence of additional entrances.
+
+The separation review measures minimum footprint-to-footprint distance for
+the supplied hazard and occupied-building lists. Retention compares the union
+of supplied basin footprints with the required fraction of the geometric union
+of supplied roofs and road buffers. Overlap between a basin and impervious
+area fails the comparison. This is an area check, not a hydraulic design; the
+area calculation may differ from a project rule that counts roads differently.
+Cost is the supplied weighted sum of drawn road and MV lengths, including
+overlaps, compared against the respective cumulative phase caps.
+
+Sightlines are individual caller-specified 3D points on a target footprint,
+with target and viewer heights and candidate barrier IDs. The report indicates
+whether each line crosses an active rectangular barrier below its top.
+Blocked sample points **do not prove** an entire yard is screened; the
+full-screening comparison remains inconclusive. Use a separate full-extent
+visibility analysis. Empty lists for hazard/occupied IDs or sightlines mean
+no checks of those items, not evidence that they are unnecessary.
+
+`inventory_complete` is a caller assertion. When false, comparisons are
+inconclusive; completeness and the source of every condition still need
+independent verification. The checker does not verify the IFC, site program,
+flooding, environmental constraints, all fire/access rules, terrain, or
+overall phase independence.
+
+## Comparing the delivered IFC to its layout
+
+`check_site_ifc` reads an actual IFC file using IfcOpenShell, validates its
+IFC schema, tessellates buildings in world coordinates, and compares selected
+project/site structure, metre units, footprint, height, volume, storeys,
+identity properties and embedded network JSON with the supplied generator
+layout. It reports the IFC SHA-256 so the reviewed file can be identified.
+The tool requires `ifc_path` and `layout` in its input YAML:
+
+```yaml
+ifc_path: "/filesystem/project/submission/model.ifc"
+layout:
+  project_name: "Synthetic"
+  site_name: "SITE"
+  buildings:
+    - id: "HALL"
+      type: "data_hall"
+      phase: 1
+      footprint: {x_min: 10, y_min: 10, x_max: 20, y_max: 20}
+      height_m: 8
+      storeys: 2
+  networks: []
+  graph: {nodes: ["HALL"], edges: []}
+```
+
+Invoke with `input_path` and `output_path`; the output is a partial JSON
+report. A passing comparison means only that the selected IFC content
+matches this supplied layout, not that the layout is correct or feasible.
+It does not replace the site's engineering checks or guarantee every external
+IFC/benchmark semantic gate. Rerun it after any model or layout change.
+
+## Frame-extension programme review
+
+`check_frame_programme` compares a proposed programme with explicitly selected
+issued CSV records, a parameter schedule and temporary-works reshoring
+decisions. It is built for the documented seven-activity concrete-frame
+zone-lift format; it does not generate a construction programme or approve
+temporary works. Invoke it with `input_path` and `output_path`; it reads this
+YAML and writes a partial JSON report:
+
+```yaml
+evidence: "Identify the issued documents, revisions and candidate programme"
+activity_list_path: "/filesystem/project/programme/activity_list.csv"
+zone_work_schedule_path: "/filesystem/project/programme/zone_work_schedule.csv"
+zone_schedule_path: "/filesystem/project/model/zone_schedule.csv"
+mix_schedule_path: "/filesystem/project/catalogue/concrete_mix_schedule.csv"
+parameter_path: "/filesystem/project/rules/TWP-09_parameters.csv"
+programme_path: "/filesystem/project/output/construction_sequence.csv"
+temporary_works_path: "/filesystem/project/output/temporary_works.json"
+```
+
+These are illustrative paths; use paths to the actual in-force documents.
+The activity and zone schedules, mix and parameter schedules must have their
+issued headers. The candidate programme must contain the columns in the task
+instruction, including `activity_id`, dates, durations, predecessors,
+crane hours, crew and workspace volume. The temporary-works JSON must have
+`zone_lifts` keyed by zone-lift ID; each present entry needs `reshore.required`
+(`yes`/`no`), and when `yes`, `install_day` and `remove_day`. Day values are
+non-negative whole days, intervals are `[start_day, finish_day)`, and
+predecessors are semicolon-separated.
+
+The checker:
+
+- Reports missing and unexpected activities, mismatched issued duration,
+  crane hours, zone, level, type and omitted issued predecessors. It tests
+  issued and additional declared dependencies and rejects cyclic issued
+  logic.
+- Checks each zone-lift's strike age against its mix's early-strike age when
+  reshored, or full-strength age otherwise, and checks the declared reshore
+  installation and removal window.
+- Reports overlapping activity spans for separate lifts in the same zone.
+  For each day it totals issued crane hours divided evenly over issued
+  duration, running activities as gangs, original shoring, scaffold face,
+  laydown and shored stair cores, and compares them to the selected parameter
+  values. Reshores use the specified fraction of zone area.
+- Reports the latest activity finish and a conservative completion comparison
+  that also includes declared reshore removal. It records source paths and
+  SHA-256 digests.
+
+For these partial checks, original shoring runs from shoring start through
+strike finish; scaffold runs from erection start through scaffold-strike
+finish; laydown runs from shoring start through pour finish; and reshoring
+runs from declared installation through removal. Original shoring and
+reshoring are both counted if these intervals overlap. Concrete age is
+measured from pour finish to strike start. A stair-core zone counts as shored
+while either original shores or reshores remain, once per zone. These conservative conventions
+may differ from another programme's accounting; verify them against the
+governing project documents. A programme's working-day numbering is not by
+itself evidence of actual elapsed concrete curing time.
+
+Missing work is **not** silently treated as passing or simulated at a
+peak day: incomplete or inconsistent activity, temporary-works or dependency
+inputs make the daily resource and completion comparisons `inconclusive`.
+The report does not verify candidate workspace volumes, the occupancy report,
+shoring and scaffold capacities or geometry, bracing, crane capacity and
+clearances, protective decks, regulatory citations, site conditions,
+qualifications, or full safety compliance. It does not open or validate
+the evidence cited by the caller. Independent engineering and construction
+reviews remain essential.
+
+## Frame-extension candidate schedule
+
+`generate_frame_schedule` proposes a programme and occupancy report from the
+issued activity, zone, mix and parameter schedules and an existing
+temporary-works JSON. Invoke it with `input_path` and `output_path`, using the
+same YAML as `check_frame_programme` above **without** `programme_path`. Each
+issued zone-lift must have an entry in the supplied temporary works with
+`scaffold.base_width_ft` and `reshore.required` (`yes` or `no`); select and
+independently review these inputs before relying on the result. The activity
+schedule must also contain `crew_type`; the zone work schedule must include
+`scaffold_height_ft` and `clear_height_ft`.
+
+The JSON output contains `programme_csv` and `occupancy_report_csv` as CSV
+text, `temporary_works_with_reshore_dates`, and the partial
+`programme_review`. It does not write or overwrite the candidate's source
+files. Copy the CSV text and revised temporary works to the required files
+only after review. The output records hashes of the original input sources;
+the programme review hashes the generated schedule and revised temporary
+works. Crew values identify types, not actual gang assignments.
+
+The bounded greedy search tries up to 32 deterministic zone orderings,
+reserving entire zone-lift intervals against the same daily resource and
+age conventions used by `check_frame_programme`. It requires all work to
+fit within the stated deadline, including reshore removal. It adds conservative
+internal activity ordering and computes workspace volume using the selected
+scaffold width and issued geometry. A failed search is an explicit error,
+not proof that no feasible schedule exists. A successful result is
+`candidate_not_approved`: the check covers only selected scheduling
+constraints. The occupancy report records the first activity start through
+the last activity finish and original shoring start through strike finish;
+it does not include reshoring in those shored-day columns. Verify those
+conventions against the project requirements.
+
+The generator does not select or verify the temporary-works design, establish
+real elapsed curing time from working-day numbers, assign actual crews, check
+workspace clashes outside the simplified zone rule, or generate the stability
+check, constraint register, method note or final ZIP. It does not establish
+safety or compliance. Where the public task's schedule data are reproduced,
+carry the required LivingBIM Dataset attribution and CC BY 4.0 conditions.
+
+## Frame-extension temporary-works review
+
+`check_frame_temporary` reads an explicitly proposed `temporary_works.json`
+and the selected project CSV records. Invoke it with `input_path` and
+`output_path`; it writes a partial JSON report. Example input (paths are
+illustrative, not a design):
+
+```yaml
+evidence: "Identify the issued documents, revisions and candidate design"
+occupation_inventory_complete: true
+zone_work_schedule_path: "/filesystem/project/programme/zone_work_schedule.csv"
+zone_schedule_path: "/filesystem/project/model/zone_schedule.csv"
+slab_schedule_path: "/filesystem/project/model/slab_schedule.csv"
+storey_schedule_path: "/filesystem/project/model/storey_schedule.csv"
+occupation_path: "/filesystem/project/site/existing_occupation.csv"
+shoring_catalogue_path: "/filesystem/project/catalogue/shoring_catalogue.csv"
+shoring_grid_path: "/filesystem/project/catalogue/shoring_grid_options.csv"
+scaffold_catalogue_path: "/filesystem/project/catalogue/scaffold_catalogue.csv"
+scaffold_components_path: "/filesystem/project/catalogue/scaffold_components.csv"
+scaffold_duty_path: "/filesystem/project/catalogue/scaffold_duty_classes.csv"
+parameter_path: "/filesystem/project/rules/TWP-09_parameters.csv"
+crane_chart_path: "/filesystem/project/site/crane_chart.csv"
+crane_positions_path: "/filesystem/project/site/crane_standing_positions.csv"
+temporary_works_path: "/filesystem/project/output/temporary_works.json"
+```
+
+Set `occupation_inventory_complete` to true only after verifying that an
+absent entry means the space is not occupied. Otherwise, load and duty
+comparisons for absent entries are inconclusive. The JSON uses the exact
+lowercase field names in the task's temporary-works schema, with `zone_lifts`
+keyed by ID. Every proposed zone needs the shoring, scaffold, bracing and crane
+fields used in the task schema; `front_edge_guardrail` and `mudsill` must be
+`yes` or `no`. Missing zone-lifts are reported as inconclusive. The checker
+does not validate the designer, drawing reference, reshoring, access or fall
+protection fields. Source schedules must use their issued headers; numeric
+inputs must be finite and non-negative, and selected geometry coordinates
+must also be non-negative.
+
+For each supplied zone-lift the report compares the calculated shore load,
+post rating, required extension and grid; a post count based only on plan
+area; and lateral demand against the sum of the selected brace capacities.
+It compares selected scaffold dimensions, component counts, per-bay plank
+capacity and duty load, a simplified tie arrangement, front gap, guardrail
+height, and the **caller-declared** bearing pressure. The guardrail count
+assumes a continuous outside run, two ends and, when declared, a front run;
+actual coverage must be verified separately. It interpolates the supplied
+crane chart at the distance from the position to the zone centroid and
+compares the declared Option 3 distances to the supplied parameter. A radius
+outside the chart, another encroachment option, or an adjacent diaphragm
+produces an inconclusive relevant comparison. Source paths and SHA-256
+digests are recorded.
+
+These are arithmetic comparisons, not a temporary-works design, code
+compliance review or approval to construct. They do not verify source
+authenticity or applicability, actual shore arrangement, supporting structure,
+brace load paths and connections, scaffold self-weight and leg capacity, tie
+anchorage or real tie placement, plank span and end bearing, guardrail
+coverage, access, fall protection, actual bearing pressure, crane load
+envelope, line voltage or actual clearance. Verify all of these and the
+complete design independently with qualified professionals. When reproducing
+the public task's design-schedule data, carry its required LivingBIM Dataset
+attribution, DOI 10.5281/zenodo.17934615, CC BY 4.0.

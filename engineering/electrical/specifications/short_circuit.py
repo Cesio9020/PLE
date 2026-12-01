@@ -1,0 +1,157 @@
+"""Radial three-phase bolted-fault calculation using explicit complex impedances."""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+from engineering.common.validation import InputError, check_keys, mapping, number, sequence, text
+
+
+def _impedance(magnitude: float, xr: float) -> complex:
+    resistance = magnitude / math.hypot(1, xr)
+    return complex(resistance, resistance * xr)
+
+
+def _positive_integer(value: object, label: str) -> int:
+    if type(value) is not int or value <= 0:
+        raise InputError(f"{label} must be a positive integer")
+    return value
+
+
+def calculate_short_circuit(data: object) -> dict[str, Any]:
+    data = mapping(data, "input")
+    keys = {"basis_evidence", "source", "buses"}
+    check_keys(data, keys, keys, "input")
+    basis = text(data["basis_evidence"], "basis_evidence")
+    source = mapping(data["source"], "source")
+    source_keys = {"voltage_v", "fault_mva", "x_r", "evidence"}
+    check_keys(source, source_keys, source_keys, "source")
+    source_voltage = number(source["voltage_v"], "source.voltage_v")
+    mva = number(source["fault_mva"], "source.fault_mva")
+    source_xr = number(source["x_r"], "source.x_r", allow_zero=True)
+    source_evidence = text(source["evidence"], "source.evidence")
+    source_z = _impedance(source_voltage ** 2 / (mva * 1_000_000), source_xr)
+
+    nodes: dict[str, dict[str, Any]] = {}
+    for index, raw in enumerate(sequence(data["buses"], "buses")):
+        label = f"buses[{index}]"
+        row = mapping(raw, label)
+        fields = {"id", "upstream", "voltage_v", "elements", "motor_fla_a",
+                  "minimum_rating_ka", "standard_ratings_ka", "evidence"}
+        check_keys(row, fields, fields, label)
+        ident = text(row["id"], f"{label}.id")
+        if ident in nodes:
+            raise InputError(f"duplicate bus {ident}")
+        upstream = row["upstream"]
+        if upstream is not None:
+            upstream = text(upstream, f"{label}.upstream")
+        ratings = [number(value, f"{label}.standard_ratings_ka")
+                   for value in sequence(row["standard_ratings_ka"], f"{label}.standard_ratings_ka")]
+        if not ratings or ratings != sorted(set(ratings)):
+            raise InputError(f"{label}.standard_ratings_ka must be strictly increasing")
+        nodes[ident] = {
+            "upstream": upstream,
+            "voltage_v": number(row["voltage_v"], f"{label}.voltage_v"),
+            "motor_fla_a": number(row["motor_fla_a"], f"{label}.motor_fla_a", allow_zero=True),
+            "minimum_rating_ka": number(row["minimum_rating_ka"], f"{label}.minimum_rating_ka", allow_zero=True),
+            "standard_ratings_ka": ratings,
+            "evidence": text(row["evidence"], f"{label}.evidence"),
+            "elements": sequence(row["elements"], f"{label}.elements"),
+        }
+    if not nodes:
+        raise InputError("buses must not be empty")
+    resolved: dict[str, tuple[float, complex, list[dict[str, Any]]]] = {}
+    visiting: set[str] = set()
+
+    def resolve(ident: str) -> tuple[float, complex, list[dict[str, Any]]]:
+        if ident in resolved:
+            return resolved[ident]
+        if ident in visiting:
+            raise InputError(f"cycle at bus {ident}")
+        if ident not in nodes:
+            raise InputError(f"unknown upstream bus {ident}")
+        visiting.add(ident)
+        node = nodes[ident]
+        voltage, z, _ = resolve(node["upstream"]) if node["upstream"] else (source_voltage, source_z, [])
+        components = []
+        for index, raw in enumerate(node["elements"]):
+            label = f"bus {ident}.elements[{index}]"
+            element = mapping(raw, label)
+            kind = text(element.get("kind"), f"{label}.kind")
+            if kind == "transformer":
+                fields = {"kind", "primary_v", "secondary_v", "kva", "impedance_pct", "x_r", "evidence"}
+                check_keys(element, fields, fields, label)
+                primary = number(element["primary_v"], f"{label}.primary_v")
+                secondary = number(element["secondary_v"], f"{label}.secondary_v")
+                if not math.isclose(primary, voltage, rel_tol=1e-9):
+                    raise InputError(f"{label}: primary voltage does not match upstream voltage")
+                kva = number(element["kva"], f"{label}.kva")
+                percent = number(element["impedance_pct"], f"{label}.impedance_pct")
+                xr = number(element["x_r"], f"{label}.x_r", allow_zero=True)
+                z = z * (secondary / primary) ** 2
+                component = _impedance((percent / 100) * secondary ** 2 / (kva * 1000), xr)
+                voltage = secondary
+            elif kind == "cable":
+                fields = {"kind", "length_ft", "sets", "r_ohm_per_1000ft", "x_ohm_per_1000ft", "evidence"}
+                check_keys(element, fields, fields, label)
+                length = number(element["length_ft"], f"{label}.length_ft", allow_zero=True)
+                sets = _positive_integer(element["sets"], f"{label}.sets")
+                resistance = number(element["r_ohm_per_1000ft"], f"{label}.r_ohm_per_1000ft", allow_zero=True)
+                reactance = number(element["x_ohm_per_1000ft"], f"{label}.x_ohm_per_1000ft", allow_zero=True)
+                component = complex(resistance, reactance) * length / (1000 * sets)
+            else:
+                raise InputError(f"{label}: unsupported component {kind!r}")
+            z += component
+            if not all(math.isfinite(value) for value in (z.real, z.imag)) or abs(z) == 0:
+                raise InputError(f"{label}: impedance exceeds the supported numeric range")
+            components.append({"kind": kind, "voltage_v": voltage, "r_ohm": component.real,
+                               "x_ohm": component.imag, "evidence": text(element["evidence"], f"{label}.evidence")})
+        if not math.isclose(voltage, node["voltage_v"], rel_tol=1e-9):
+            raise InputError(f"bus {ident}: final component voltage differs from bus voltage")
+        visiting.remove(ident)
+        resolved[ident] = (voltage, z, components)
+        return resolved[ident]
+
+    for ident in nodes:
+        resolve(ident)
+    results = []
+    issues = []
+    for ident, node in nodes.items():
+        voltage, z, components = resolved[ident]
+        motor_fla = 0.0
+        motor_buses = []
+        if math.isclose(voltage, 480.0, rel_tol=1e-9):
+            for candidate, candidate_node in nodes.items():
+                if not math.isclose(candidate_node["voltage_v"], voltage, rel_tol=1e-9):
+                    continue
+                current = candidate
+                while current is not None and math.isclose(nodes[current]["voltage_v"], voltage, rel_tol=1e-9):
+                    if current == ident:
+                        motor_fla += candidate_node["motor_fla_a"]
+                        if candidate_node["motor_fla_a"]:
+                            motor_buses.append(candidate)
+                        break
+                    current = nodes[current]["upstream"]
+        elif node["motor_fla_a"]:
+            raise InputError(f"bus {ident}: the SCB-01 motor rule supports motor contributions only at 480 V")
+        utility_ka = voltage / (math.sqrt(3) * abs(z) * 1000)
+        motor_ka = 4 * motor_fla / 1000
+        total = utility_ka + motor_ka
+        rating = next((value for value in node["standard_ratings_ka"]
+                       if value >= total and value >= node["minimum_rating_ka"]), None)
+        if rating is None:
+            issues.append(f"{ident}: no supplied standard rating meets the calculated current and minimum")
+        results.append({"bus": ident, "upstream": node["upstream"], "voltage_v": voltage,
+                        "equivalent_r_ohm": z.real, "equivalent_x_ohm": z.imag,
+                        "utility_fault_ka": utility_ka, "motor_contribution_ka": motor_ka,
+                        "motor_buses": motor_buses, "available_fault_ka": total,
+                        "specified_rating_ka": rating, "elements": components, "evidence": node["evidence"]})
+    return {"status": "partial", "basis_evidence": basis,
+            "source": {"voltage_v": source_voltage, "fault_mva": mva, "x_r": source_xr,
+                       "r_ohm": source_z.real, "x_ohm": source_z.imag, "evidence": source_evidence},
+            "buses": results, "issues": issues,
+            "limitations": "Three-phase bolted faults in a supplied radial network only. Applies the SCB-01 "
+            "4x 480 V motor rule and neglects generator and 208 V motor contribution. Does not verify network "
+            "topology, cable selection, motor inventory, utility revision, ratings, protection coordination, "
+            "asymmetrical duties or engineering compliance."}

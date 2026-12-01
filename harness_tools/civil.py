@@ -1,0 +1,332 @@
+"""Tool schemas and dispatch for civil."""
+
+from __future__ import annotations
+
+import json
+import posixpath
+from typing import Any, Callable
+
+import yaml
+from engineering.common.validation import InputError
+from harness_tools.definition import tool
+from engineering.civil.earthworks.earthwork_checks import (
+    calculate_fill_compaction_acceptance,
+)
+from engineering.civil.geotechnical.geotechnical_checks import (
+    calculate_footing_settlement_review,
+    calculate_primary_consolidation,
+)
+from engineering.civil.site_layout.site_ifc import create_site_ifc
+
+TOOLS = [
+    tool(
+        "generate_frame_schedule",
+        "Generate a candidate frame programme from issued CSVs and caller-supplied "
+        "scaffold widths and reshoring choices. Writes a JSON report containing "
+        "programme and occupancy CSV text and temporary works with proposed reshore dates. "
+        "Greedy and partial; not construction approval. See engineering/civil/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to source-selection YAML."},
+        output_path={"type": "string", "description": "Path for candidate JSON report."},
+    ),
+    tool(
+        "check_frame_temporary",
+        "Compare selected proposed frame shoring, scaffold, bracing and crane "
+        "values with explicitly selected project schedules, parameters and "
+        "catalogues. Partial only, not a design or safety approval. "
+        "See engineering/civil/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to source-selection YAML."},
+        output_path={"type": "string", "description": "Path for JSON report."},
+    ),
+    tool(
+        "check_frame_programme",
+        "Review a proposed concrete frame programme against explicitly selected "
+        "activity, zone, mix and parameter CSVs and temporary-works JSON. Checks "
+        "activity coverage, logic, strike ages and selected daily resource limits. "
+        "Does not approve construction or temporary works. See engineering/civil/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to source-selection YAML."},
+        output_path={"type": "string", "description": "Path for JSON report."},
+    ),
+    tool(
+        "check_site_ifc",
+        "Parse and tessellate an IFC4 file and compare selected geometry, "
+        "properties, storeys and network data with a supplied site layout. "
+        "Does not verify site feasibility. See engineering/civil/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to YAML with layout and ifc_path."},
+        output_path={"type": "string", "description": "Path for JSON report."},
+    ),
+    tool(
+        "check_site_design",
+        "Check supplied phased site layout for selected road and MV connections, "
+        "hazard separations, retention area, cost caps and sampled visual sightlines. "
+        "Does not read IFC or establish overall feasibility. See engineering/civil/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to site design review YAML."},
+        output_path={"type": "string", "description": "Path for JSON report."},
+    ),
+    tool(
+        "check_site_layout",
+        "Check supplied rectangular site-layout inputs against explicit parcel "
+        "setbacks, wetland buffers, point-source noise, phase inventories and "
+        "cross-phase MV footprint conflicts. Read engineering/civil/README.md. "
+        "Does not read IFC or establish overall feasibility.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to site review YAML."},
+        output_path={"type": "string", "description": "Path for JSON report."},
+    ),
+    tool(
+        "create_site_ifc",
+        "Create an IFC4 site with supplied rectangular building solids, storeys, "
+        "and DCD network JSON. Read engineering/civil/README.md for the input "
+        "schema and limitations. Does not verify site feasibility.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to site layout YAML."},
+        output_path={"type": "string", "description": "Path for the IFC4 file."},
+    ),
+    tool(
+        "check_clay_settlement",
+        "Calculate only 1-D primary consolidation settlement for layered clay. "
+        "Read YAML with settlement_limit_mm, settlement_limit_evidence, "
+        "numeric_provenance, and a "
+        "non-empty layers list. Each layer requires id, thickness_m, "
+        "compression_method, compression_method_evidence, "
+        "initial_void_ratio, compression_index, recompression_index, "
+        "initial_effective_stress_kpa, preconsolidation_stress_kpa, "
+        "stress_increase_kpa, evidence, and numeric_provenance. The "
+        "numeric_provenance mapping must contain one record for each numeric "
+        "field in its object. Each record requires source_file, locator, "
+        "reported_value, reported_unit, used_value, used_unit, and conversion. "
+        "For unchanged units, reported_value and used_value must match and "
+        "conversion must be 'none'; for converted values, record the "
+        "conversion. Supported length, pressure, and dimensionless units are "
+        "checked numerically with a 0.1% relative tolerance; unsupported or "
+        "incompatible units are rejected. The checker verifies that "
+        "used_value matches the calculation input but does not open the cited "
+        "source file or parse the conversion note. compression_method must be "
+        "'piecewise' or 'project_virgin_after_preconsolidation'; select the "
+        "method from the cited project basis. The latter uses Cc from initial "
+        "stress when final stress exceeds preconsolidation stress. Stress "
+        "increases must be verified from project analysis; this tool does not "
+        "derive them. Writes a JSON report whose status is always partial; "
+        "the primary component comparison is not a total-settlement pass.",
+        ["input_path", "output_path"],
+        input_path={
+            "type": "string",
+            "description": "Task-container path to verified settlement YAML.",
+        },
+        output_path={
+            "type": "string",
+            "description": "Task-container path for the JSON report.",
+        },
+    ),
+    tool(
+        "check_footing_settlement_review",
+        "Compare supplied immediate and primary settlement components for "
+        "multiple footings, supplied adjacent pairs, and monitoring readings. "
+        "Read YAML requiring footing_schedule_evidence, required_footing_ids, "
+        "adjacency_schedule_evidence, required_adjacent_pairs, "
+        "total_settlement_limit_mm and evidence, "
+        "differential_settlement_limit_mm and evidence, numeric_provenance, "
+        "footings, "
+        "adjacent_pairs, monitoring_schedule_evidence, "
+        "required_monitoring_point_ids, and monitoring_points. "
+        "numeric_provenance maps each top-level numeric criterion to a "
+        "provenance record. Footing immediate settlement values, pair "
+        "spacings, every monitoring reading, and each layer numeric field "
+        "also require numeric_provenance. Each record requires source_file, "
+        "locator, reported_value, reported_unit, used_value, used_unit, and "
+        "conversion. Supported length, pressure, and dimensionless units are "
+        "checked numerically with a 0.1% relative tolerance; unsupported or "
+        "incompatible units are rejected. The checker verifies that "
+        "used_value matches the calculation input but does not open the cited "
+        "source file or parse the conversion note. "
+        "required_adjacent_pairs contains footing_a/footing_b pairs from the "
+        "cited adjacency schedule. The required monitoring IDs come from the "
+        "cited monitoring schedule; missing or unexpected entries make the "
+        "report incomplete. Each footing requires id and "
+        "evidence; layers and immediate_settlement_mm with its evidence are "
+        "needed to compute its total. Combine immediate and primary values "
+        "only when they are distinct components on compatible footing and "
+        "load bases. Each layer uses the same explicit "
+        "compression_method and evidence fields as check_clay_settlement. "
+        "Pairs require footing_a, footing_b, spacing_m, and evidence. "
+        "Monitoring points require id, footing_id, evidence, and dated "
+        "readings with date in YYYY-MM-DD format and positive-downward "
+        "cumulative_downward_settlement_mm. Missing calculations are reported "
+        "as incomplete, never zero. Monitoring rates are not a stability "
+        "judgment; this tool never clears the foundation.",
+        ["input_path", "output_path"],
+        input_path={
+            "type": "string",
+            "description": "Task-container path to verified footing-review YAML.",
+        },
+        output_path={
+            "type": "string",
+            "description": "Task-container path for the JSON report.",
+        },
+    ),
+    tool(
+        "check_fill_compaction_acceptance",
+        "Compare supplied slab-on-grade fill compaction records with explicit "
+        "project criteria. Read YAML requiring test_schedule_evidence, "
+        "required_tests (each with id, lot_id, lift_id, and location; use an "
+        "empty list if the independent schedule is unavailable), "
+        "lot_schedule_evidence, required_lot_ids, lots, and tests. Each lot "
+        "requires material_source and its evidence (use null if not established), "
+        "reference_proctor_method and evidence, maximum_dry_density with "
+        "density_unit and evidence, "
+        "minimum_relative_compaction_percent and evidence, either explicit "
+        "minimum_moisture_percent/maximum_moisture_percent or the Proctor "
+        "optimum and below/above-optimum moisture offsets in percentage "
+        "points, with evidence, plus "
+        "allowed_field_test_methods and evidence, and a lifts list with "
+        "id/area_sqft/evidence. Supply testing_frequency criteria from the "
+        "specification when stated. Do not infer thresholds, moisture ranges, "
+        "or frequency. Each test requires id, lot_id, lift_id, location, ISO "
+        "date, field_test_method, reference_proctor_method, field_dry_density, "
+        "density_unit, moisture_percent, and evidence; material_source may be "
+        "included when established by a record. Density units must "
+        "match the lot reference exactly; the tool does not convert density "
+        "units. It calculates relative compaction as field dry density divided "
+        "by the lot's maximum dry density, times 100. It checks recorded "
+        "criteria, per-lift test frequency by distinct scheduled location, "
+        "material-source compatibility, "
+        "method compatibility, test lot/lift/location agreement, and "
+        "missing/unexpected tests and lots. "
+        "The report is not formal material acceptance or engineering approval.",
+        ["input_path", "output_path"],
+        input_path={
+            "type": "string",
+            "description": "Task-container path to verified compaction YAML.",
+        },
+        output_path={
+            "type": "string",
+            "description": "Task-container path for the JSON review report.",
+        },
+    ),
+]
+
+async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..., str]) -> str:
+    if name == "generate_frame_schedule":
+      from engineering.civil.construction_planning.frame_schedule_generator import SOURCE_KEYS, generate_frame_schedule
+      from engineering.common.validation import check_keys, mapping, text
+
+      raw = await self.session.read_file(args["input_path"])
+      data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
+      check_keys(data, SOURCE_KEYS | {"evidence"}, SOURCE_KEYS | {"evidence"}, "input")
+      sources = {key: await self.session.read_file(text(data[key], key)) for key in sorted(SOURCE_KEYS)}
+      report = generate_frame_schedule(data, sources)
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return f"Wrote {size} bytes to {args['output_path']}\nCandidate is not construction approval."
+    if name == "check_frame_temporary":
+      from engineering.civil.construction_planning.frame_temporary import SOURCE_KEYS, check_frame_temporary
+      from engineering.common.validation import check_keys, mapping, text
+
+      raw = await self.session.read_file(args["input_path"])
+      data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
+      check_keys(data, SOURCE_KEYS | {"evidence", "occupation_inventory_complete"},
+                 SOURCE_KEYS | {"evidence", "occupation_inventory_complete"}, "input")
+      sources = {
+          key: await self.session.read_file(text(data[key], key))
+          for key in sorted(SOURCE_KEYS)
+      }
+      report = check_frame_temporary(data, sources)
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(f"Wrote {size} bytes to {args['output_path']}\nChecker status: {report['status']}\n{contents}")
+    if name == "check_frame_programme":
+      from engineering.civil.construction_planning.frame_programme import SOURCE_KEYS, check_frame_programme
+      from engineering.common.validation import check_keys, mapping, text
+
+      raw = await self.session.read_file(args["input_path"])
+      data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
+      check_keys(data, SOURCE_KEYS | {"evidence"}, SOURCE_KEYS | {"evidence"}, "input")
+      sources = {
+          key: await self.session.read_file(text(data[key], key))
+          for key in sorted(SOURCE_KEYS)
+      }
+      report = check_frame_programme(data, sources)
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(f"Wrote {size} bytes to {args['output_path']}\nChecker status: {report['status']}\n{contents}")
+    if name == "check_site_ifc":
+      from engineering.civil.site_layout.site_ifc_review import check_site_ifc
+      from engineering.common.validation import check_keys, mapping, text
+
+      raw = await self.session.read_file(args["input_path"])
+      data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
+      check_keys(data, {"layout", "ifc_path"}, {"layout", "ifc_path"}, "input")
+      ifc_path = text(data["ifc_path"], "ifc_path")
+      report = check_site_ifc(data["layout"], await self.session.read_file(ifc_path))
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(f"Wrote {size} bytes to {args['output_path']}\nChecker status: {report['status']}; comparison: {report['comparison']}\n{contents}")
+    if name == "check_site_design":
+      from engineering.civil.site_layout.site_design import check_site_design
+
+      raw = await self.session.read_file(args["input_path"])
+      report = check_site_design(yaml.safe_load(raw.decode("utf-8")))
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(f"Wrote {size} bytes to {args['output_path']}\nChecker status: {report['status']}\n{contents}")
+    if name == "check_site_layout":
+      from engineering.civil.site_layout.site_review import check_site_layout
+
+      raw = await self.session.read_file(args["input_path"])
+      report = check_site_layout(yaml.safe_load(raw.decode("utf-8")))
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(f"Wrote {size} bytes to {args['output_path']}\nChecker status: {report['status']}\n{contents}")
+    if name == "create_site_ifc":
+      raw = await self.session.read_file(args["input_path"])
+      contents = create_site_ifc(yaml.safe_load(raw.decode("utf-8")))
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(
+          f"Wrote {size} bytes to {args['output_path']}\n"
+          "IFC generated from supplied inputs; site feasibility and compliance are not checked."
+      )
+    if name == "check_fill_compaction_acceptance":
+      raw = await self.session.read_file(args["input_path"])
+      data = yaml.safe_load(raw.decode("utf-8"))
+      report = calculate_fill_compaction_acceptance(data)
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(
+          f"Wrote {size} bytes to {args['output_path']}\n"
+          f"Checker status: {report['status']}\n"
+          f"Criteria outcome: {report['criteria_outcome']}\n"
+          f"{contents}"
+      )
+    if name == "check_clay_settlement":
+      raw = await self.session.read_file(args["input_path"])
+      data = yaml.safe_load(raw.decode("utf-8"))
+      report = calculate_primary_consolidation(data)
+      self.settlement_input_failures = 0
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(
+          f"Wrote {size} bytes to {args['output_path']}\n"
+          "Checker status: partial\n"
+          f"Primary consolidation: "
+          f"{report['primary_consolidation_settlement_mm']:.3f} mm\n"
+          "Primary component vs total limit: "
+          f"{report['primary_component_vs_total_limit']}\n"
+          f"{contents}"
+      )
+    if name == "check_footing_settlement_review":
+      raw = await self.session.read_file(args["input_path"])
+      data = yaml.safe_load(raw.decode("utf-8"))
+      report = calculate_footing_settlement_review(data)
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(
+          f"Wrote {size} bytes to {args['output_path']}\n"
+          f"Checker status: {report['status']}\n"
+          f"Missing input items: {len(report['missing_inputs'])}\n"
+          f"{contents}"
+      )
+    raise ValueError(f"unregistered civil tool: {name}")

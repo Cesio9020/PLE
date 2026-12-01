@@ -1,0 +1,2217 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Tool-calling harness for any OpenAI-compatible model endpoint.
+
+Connects to `MODEL_BASE_URL` using `MODEL_API_KEY` and `MODEL_NAME`. The model
+works in the task container through four built-in tools (`bash`, `read_file`,
+`write_file`, `edit_file`) plus the task's own MCP tools, and finishes when it
+provides a complete answer without calling a tool. That answer becomes the final
+message. Calls go to the Chat Completions API, or to the Responses API for
+OpenAI's GPT-6 models (`RESPONSES_MODELS`).
+
+Optional environment variables: `MAX_OUTPUT_TOKENS` (default `32000`),
+`COMPACT_AT_TOKENS` (default `150000`), and `REASONING_EFFORT` (default `max`
+for Claude, GLM, GPT-6 and DeepSeek-V4, `high` for other models).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import os
+import posixpath
+import re
+import shlex
+import sys
+import types
+from typing import Any
+
+import openai
+import taskbridge
+import yaml
+from engineering.common.validation import InputError
+from harness_tools import DISPATCH as ENGINEERING_DISPATCH, MCP_TOOLS, TOOLS, tool
+
+MODEL = os.environ.get("MODEL_NAME", "")
+# The model's highest reasoning level: max for Claude, GLM, GPT-6 and
+# DeepSeek-V4, high for the others (Gemini refuses max). REASONING_EFFORT
+# overrides it.
+MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4")
+EFFORT = os.environ.get("REASONING_EFFORT") or (
+    "max" if any(m in MODEL.lower() for m in MAX_EFFORT_MODELS) else "high"
+)
+# OpenAI's GPT-6 models only support function tools combined with
+# reasoning_effort on the Responses API. Other models also switch to
+# /v1/responses if /v1/chat/completions returns a 400 directing them there.
+RESPONSES_MODELS = ("gpt-6",)
+RESPONSES_ONLY = re.compile(
+    r"/v1/responses|not supported.{0,80} in /v1/chat/completions"
+)
+# Claude reuses a cached prompt prefix only where a request marks one
+# (marked()); other models cache on their own.
+CACHE_MARK = "claude" in MODEL.lower()
+COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "150000"))
+TOOL_RESULT_CHARS = 30_000
+# MCP tools are offered as functions up to this many characters of JSON in all
+DIRECT_MCP_CHARS = 40_000
+# functions one request may offer (OpenAI's limit), the built-in four included
+MAX_TOOLS = 128
+KEEP_RECENT_RESULTS = 12
+FINISH_MARGIN_SEC = 180
+MODEL_PROGRESS_INTERVAL = 60
+RETRY_WAITS = (5, 15, 30, 60, 120)
+# How endpoints word an error saying the conversation no longer fits (xAI's:
+# "maximum prompt length is N but the request contains M tokens"). OpenAI's
+# error for too many tools ("'tools': array too long") does not match.
+CONTEXT_FULL = re.compile(
+    r"context.?(length|window|size|limit)|maximum context|too many"
+    r" tokens|prompt is too long|maximum prompt length"
+    r"|(input|prompt|request|messages?)\b[^.]{0,40}(too long|exceed)"
+    r"|exceed[^.]{0,40}(token|context)",
+    re.I,
+)
+# The context window and the prompt's share of it, as vLLM, OpenAI, Anthropic,
+# Gemini and xAI word them in such an error.
+WINDOW_RE = re.compile(
+    r"maximum context length (?:is |of )?(\d+)"
+    r"|context (?:window|length|size)(?: limit)?(?: is| of)? (\d+)"
+    r"|tokens? > (\d+) maximum|maximum number of tokens allowed \((\d+)\)"
+    r"|maximum prompt length is (\d+)",
+    re.I,
+)
+PROMPT_RE = re.compile(
+    r"(\d+) input tokens|(\d+) in the messages|prompt is too long: (\d+)"
+    r"|input token count \((\d+)\)|request contains (\d+) tokens",
+    re.I,
+)
+MIN_OUTPUT = 1024  # the fewest output tokens to ask for
+# characters an unread tool result keeps, however full the context
+UNREAD_KEEP = 600
+# tokens left free in the window, since tokenizers count a little differently
+CONTEXT_MARGIN = 1024
+# How endpoints word an error refusing a parameter or value outright, unlike one
+# that names a smaller maximum.
+UNSUPPORTED = re.compile(
+    r"unsupported|unrecogni[sz]ed|unknown|not supported|does not support|not"
+    r" (allowed|permitted)"
+    r"|extra (inputs|fields)|unexpected",
+    re.I,
+)
+# The standard fields of a streamed tool call, of its function, and of a reply's
+# delta. Any other field an endpoint sends goes back with the message: Gemini
+# refuses a tool call without its thought signature, which comes in the call's
+# extra_content.
+CALL_FIELDS = {"index", "id", "type", "function"}
+FUNCTION_FIELDS = {"name", "arguments"}
+DELTA_FIELDS = {
+    "role",
+    "content",
+    "tool_calls",
+    "function_call",
+    "refusal",
+    "audio",
+    "annotations",
+    "reasoning_content",
+    "reasoning",
+}
+
+client = openai.AsyncOpenAI(
+    base_url=os.environ.get("MODEL_BASE_URL"),
+    api_key=os.environ.get("MODEL_API_KEY") or "none",
+    max_retries=0,
+    timeout=900,
+)
+
+SYSTEM = """You are an expert engineer working on a task in a Linux container. Your tools act inside it: bash (it \
+starts in {workdir}), read_file, write_file and edit_file. The container has no internet access.{mcp}
+
+How to work:
+- Read the whole task, then look at the files you were given before choosing an approach.
+- Before concluding that a named source file is missing, search the available task folders for its exact name; \
+do not assume it is in a particular subfolder.
+- Work in small, verified steps. Compute numbers with code rather than by hand, and check units.
+- For a prismatic, simply supported steel beam under downward full-span constant UDLs and interior point loads, use \
+check_steel_beam only when the task fits its documented scope. Create its YAML input from verified project evidence \
+first; never infer missing section properties, strengths, load factors, or deflection limits. Its report is partial \
+and is not proof of structural safety or design approval.
+- check_flexible_diaphragm calculates idealized two-support strip shears and wall reactions from caller-supplied \
+loads and wall allocations. It does not derive wind pressures, determine diaphragm behavior or establish adequacy; \
+see engineering/structural/README.md.
+- solve_semirigid_diaphragm analyzes explicitly supplied membrane cells, axial bars, springs and nodal forces. \
+It does not build the model, derive wind loads, report project stations or establish safety; see its documentation.
+- generate_wind_nodal_loads transfers supplied facade and parapet coefficients to mesh nodes with optional torsion. \
+Its project parameters and geometry must be verified; it does not establish a complete wind design.
+- mesh_ifc_diaphragm extracts a selected flat IFC slab footprint and square mesh cells; the model selection, \
+coordinates, openings and uniform stiffness must be verified independently.
+- build_diaphragm_pier_springs calculates candidate springs from supplied panel and opening dimensions. \
+It does not extract or verify geometry, check panel capacity or resolve ambiguous mesh nodes without input.
+- check_panel_connections screens supplied ASD panel shear against supplied embed, base and stability criteria. \
+It does not verify geometry, individual embeds, foundation, or complete connection design.
+- screen_panel_connection_batch and create_panel_connection_review_workbook map coincident spring reactions \
+to explicitly supplied panels and can compare supplied weld-detail notation. Results remain partial, do not \
+design welds, and do not resolve station ties.
+- compare_diaphragm_mesh_reactions compares selected spring-group reactions across two explicitly supplied \
+models; it does not verify the physical equivalence of those models or establish full convergence.
+- run_diaphragm_mesh_study reruns supplied mesh models and compares one selected spring-group reaction; \
+it does not establish that the models are physically equivalent or that the design is adequate.
+- summarize_diaphragm_results extracts specified wall reactions, station shears and bar forces from a \
+semi-rigid report. Ambiguous ties remain inconclusive unless a caller selects a candidate; selections are unverified.
+- create_diaphragm_review_workbook exports those partial results and unresolved station candidates to a \
+review workbook, not a finished task deliverable.
+- review_diaphragm_response and create_diaphragm_response_workbook add signed wall-load aggregation and \
+support-relative drift from supplied matching reports; all inputs and the model require independent review.
+- review_submission_package compares an archive to a caller-supplied file and workbook-header contract. \
+It does not evaluate engineering contents or prove task compliance.
+- For layered-clay settlement, use check_clay_settlement only for the 1-D primary consolidation component, and only \
+when the task fits its documented scope. Supply verified per-layer effective stress increases and cite their project \
+evidence in the YAML. Select and cite the compression method required by the project basis; never choose one silently. \
+For every numeric input, include numeric_provenance with its source file, page/sheet/cell locator, reported value and \
+unit, used value and unit, and either 'none' or the conversion performed. \
+The checker verifies supported length and pressure conversions within 0.1% and rejects unsupported units; it does not \
+open the cited source file or parse the conversion note. \
+A result below a limit is not overall settlement compliance; the tool does not calculate stress distribution, immediate \
+settlement, secondary compression, or consolidation rate.
+- For multiple footing comparisons, use check_footing_settlement_review only when the footing schedule, immediate \
+settlements, per-footing stress increases, adjacent pairs and spacings, and criteria are supported by project evidence. \
+Combine immediate and primary values only when the records show they are distinct components on compatible footing and \
+load bases. Provide expected adjacent pairs and monitoring point IDs from their cited schedules so it can flag missing \
+or unexpected entries. Populate numeric_provenance for criteria, immediate-settlement values, pair spacings, monitoring \
+readings, and every layer input. It reports missing footing calculations instead of treating them as zero, and summarizes \
+supplied monitoring rates without judging stability. Its status is never a foundation clearance.
+- For fill compaction acceptance, use check_fill_compaction_acceptance only to compare field tests with project-specific \
+criteria. Cite the earthwork specification, test/lot schedules, fill-source records, and lift areas; never assume a \
+compaction percentage, moisture range or offset, sampling frequency, or test method. Apply specified moisture offsets \
+as percentage points from the cited Proctor optimum. Enter scheduled tests with lot, \
+lift, and location, and enter the actual fill material source when the records establish it. If an expected schedule is missing, \
+leave required_tests empty rather than deriving it from the test report. The checker compares material sources, checks \
+test counts per lift against the supplied frequency and area criteria, requires field and reference dry densities in \
+the same units, and checks Proctor and field test methods. Independently verify required test-strip, subgrade, \
+prior-lift, and other construction hold-point records; the tool does not assess them or treat them as passed. It does \
+not open cited sources and is not formal acceptance.
+- For an interval-load minimum comparison, check_interval_load requires an accurately transcribed CSV or explicitly \
+selected XLSX sheet, columns and rows, plus period, cadence, daytime boundary, capacity, and exclusion review evidence. \
+Do not infer spreadsheet units or use formula cells; verify the selected range against the source. Check for time-zone and daylight-saving \
+ambiguity independently. It cannot establish the governing rule, verify its inputs or approve interconnection.
+- For equipment-list reviews, check_equipment_list compares documented installed manufacturer/model identities with \
+explicitly selected XLSX listing ranges. Check later substitutions and the current edition and coverage of the selected \
+ranges. The tool does not verify firmware, every installed protective device, listing conditions, waiver eligibility or PTO.
+- For feeder-capacity screening, review_feeder_capacity compares a cited baseline with explicitly reconciled queue \
+projects. Check baseline membership, withdrawals, dates, source differences and complete inventory independently; \
+do not double-count projects or treat its arithmetic as a current feeder study or interconnection approval.
+- For a selected conductor in an interior raceway, check_raceway_circuit compares supplied ampacity and voltage-drop \
+criteria only when the project specifies the documented square-root ambient and grouping factors. Supply the distinct \
+design and voltage-drop currents, per-set reference and termination ampacities, impedance, length and upstream drop \
+with source evidence. It does not choose a cable or cover duct banks, tray, grounding or protection coordination.
+- check_duct_bank and check_cable_tray calculate shared heating for explicitly supplied installations under their \
+documented simplified project models. Supply the complete occupied and reserved inventory, geometry, operating currents, \
+temperature-corrected AC resistances and evidence. These partial checks do not select cables or verify the source data.
+- check_cable_constraints compares a selected candidate with supplied terminal, grounding, parallel set and raceway \
+geometry criteria. All values and applicability require independent review; it does not select or approve a cable.
+- calculate_cable_cost totals a caller-supplied conductor, termination and raceway inventory with a specified \
+conductor quantity break; incomplete inventories yield provisional listed costs, not a project minimum.
+- screen_raceway_candidates ranks supplied interior-raceway alternatives that pass the implemented individual \
+checks by supplied cost; it is not a global optimizer or compliance approval.
+- check_cable_project compares supplied size counts, set limits, and explicit voltage-drop paths with documented \
+resets. It cannot establish complete inventory, source values or whether a transformer reset is permitted.
+- optimize_raceway_project exhaustively combines up to 10,000 individually screened interior-raceway options, \
+checking supplied shared paths, size limits and a project-wide conductor quantity break. It does not cover duct/tray \
+heating or establish complete compliance or global cost optimality.
+- optimize_shared_thermal_project combines supplied duct-bank and tray options, recomputes shared thermal loading, \
+path limits and cost for each combination, and identifies conflicts. Set require_calculated_checks true to calculate \
+voltage-drop cases and compare grounding and terminals for each option. Other candidate checks and all source values \
+still require independent review; this does not establish full compliance.
+- check_voltage_drop_circuit calculates balanced AC drops for supplied circuit sections and load cases. \
+check_common_cable_constraints compares supplied grounding and terminal values without requiring a raceway.
+- check_cable_pull screens pulling tension and sidewall pressure for three single cables in \
+both directions, including optional vertical straights and approximate vertical bends; it does not approve the plan.
+- check_conveyance_route screens selected site segments and tree zones. create_conveyance_workbook \
+populates a provided template with supplied records and live cost formulas; neither completes the study.
+- analyze_conveyance_geometry derives tangent and arc lengths for a selected plan polyline. \
+review_conveyance_coverage checks selected workbook coverage and source-reference signals.
+- measure_dxf_routes measures selected straight DXF route polylines, with explicitly supplied vertical \
+lengths and termination allowances; it does not verify route selection or completeness.
+- check_route_coverage compares explicitly selected schedule rows, plan layers and riser callouts and \
+measures supported routes; its coverage is limited to the caller-selected sources.
+- calculate_device_bom prices supplied device assemblies using item-specific quantity bands, \
+spares and whole cartons; it does not count symbols or verify assembly suitability.
+- aggregate_device_observations aggregates manually reviewed legend and drawing observations, \
+including excluded and unresolved symbols; it does not recognize or validate them.
+- find_symbol_candidates searches one supplied PNG plan region for a supplied symbol crop; \
+its matches are review candidates, not verified counts.
+- review_device_assembly compares caller-supplied item capabilities to explicit requirements; \
+it does not verify the source facts or establish compliance.
+- inspect_ufgs indexes supplied guide markup; create_ufgs_docx assembles explicitly authored, source-linked \
+paragraphs. review_ufgs_decisions checks explicit dispositions for indexed guide blocks. None makes tailoring \
+decisions or verifies a complete specification. extract_electrical_ifc \
+reports space geometry, fixture candidates and selected polyline raceway routes, with unresolved model issues. \
+check_generator_steps screens supplied steps using GSB-01; review_spec_package checks selected package structure. \
+All are partial and require independently reviewed source data; see engineering/electrical/README.md.
+- calculate_short_circuit evaluates a caller-supplied radial three-phase network with the SCB-01 motor rule. \
+calculate_photometric_room and calculate_photometric_project use the PCB-01 method on explicitly supplied \
+rectangular rooms, layouts and LM-63 data. These do not validate inputs, completeness or engineering compliance.
+- extract_source_rows copies explicitly selected literal XLSX/CSV cells with provenance; it does not determine \
+design values. check_ampacity_floor compares supplied design current and an explicitly applicable device floor; \
+it does not check protective coordination or fault duty. check_grounding_baseline audits one selected thermal \
+configuration and supplied same-material, same-set-count alternatives, not all project configurations.
+- create_site_ifc serializes explicitly supplied rectangular building footprints, storeys and networks to IFC4. \
+check_site_layout reviews supplied parcel and wetland clearances, noise and limited phase conditions for that same \
+layout. check_site_design checks selected phase-aware road and MV connectivity, separation, retention, cost \
+and sampled sightlines. check_site_ifc compares the actual IFC with the supplied layout using tessellated geometry. \
+These require independently verified inputs and do not establish overall feasibility; \
+see engineering/civil/README.md.
+- check_frame_programme compares a proposed concrete-frame programme to the issued activity and zone schedules, \
+mixes, temporary works reshoring decisions and resource parameter schedule. It is partial and does not approve \
+temporary works or site safety; see engineering/civil/README.md.
+- check_frame_temporary compares selected proposed shoring, scaffold, bracing and crane values with supplied \
+project records. It leaves critical construction and safety checks unverified and is not an approval.
+- generate_frame_schedule proposes a programme using issued records and caller-supplied temporary-works choices. \
+Its partial review does not establish construction safety or actual curing time; see engineering/civil/README.md.
+- calculate_cooling_tower_lcc discounts supplied annual energy, demand charges, water, wastewater, maintenance, other costs and \
+investment, replacement, disposal or salvage events; it can compare alternatives to a specified basic design. Verify the study period, dollar basis, discount rate, annual costs and cited sources; this arithmetic \
+does not size a tower, establish complete costs or select an acceptable design.
+- calculate_york_tower_point evaluates a single fixed-load, fixed-airflow tower point using an explicitly \
+supplied YorkCalc coefficient object. It does not simulate controls, chiller performance, water use or an annual plant.
+- calculate_york_tower_annual evaluates supplied annual bins, stages tower cells and calculates tower, \
+fan and pump results. It can optionally model reset control and couple the supplied chiller EIR data \
+to the tower; otherwise chiller heat, power and staging are inputs. Its optional water balance \
+supports loss-factor and saturated-exit methods; the project's economics requires saturated-exit.
+- calculate_chiller_eir evaluates a water-cooled electric EIR chiller point from supplied IDF data; \
+it does not establish equipment flow limits or project compliance.
+- calculate_federal_factors reads a supplied NIST supplement workbook to calculate DOE energy, nonfuel, \
+escalating water, and single-cost present-value factors. Verify the workbook, selections, escalation and dates.
+- calculate_federal_cooling_lcc prices SATURATED-EXIT annual scenario reports with supplied tariffs and \
+DOE/FEMP factors and compares listed alternatives. It does not establish feasibility or compliance.
+- check_cooling_plant_limits compares annual water and peak electrical demand plus a separately modelled \
+24-hour design-day water balance with supplied limits. It does not establish design compliance.
+- check_cooling_design checks coupled design-load and one-cell-out tower points and supplied average \
+roof-support pressures. It is partial and does not approve the design.
+- check_cooling_roof_layout checks supplied cell and framing-zone geometry, roof clearances and average \
+support pressures. It does not assess beams, anchors or approve the design.
+- check_pcw_flush_hydraulics screens caller-reconstructed flushing circuits using supplied pipe, bypass, \
+component, hose and pump-curve evidence. Verify circuit boundaries, applicable velocity, all equipment \
+and safety limits independently; it does not infer connections or approve a flushing plan.
+- screen_roof_beam compares simply supported beam actions and vertical reactions for explicitly supplied \
+load combinations against supplied capacities. It does not generate wind or seismic loads or design connections.
+- calculate_equipment_wind calculates forces and moments for caller-supplied wind coefficients, pressure \
+parameters and equipment geometry; it does not select code criteria or design anchors.
+- screen_anchor_demands compares supplied individual anchor tension and shear with supplied limits; it does \
+not calculate forces, interaction, group behavior or anchor design.
+- assess_connection_readiness inventories supplied and missing connection evidence for steel or concrete; \
+it does not verify evidence or evaluate design readiness.
+- screen_steel_bolt_group screens supplied concentric in-plane shear and a supplied per-bolt capacity; \
+equal load sharing and all omitted failure modes require independent verification.
+- screen_eccentric_steel_bolt_group screens elastic in-plane bolt forces from supplied shear and \
+centroidal moment; equal stiffness, rigid-plate assumptions and omitted failure modes require review.
+- calculate_equipment_seismic multiplies equipment weight by supplied final horizontal seismic coefficients; \
+it does not determine hazard, code factors, load combinations or anchorage.
+- calculate_asce716_equipment_seismic applies a limited ASCE 7-16 component-force equation to supplied \
+parameters; it does not determine the code basis, hazard, classification or anchorage.
+- review_structural_source_claims flags missing and differing manually transcribed values; it does not \
+read sources, determine governing revisions or verify claims.
+- When the task says how the result is checked (a time limit, a format, a test), check it that way yourself.
+- Write each deliverable exactly where, under the name and in the format the task asks for. Write it early, then \
+improve it.
+- Produce office and binary formats (docx, xlsx, pdf, ...) with code, such as python3 and the libraries in the \
+container, so they are real files of that format.
+- Before you finish, open every deliverable again and check that it is complete and readable.
+- You have about {minutes} minutes in total; the time left is shown after the results of your tools.
+
+When the work is done, answer without calling a tool: a short summary of what you delivered (the path of each file) \
+and the key results. That answer is graded together with your files."""
+
+MCP_DIRECT = """
+
+The task also offers its own tools (the functions named <server>__<tool>)."""
+
+MCP_CATALOG = """
+
+The task also offers its own tools, listed below by server. Call mcp_find to see a tool's parameters, then mcp_call \
+to run it.
+{catalog}"""
+
+SUMMARY_PROMPT = """The conversation is getting long, so the earlier turns will be removed. Write notes that let you \
+continue without them: what the task requires, what you found in the files, every file you created or changed (with \
+its path and state), the numbers and decisions so far, and what remains to do. Be specific."""
+
+
+def clip(text: str, limit: int = TOOL_RESULT_CHARS) -> str:
+  """Truncates `text` in the middle if it exceeds `limit` characters.
+
+  Args:
+    text: String to clip.
+    limit: Maximum character length before truncation.
+
+  Returns:
+    The original string if within `limit`, or a middle-truncated string.
+  """
+  if len(text) <= limit:
+    return text
+  head = limit * 2 // 3
+  return (
+      f"{text[:head]}\n[... {len(text) - limit} characters cut"
+      f" ...]\n{text[-(limit - head):]}"
+  )
+
+
+def parse_arguments(call: dict[str, Any]) -> dict[str, Any] | str:
+  """Parses a tool call's arguments into a dict or returns an error string.
+
+  Rewrites `call["arguments"]` as canonical JSON (`"{}"` when invalid) because
+  endpoints reject conversations containing malformed tool-call arguments.
+
+  Args:
+    call: Tool-call dictionary with an `arguments` JSON string field.
+
+  Returns:
+    The parsed arguments dictionary, or an error string for the model.
+  """
+
+  def reject(constant):
+    raise ValueError(f"{constant} is not valid JSON")
+
+  try:
+    args = json.loads(call["arguments"] or "{}", parse_constant=reject)
+    if not isinstance(args, dict):
+      raise ValueError("the arguments must be a JSON object")
+    call["arguments"] = (
+        json.dumps(args, ensure_ascii=False)
+        .encode("utf-8", "replace")
+        .decode("utf-8")
+    )
+    return args
+  except ValueError as exc:
+    call["arguments"] = "{}"
+    return (
+        f"error: the arguments are not a valid JSON object ({exc}); send the"
+        " call again"
+    )
+
+
+def unique_name(name: str, taken: Any) -> str:
+  """Truncates `name` to 64 chars and appends `_2`, `_3`, ... if in `taken`.
+
+  Args:
+    name: Desired function name.
+    taken: Collection or mapping of already-used function names.
+
+  Returns:
+    A unique function name of at most 64 characters.
+  """
+  candidate, n = name[:64], 1
+  while candidate in taken:
+    n += 1
+    candidate = f"{name[:63 - len(str(n))]}_{n}"
+  return candidate
+
+
+def visible(text: str) -> str:
+  """Strips `<think>...</think>` reasoning blocks from `text`.
+
+  Args:
+    text: Assistant response content string.
+
+  Returns:
+    The trimmed response text with inline `<think>` blocks removed.
+  """
+  return re.sub(r"<think>.*?(</think>|$)", "", text or "", flags=re.S).strip()
+
+
+def named_deliverables(instruction: str) -> list[str]:
+  """Find unambiguously named output files in simple task instructions."""
+  pattern = re.compile(
+      r"\b(?:return|submit|deliver|save|create|write|provide|produce)\b"
+      r"[^.\n]{0,180}?\b(?:named|called|as)\s+[`\"']?"
+      r"([A-Za-z0-9_][A-Za-z0-9_.-]*\.[A-Za-z0-9]{1,8})",
+      re.I,
+  )
+  archive_path = re.compile(
+      r"\b(?:write|produce|submit|deliver|save)\s+"
+      r"(?:your\s+deliverable\s+to\s+)?\*{0,2}[`\"']"
+      r"((?:/[\w.-]+)*/output/[\w.-]+\.zip|output/[\w.-]+\.zip)"
+      r"[`\"']",
+      re.I,
+  )
+  found = [(match.start(), match.group(1)) for match in pattern.finditer(instruction)]
+  found += [(match.start(), match.group(1)) for match in archive_path.finditer(instruction)]
+  names = list(dict.fromkeys(value for _, value in sorted(found)))
+  return [
+      name for name in names
+      if not (name.startswith("output/") and any(
+          other.startswith("/") and other.endswith("/" + name) for other in names
+      ))
+  ]
+
+
+FILE_SEARCH_SCRIPT = """\
+import json, os, sys
+name, roots = sys.argv[1], json.loads(sys.argv[2])
+matches, errors, seen = [], [], set()
+truncated = False
+for root in roots:
+    if not os.path.isdir(root):
+        continue
+    for folder, dirs, files in os.walk(root, followlinks=False, onerror=lambda e: errors.append(str(e))):
+        real = os.path.realpath(folder)
+        if real in seen:
+            dirs[:] = []
+            continue
+        seen.add(real)
+        if len(seen) > 5000:
+            truncated = True
+            break
+        if name in files:
+            path = os.path.join(folder, name)
+            if not os.path.islink(path) and os.path.isfile(path):
+                matches.append(path)
+                if len(matches) >= 20:
+                    truncated = True
+                    break
+    if truncated:
+        break
+print(json.dumps({"matches": matches, "errors": errors[:3], "truncated": truncated}))
+"""
+
+DOCX_CHECK_SCRIPT = """\
+import json, sys, zipfile
+from xml.etree import ElementTree
+
+results = {}
+for path in json.loads(sys.argv[1]):
+    try:
+        with zipfile.ZipFile(path) as archive:
+            def xml(name):
+                if archive.getinfo(name).file_size > 16 * 1024 * 1024:
+                    raise ValueError(f"{name} exceeds the XML check limit")
+                return ElementTree.fromstring(archive.read(name))
+            types = xml("[Content_Types].xml")
+            relations = xml("_rels/.rels")
+            document = xml("word/document.xml")
+            if not any(
+                item.get("PartName") == "/word/document.xml"
+                and item.get("ContentType") == "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
+                for item in types
+            ):
+                raise ValueError("missing Word document content type")
+            if not any(
+                item.get("Type") == "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"
+                and item.get("Target", "").lstrip("/") == "word/document.xml"
+                for item in relations
+            ):
+                raise ValueError("missing Word document relationship")
+            if document.tag != "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}document":
+                raise ValueError("invalid Word document XML root")
+        results[path] = ""
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile, ElementTree.ParseError) as exc:
+        results[path] = str(exc)
+print(json.dumps(results))
+"""
+
+ZIP_OUTPUT_CHECK_SCRIPT = """\
+import json, os, stat, sys, zipfile, zlib
+
+path = sys.argv[1]
+result = {"status": "ok", "detail": ""}
+try:
+    if not stat.S_ISREG(os.lstat(path).st_mode):
+        raise ValueError("output must be a regular file, not a symlink or directory")
+    with zipfile.ZipFile(path) as archive:
+        members = archive.infolist()
+        if not any(not member.is_dir() for member in members):
+            raise ValueError("archive contains no files")
+        if len(members) > 10000 or sum(item.file_size for item in members) > 512 * 1024 * 1024:
+            result = {"status": "unverified", "detail": "archive exceeds verification limits"}
+        else:
+            bad = archive.testzip()
+            if bad is not None:
+                raise ValueError(f"CRC error in {bad}")
+except FileNotFoundError:
+    result = {"status": "missing", "detail": "not found at required path"}
+except (ValueError, RuntimeError, NotImplementedError, EOFError, zipfile.BadZipFile, zlib.error) as exc:
+    result = {"status": "invalid", "detail": str(exc)}
+except OSError as exc:
+    result = {"status": "unverified", "detail": str(exc)}
+print(json.dumps(result))
+"""
+
+SETTLEMENT_PROVENANCE_GUIDANCE = (
+    "For check_clay_settlement, top-level numeric_provenance is a mapping"
+    " containing only settlement_limit_mm. Each layer has its own"
+    " numeric_provenance mapping keyed by thickness_m, initial_void_ratio,"
+    " compression_index, recompression_index, initial_effective_stress_kpa,"
+    " preconsolidation_stress_kpa, and stress_increase_kpa. Each value is a"
+    " mapping with source_file, locator, reported_value, reported_unit,"
+    " used_value, used_unit, and conversion. Use actual project evidence;"
+    " never invent values or sources."
+)
+
+
+def extra_fields(part: Any, known: set[str]) -> dict[str, Any]:
+  """Extracts non-null extra fields from a streamed SDK object `part`.
+
+  The OpenAI SDK stores undeclared provider fields in `part.model_extra`.
+
+  Args:
+    part: Streamed Pydantic model object (delta, tool call, or function).
+    known: Set of standard field names to exclude.
+
+  Returns:
+    Dictionary of extra fields not in `known` whose values are not `None`.
+  """
+  fields = getattr(part, "model_extra", None) or {}
+  return {k: v for k, v in fields.items() if k not in known and v is not None}
+
+
+def merged(old: Any, new: Any, key: str = "") -> Any:
+  """Merges a single delta's extra field value `new` into `old`.
+
+  Merges dictionaries key-by-key, concatenates lists, and replaces scalars.
+  Delegates `thinking_blocks` lists to `thinking_blocks()`.
+
+  Args:
+    old: Accumulated field value so far.
+    new: Incoming delta field value.
+    key: Field name being merged.
+
+  Returns:
+    The merged field value.
+  """
+  if key == "thinking_blocks" and isinstance(new, list):
+    return thinking_blocks(old if isinstance(old, list) else [], new)
+  if isinstance(old, dict) and isinstance(new, dict):
+    return {**old, **{k: merged(old.get(k), v, k) for k, v in new.items()}}
+  if isinstance(old, list) and isinstance(new, list):
+    return old + new
+  return new
+
+
+def thinking_blocks(
+    blocks: list[dict[str, Any]], new: list[Any]
+) -> list[dict[str, Any]]:
+  """Accumulates streamed Claude `thinking_blocks` deltas.
+
+  Joins consecutive deltas into the current block until a `signature` closes it;
+  redacted blocks (containing `data`) arrive whole and are kept separate.
+
+  Args:
+    blocks: Existing list of accumulated thinking blocks.
+    new: New list of thinking block deltas from the stream chunk.
+
+  Returns:
+    Updated list of thinking block dictionaries.
+  """
+  out = [dict(b) for b in blocks]
+  for b in new:
+    if not isinstance(b, dict):
+      continue
+    last = out[-1] if out else None
+    if (
+        last is None
+        or last.get("signature")
+        or last.get("data")
+        or b.get("data")
+        or last.get("type") != b.get("type")
+    ):
+      out.append(dict(b))
+      continue
+    last["thinking"] = (last.get("thinking") or "") + (b.get("thinking") or "")
+    if b.get("signature"):
+      last["signature"] = b["signature"]
+  return out
+
+
+def signed(block: Any) -> bool:
+  """Returns whether `block` has a `signature` or redacted `data` field.
+
+  Args:
+    block: Candidate thinking block dictionary.
+
+  Returns:
+    `True` if Claude will accept `block` in a subsequent turn, else `False`.
+  """
+  return isinstance(block, dict) and bool(
+      block.get("signature") or block.get("data")
+  )
+
+
+def drop_thinking(
+    message: dict[str, Any], unless: Any = lambda block: False
+) -> dict[str, Any]:
+  """Filters `thinking_blocks` in `message`, keeping blocks matching `unless`.
+
+  Args:
+    message: Assistant message dictionary to modify in place.
+    unless: Predicate `unless(block)` returning `True` for blocks to keep.
+
+  Returns:
+    The modified `message` dictionary.
+  """
+  if isinstance(message.get("thinking_blocks"), list):
+    message["thinking_blocks"] = [
+        b for b in message["thinking_blocks"] if unless(b)
+    ]
+  fields = message.get("provider_specific_fields")
+  if isinstance(fields, dict) and isinstance(
+      fields.get("thinking_blocks"), list
+  ):
+    message["provider_specific_fields"] = {
+        **fields,
+        "thinking_blocks": [b for b in fields["thinking_blocks"] if unless(b)],
+    }
+  return message
+
+
+def marked(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+  """Returns the messages a Chat Completions call sends.
+
+  For Claude, this is a copy whose system prompt and newest message carry
+  `cache_control` (2 of Claude's 4 cache breakpoints), so every turn reads the
+  conversation so far from the cache instead of paying for all of it again.
+  The stored conversation stays as it is.
+
+  Args:
+    messages: The conversation so far.
+
+  Returns:
+    `messages` itself for other models, or the marked copy for Claude.
+  """
+  if not CACHE_MARK:
+    return messages
+  out = list(messages)
+  for i in {0, len(out) - 1}:
+    m, content = out[i], out[i].get("content")
+    if isinstance(content, str) and content:
+      out[i] = {
+          **m,
+          "content": [{
+              "type": "text",
+              "text": content,
+              "cache_control": {"type": "ephemeral"},
+          }],
+      }
+    else:
+      out[i] = {**m, "cache_control": {"type": "ephemeral"}}
+  return out
+
+
+def response_input(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+  """Converts Chat Completions messages into Responses API input items.
+
+  Assistant turns produced by the Responses API are replayed using their saved
+  output items (including encrypted reasoning). Each function call takes its id
+  and name from the turn's stored tool call, and its arguments as
+  `parse_arguments` rewrote them.
+
+  Args:
+    messages: Conversation messages in Chat Completions format.
+
+  Returns:
+    The `input` list for a Responses API call.
+  """
+  items = []
+  for m in messages:
+    if m["role"] == "tool":
+      items.append({
+          "type": "function_call_output",
+          "call_id": m["tool_call_id"],
+          "output": m["content"],
+      })
+    elif m["role"] != "assistant":
+      items.append({"role": m["role"], "content": m["content"]})
+    elif "output_items" in m:
+      calls = iter(m.get("tool_calls") or [])
+      for item in m["output_items"]:
+        call = None
+        if item.get("type") == "function_call":
+          call = next(calls, None)
+        if call:
+          item = {
+              **item,
+              "call_id": call["id"],
+              "name": call["function"]["name"],
+              "arguments": call["function"]["arguments"],
+          }
+        items.append(item)
+    else:
+      if m.get("content"):
+        items.append({"role": "assistant", "content": m["content"]})
+      items += [
+          {
+              "type": "function_call",
+              "call_id": c["id"],
+              "name": c["function"]["name"],
+              "arguments": c["function"]["arguments"],
+          }
+          for c in m.get("tool_calls") or []
+      ]
+  return items
+
+
+def chat_usage(usage: Any) -> Any:
+  """Returns Responses API `usage` in the shape `record` and `report` read.
+
+  Args:
+    usage: A Responses API usage object, or None.
+
+  Returns:
+    An object with `prompt_tokens`, `completion_tokens` and
+    `prompt_tokens_details.cached_tokens`, as Chat Completions reports them, or
+    None.
+  """
+  if usage is None:
+    return None
+  details = getattr(usage, "input_tokens_details", None)
+  return types.SimpleNamespace(
+      prompt_tokens=usage.input_tokens or 0,
+      completion_tokens=usage.output_tokens or 0,
+      prompt_tokens_details=types.SimpleNamespace(
+          cached_tokens=getattr(details, "cached_tokens", 0) or 0
+      ),
+  )
+
+
+class MCPServer(taskbridge.MCPClient):
+  """Client wrapper for a single task MCP server and its discovered tools."""
+
+  def __init__(self, session: taskbridge.Session, spec: dict[str, Any]):
+    super().__init__(session, spec["url"], client="custom-harness")
+    self.name = spec["name"]
+    self.tools: list[dict[str, Any]] = []
+
+  async def start(self) -> None:
+    """Initializes the MCP session and fetches the server's tool list."""
+    await self.initialize()
+    self.tools = await self.list_tools()
+
+  async def call(self, name: str, arguments: dict[str, Any]) -> str:
+    """Calls tool `name` on the MCP server and formats the result as text.
+
+    Args:
+      name: Unprefixed MCP tool name on this server.
+      arguments: Tool input arguments dictionary.
+
+    Returns:
+      Formatted text output (prefixed with `error: ` if `isError` is set).
+    """
+    result = await self.call_tool(name, arguments)
+    parts = []
+    content = (
+        result.get("content") if isinstance(result.get("content"), list) else []
+    )
+    for item in content:
+      kind = item.get("type") if isinstance(item, dict) else None
+      if kind == "text":
+        parts.append(str(item.get("text", "")))
+      elif kind == "resource":
+        parts.append(json.dumps(item.get("resource"))[:TOOL_RESULT_CHARS])
+      elif kind == "resource_link":  # its uri, name and mimeType
+        parts.append(json.dumps(item)[:TOOL_RESULT_CHARS])
+      else:
+        parts.append(f"[{kind or 'unknown'} content not shown]")
+    if not parts and result.get("structuredContent") is not None:
+      parts.append(json.dumps(result["structuredContent"]))
+    text = "\n".join(parts) or "(no content)"
+    return f"error: {text}" if result.get("isError") else text
+
+
+class Reply:
+  """Accumulates a streamed chat-completion response and its tool calls."""
+
+  def __init__(self):
+    self.text, self.reasoning, self.calls, self.usage, self.finish = (
+        "",
+        "",
+        {},
+        None,
+        None,
+    )
+    self.extra = {}  # fields beyond DELTA_FIELDS, sent back with the message
+    self._by_index, self._by_id, self._last = {}, {}, None
+
+  def add_call(self, part: Any) -> None:
+    """Adds one streamed tool-call delta to the accumulated calls.
+
+    Groups deltas by `index`, or by `id` when an endpoint omits or reuses
+    `index`. Deltas with neither continue the most recent call unless
+    `_another_call` detects a new call boundary. Preserves provider-specific
+    extra fields on both the call and its `function`.
+
+    Args:
+      part: Streamed tool-call delta object from a completion chunk.
+    """
+    index, call_id = (
+        getattr(part, "index", None),
+        getattr(part, "id", None) or "",
+    )
+    function = getattr(part, "function", None)
+    name = (getattr(function, "name", None) or "") if function else ""
+    key = self._by_index.get(index) if index is not None else None
+    if (
+        key is not None
+        and call_id
+        and self.calls[key]["id"] not in ("", call_id)
+    ):
+      key = None
+    if (
+        key is not None
+        and not call_id
+        and name
+        and self._another_call(self.calls[key], name)
+    ):
+      key = None
+    if key is None and call_id:
+      key = self._by_id.get(call_id)
+    if (
+        key is None
+        and index is None
+        and not call_id
+        and self._last is not None
+        and not (name and self._another_call(self.calls[self._last], name))
+    ):
+      key = self._last
+    if key is None:
+      key = len(self.calls)
+      self.calls[key] = {
+          "id": "",
+          "name": "",
+          "arguments": "",
+          "extra": {},
+          "function_extra": {},
+      }
+    if index is not None:
+      self._by_index[index] = key
+    if call_id:
+      self._by_id[call_id] = key
+    call = self.calls[key]
+    call["id"] = call["id"] or call_id
+    call["name"] = call["name"] or name
+    call["arguments"] += (
+        (getattr(function, "arguments", None) or "") if function else ""
+    )
+    call["extra"] = merged(call["extra"], extra_fields(part, CALL_FIELDS))
+    if function:
+      call["function_extra"] = merged(
+          call["function_extra"], extra_fields(function, FUNCTION_FIELDS)
+      )
+    self._last = key
+
+  @staticmethod
+  def _another_call(call: dict[str, Any], name: str) -> bool:
+    """Checks whether a nameless-ID delta for `name` starts a new tool call.
+
+    Returns `True` when `call` already has a function name and either `name`
+    differs or `call["arguments"]` is already a complete JSON object.
+
+    Args:
+      call: Currently accumulating tool-call dictionary.
+      name: Function name on the incoming delta.
+
+    Returns:
+      `True` if the delta begins a separate tool call, else `False`.
+    """
+    if not call["name"]:
+      return False
+    if name != call["name"]:
+      return True
+    try:
+      return isinstance(json.loads(call["arguments"]), dict)
+    except ValueError:
+      return False
+
+  def message(self) -> dict[str, Any]:
+    """Builds the assistant message dict for the conversation history.
+
+    Preserves provider-specific fields while stripping unsigned thinking blocks
+    that Claude would reject.
+
+    Returns:
+      The formatted assistant message dictionary.
+    """
+    message = {**self.extra, "role": "assistant", "content": self.text or None}
+    if self.calls:
+      message["tool_calls"] = [
+          {
+              **c["extra"],
+              "id": c["id"],
+              "type": "function",
+              "function": {
+                  **c["function_extra"],
+                  "name": c["name"],
+                  "arguments": c["arguments"],
+              },
+          }
+          for c in self.calls.values()
+      ]
+    if self.reasoning:
+      message["reasoning_content"] = self.reasoning
+    return drop_thinking(message, unless=signed)
+
+
+class OutOfTime(Exception):  # pylint: disable=g-bad-exception-name
+  """Raised when retrying a failed model call would exceed the time budget."""
+
+
+class CutOff(asyncio.TimeoutError):  # pylint: disable=g-bad-exception-name
+  """Raised when a streamed reply is cut off by its per-call deadline."""
+
+
+class StreamBadRequest(openai.OpenAIError):  # pylint: disable=g-bad-exception-name
+  """Raised when an SSE stream reports a non-retryable bad request error.
+
+  OpenAI streams report errors via `type` and `code` strings (such as
+  `invalid_request_error` or `context_length_exceeded`) instead of an HTTP 400
+  status. Treating them as 400-equivalent allows `remedy()` to adjust the
+  request rather than retrying it unchanged.
+  """
+
+
+# `type` or `code` values of an in-stream error that mark a bad request
+BAD_REQUEST = frozenset({
+    "invalid_request_error",
+    "context_length_exceeded",
+    "invalid_value",
+    "invalid_prompt",
+})
+
+
+def stream_error(error: Any) -> openai.OpenAIError:
+  """Classifies an in-stream error object as a bad request or a truncated stream.
+
+  Args:
+    error: Error object or dict reported inside an SSE stream.
+
+  Returns:
+    `StreamBadRequest` if the error type, code, or message indicates an invalid
+    request or context overflow; otherwise `StreamCut` so the call is retried.
+  """
+  def field(name: str) -> Any:
+    if isinstance(error, dict):
+      return error.get(name)
+    return getattr(error, name, None)
+
+  message = str(field("message") or "")
+  named = {field("type"), field("code")} & BAD_REQUEST
+  if named or CONTEXT_FULL.search(message):
+    return StreamBadRequest(message)
+  return StreamCut(f"the stream reported an error: {message}")
+
+
+class StreamCut(openai.OpenAIError):  # pylint: disable=g-bad-exception-name
+  """Raised when an SSE stream ends before reporting a finish reason.
+
+  Indicates a dropped connection, proxy timeout, or transient in-stream error.
+  The partial response is discarded and the call is retried.
+  """
+
+
+class Agent:
+  """Manages the conversation, tool execution, and context compaction loop."""
+
+  def __init__(self, session: taskbridge.Session):
+    self.session = session
+    self.tools = list(TOOLS)
+    self.mcp: dict[str, tuple[MCPServer, dict[str, Any]]] = {}
+    self.messages: list[dict[str, Any]] = []
+    self.prompt_tokens = 0
+    # Each call asks for output_limit(): output_ceiling (MAX_OUTPUT_TOKENS,
+    # lowered by shrink_output when the endpoint refuses that many), or less
+    # when the context window has less room beside the prompt.
+    self.output_ceiling = int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
+    self.context_window: int | None = None  # learned from a context-full error
+    self.max_output = self.output_ceiling  # the limit the last call asked for
+    # max_tokens once an endpoint refuses this one
+    self.token_limit = "max_completion_tokens"
+    # empty once an endpoint refuses it
+    self.effort = {"reasoning_effort": EFFORT}
+    # whether calls go to the Responses API rather than Chat Completions
+    self.responses = MODEL.lower().startswith(RESPONSES_MODELS)
+    self.finish_margin = FINISH_MARGIN_SEC
+    self.settlement_input_failures = 0
+
+  async def run(self) -> str:
+    """Runs the agent tool-calling loop until the task is complete.
+
+    Returns:
+      The final summary message produced by the agent.
+    """
+    mcp = await self.connect_mcp()
+    left = self.session.time_left()
+    # time kept for the final summary: FINISH_MARGIN_SEC, or a quarter of a
+    # short task's time
+    self.finish_margin = (
+        FINISH_MARGIN_SEC
+        if left is None
+        else min(FINISH_MARGIN_SEC, max(left, 0) / 4)
+    )
+    self.messages = [
+        {
+            "role": "system",
+            "content": SYSTEM.format(
+                workdir=self.session.workdir,
+                mcp=mcp,
+                minutes=int(left / 60) if left else "unlimited",
+            ),
+        },
+        {"role": "user", "content": self.session.instruction},
+    ]
+    # head: the text of an answer cut off at the output limit
+    nudges, head = 0, ""
+    deliverables = named_deliverables(self.session.instruction)
+    verification_retries = 0
+    while True:
+      left = self.session.time_left()
+      if left is not None and left < self.finish_margin:
+        return await self.finish("Time is almost up.")
+      try:
+        reply = await self.complete(head=head)
+      except OutOfTime:
+        return await self.finish(
+            "Time is almost up, and the model is not answering."
+        )
+      # what it streamed is the answer if the summary call fails too
+      except CutOff:
+        return await self.finish("Time is almost up.")
+      arguments = [parse_arguments(call) for call in reply.calls.values()]
+      if reply.text or reply.calls:
+        # A turn with neither (its output went to hidden reasoning, or a content
+        # filter stopped it) is not sent back: endpoints refuse an assistant
+        # message with null content and no tool calls.
+        self.messages.append(reply.message())
+      text = visible(head + reply.text)
+      if text:
+        self.session.final_message = text
+      if not reply.calls:
+        if visible(reply.text) and reply.finish == "length":
+          # cut off at the output limit: ask for the rest, and reset the
+          # empty-turn count
+          nudges, head = 0, head + reply.text
+          self.messages.append({
+              "role": "user",
+              "content": (
+                  f"Your reply was cut off at the {self.max_output}-token"
+                  " output limit. Continue where it stopped, and put long"
+                  " content in files with write_file rather than in a reply."
+              ),
+          })
+          continue
+        if (visible(reply.text) or nudges >= 2) and deliverables:
+          issues = await self.deliverable_issues(deliverables)
+          if issues and verification_retries < 2:
+            verification_retries += 1
+            detail = "; ".join(issues)
+            await self.session.log(f"deliverable verification: {detail}")
+            self.messages.append({
+                "role": "user",
+                "content": (
+                    f"Deliverable verification: {detail}. Check the task's required"
+                    " output location and complete the deliverable if possible."
+                    " If you cannot, explain the blocker rather than claiming success."
+                ),
+            })
+            continue
+          if issues:
+            detail = "; ".join(issues)
+            await self.session.log(f"deliverable verification incomplete: {detail}")
+            return (
+                f"Deliverable verification: {detail}.\n\n"
+                "Unverified agent summary:\n" + (text or self.session.final_message)
+            )
+        if visible(reply.text) or nudges >= 2:
+          return text or self.session.final_message
+        nudges += 1  # only consecutive empty turns end the run
+        self.messages.append({
+            "role": "user",
+            "content": (
+                "Continue the task; when it is done, answer with "
+                "your summary of the deliverables."
+            ),
+        })
+        continue
+      nudges, head = 0, ""
+      for call, args in zip(reply.calls.values(), arguments):
+        result = (
+            await self.run_tool(call["name"], args)
+            if isinstance(args, dict)
+            else args
+        )
+        if reply.finish == "length" and isinstance(args, str):
+          result += (
+              f" Your reply hit the {self.max_output}-token output limit; write"
+              " large files in parts."
+          )
+        self.messages.append(
+            {"role": "tool", "tool_call_id": call["id"], "content": result}
+        )
+      left = self.session.time_left()
+      if left is not None:
+        self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
+      if self.prompt_tokens > self.compact_at():
+        await self.compact()
+
+  async def finish(self, why: str) -> str:
+    """Prompts the model for a final summary without tools when time is up.
+
+    Args:
+      why: Reason string prepended to the wrap-up prompt.
+
+    Returns:
+      The final summary text, falling back to `self.session.final_message`.
+    """
+    self.messages.append({
+        "role": "user",
+        "content": (
+            f"{why} Stop working now and answer with your final "
+            "summary: what you delivered, where, and the key results."
+        ),
+    })
+    left = self.session.time_left()
+    # the summary call gets taskbridge.time_share(left, 30) seconds, and at
+    # least 5
+    reserve = (
+        0 if left is None else left - max(5, taskbridge.time_share(left, 30))
+    )
+    try:
+      text = visible(
+          (
+              await self.complete(tool_choice="none", reserve=reserve, head="")
+          ).text
+      )
+    except (CutOff, openai.OpenAIError, OutOfTime):
+      text = ""
+    summary = text or self.session.final_message
+    if named_deliverables(self.session.instruction):
+      return (
+          "Deliverable verification was not completed before the time limit.\n\n"
+          "Unverified agent summary:\n" + summary
+      )
+    return summary
+
+  async def connect_mcp(self) -> str:
+    """Connects to the task's MCP servers and registers their tools.
+
+    Exposes a small set of MCP tools directly as OpenAI functions; for larger
+    tool sets, lists their names in the system prompt and exposes `mcp_find`
+    and `mcp_call`.
+
+    Returns:
+      The system-prompt section describing the available MCP tools.
+    """
+    for spec in self.session.mcp_servers:
+      server = MCPServer(self.session, spec)
+      try:
+        await server.start()
+      except (taskbridge.TaskError, RuntimeError, ValueError) as exc:
+        await self.session.log(f"MCP server {server.name} unavailable: {exc}")
+        continue
+      for t in server.tools:
+        name = re.sub(r"[^A-Za-z0-9_-]", "_", f"{server.name}__{t['name']}")
+        self.mcp[unique_name(name, self.mcp)] = (server, t)
+      await self.session.log(
+          f"MCP server {server.name}: {len(server.tools)} tools"
+      )
+    if not self.mcp:
+      return ""
+    functions = [
+        {
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": (t.get("description") or t["name"])[:1024],
+                "parameters": (
+                    {
+                        k: v
+                        for k, v in (t.get("inputSchema") or {}).items()
+                        if k != "$schema"
+                    }
+                    or {"type": "object", "properties": {}}
+                ),
+            },
+        }
+        for name, (_, t) in self.mcp.items()
+    ]
+    if (
+        len(json.dumps(functions)) <= DIRECT_MCP_CHARS
+        and len(self.tools) + len(functions) <= MAX_TOOLS
+    ):
+      self.tools += functions
+      return MCP_DIRECT
+    self.tools += MCP_TOOLS
+    servers: dict[str, list[str]] = {}
+    for name, (server, _) in self.mcp.items():
+      servers.setdefault(server.name, []).append(name)
+    return MCP_CATALOG.format(
+        catalog="\n".join(
+            f"{s}: {', '.join(names)}" for s, names in servers.items()
+        )
+    )
+
+  def find_mcp(self, query: str) -> str:
+    """Finds MCP tools matching `query` and formats their schemas.
+
+    Returns as many matching tool schemas as fit within `TOOL_RESULT_CHARS`
+    (always at least one, without truncating any individual schema).
+
+    Args:
+      query: Tool name or search keywords.
+
+    Returns:
+      Formatted descriptions and JSON parameter schemas of matching tools.
+    """
+    words = [w for w in re.split(r"[^a-z0-9]+", query.lower()) if w]
+
+    def score(item):
+      name, (_, t) = item
+      text = f"{name} {t.get('description') or ''}".lower()
+      return (
+          (query == name) * 100
+          + sum(w in name.lower() for w in words) * 3
+          + sum(w in text for w in words)
+      )
+
+    best = [
+        item
+        for item in sorted(self.mcp.items(), key=score, reverse=True)[:8]
+        if score(item) > 0
+    ]
+    if not best:
+      return (
+          f"no tool matches {query!r}; the names are listed in the system"
+          " prompt"
+      )
+    found = [
+        f"{name}: {(t.get('description') or '')[:400]}\nparameters:"
+        f" {json.dumps(t.get('inputSchema') or {})}"
+        for name, (_, t) in best
+    ]
+    while len(found) > 1 and len("\n\n".join(found)) > TOOL_RESULT_CHARS:
+      found.pop()
+    return "\n\n".join(found)
+
+  async def complete(
+      self,
+      tool_choice: str = "auto",
+      reserve: float | None = None,
+      head: str | None = None,
+  ) -> Reply:
+    """Streams one model completion with retries and context-limit recovery.
+
+    Stops streaming `reserve` seconds before the task deadline. Automatically
+    adapts token limit parameters, shrinks output ceilings, or compacts the
+    conversation when the endpoint reports a context-length error.
+
+    Args:
+      tool_choice: OpenAI `tool_choice` value (`"auto"` or `"none"`).
+      reserve: Seconds before the task deadline at which to cut off the call.
+      head: Prefix text from a prior length-truncated reply, if continuing.
+
+    Returns:
+      The completed `Reply` object.
+
+    Raises:
+      OutOfTime: If a transient error occurs and there is not enough time left
+        to wait and retry.
+      CutOff: If the response is still streaming when `reserve` is reached.
+      openai.APIError: If a non-retryable API error occurs or retries are
+        exhausted.
+      StreamCut: If every stream, retries included, ends without a finish
+        reason.
+    """
+    reserve = self.finish_margin if reserve is None else reserve
+    waits = iter(RETRY_WAITS)
+    while True:
+      try:
+        reply = await self.stream(self.messages, tool_choice, reserve, head)
+        if reply.finish is None:
+          raise StreamCut("the stream ended without a finish reason")
+        await self.record(reply)
+        return reply
+      except openai.APIStatusError as exc:
+        if exc.status_code == 400 and await self.remedy(str(exc)):
+          continue
+        if not (exc.status_code in (408, 409, 429) or exc.status_code >= 500):
+          raise
+        failure = exc
+      except StreamBadRequest as exc:
+        if await self.remedy(str(exc)):
+          continue
+        raise
+      # a connection error, a timeout, or a stream that errored or ended early
+      except (openai.APIError, StreamCut) as exc:
+        failure = exc
+      wait = next(waits, None)
+      if wait is None:
+        raise failure
+      left = self.session.time_left()
+      if left is not None and left - wait < reserve:
+        await self.session.log(
+            f"model call failed ({str(failure)[:300]}); no time left to wait"
+            f" {wait}s"
+        )
+        raise OutOfTime(str(failure)[:300]) from failure
+      await self.session.log(
+          f"model call failed ({str(failure)[:300]}); again in {wait}s"
+      )
+      await asyncio.sleep(wait)
+
+  async def remedy(self, error: str) -> bool:
+    """Adjusts request parameters for the next call after a bad request.
+
+    Args:
+      error: The error message returned by a 400 response or stream failure.
+
+    Returns:
+      True if the request parameters were adjusted and the call can be retried.
+    """
+    if CONTEXT_FULL.search(error):
+      # The conversation does not fit. Try in this order:
+      # 1. fewer output tokens, when the error shows that alone makes room
+      #    (restored as the prompt shrinks);
+      # 2. compact() what the model has already read;
+      # 3. fewer output tokens anyway, when the error did not give the
+      #    prompt's size;
+      # 4. cut_unread(), the tool results the model has not read yet.
+      sent, measured = self.max_output, self.learn_context(error)
+      if (
+          measured
+          and self.room() >= MIN_OUTPUT
+          and self.output_limit() < sent
+      ):
+        return True
+      return bool(
+          await self.compact(force=True)
+          or (not measured and self.output_limit() < sent)
+          or self.cut_unread()
+      )
+    return (
+        self.use_responses(error)
+        or self.use_max_tokens(error)
+        or self.drop_effort(error)
+        or self.shrink_output(error)
+    )
+
+  def use_responses(self, error: str) -> bool:
+    """Switches to the Responses API if a Chat Completions 400 points there.
+
+    Args:
+      error: Error message string from a 400 `APIStatusError`.
+
+    Returns:
+      `True` if calls now go to the Responses API.
+    """
+    if self.responses or not RESPONSES_ONLY.search(error):
+      return False
+    self.responses = True
+    return True
+
+  def use_max_tokens(self, error: str) -> bool:
+    """Switches to `max_tokens` if `error` rejects `max_completion_tokens`.
+
+    Args:
+      error: Error message string from a 400 `APIStatusError`.
+
+    Returns:
+      `True` if the token limit parameter was switched to `max_tokens`.
+    """
+    if (
+        self.token_limit != "max_completion_tokens"
+        or "max_completion_tokens" not in error
+        or not UNSUPPORTED.search(error)
+    ):
+      return False
+    self.token_limit = "max_tokens"
+    return True
+
+  def drop_effort(self, error: str) -> bool:
+    """Stops sending `reasoning_effort` once an endpoint refuses it.
+
+    A model without reasoning, or a server that does not know the parameter,
+    answers `400` naming it (`reasoning.effort` on the Responses API).
+
+    Args:
+      error: Error message string from a 400 `APIStatusError`.
+
+    Returns:
+      `True` if `reasoning_effort` was being sent and is now dropped.
+    """
+    if not self.effort or not re.search(r"reasoning[._]effort", error):
+      return False
+    self.effort = {}
+    return True
+
+  def shrink_output(self, error: str) -> bool:
+    """Lowers `output_ceiling` when `error` indicates a smaller output limit.
+
+    Args:
+      error: Error message string from a 400 `APIStatusError`.
+
+    Returns:
+      `True` if `output_ceiling` was reduced, else `False`.
+    """
+    if UNSUPPORTED.search(error):
+      return False
+    limit = re.search(r"(\d+)\s*\(exclusive\)", error)
+    stated = re.search(
+        r"at most (\d+)|(\d+), which is the maximum|maximum (?:allowed"
+        r" )?(?:number of )?(?:output|"
+        r"completion) tokens (?:is |of )?(\d+)",
+        error,
+        re.I,
+    )
+    if limit:
+      new = int(limit.group(1)) - 1
+    elif stated:
+      new = int(next(g for g in stated.groups() if g))
+    elif re.search(
+        r"max_?(completion_)?tokens|maxOutputTokens|output tokens", error, re.I
+    ):
+      new = self.max_output // 2
+    else:
+      return False
+    if new >= self.max_output or new < MIN_OUTPUT:
+      return False
+    self.output_ceiling = new
+    return True
+
+  def learn_context(self, error: str) -> bool:
+    """Extracts context window and prompt token counts from `error`.
+
+    Args:
+      error: Error message string from a context-length `APIStatusError`.
+
+    Returns:
+      `True` if both `context_window` and `prompt_tokens` are now known.
+    """
+    window, prompt = WINDOW_RE.search(error), PROMPT_RE.search(error)
+    if window:
+      self.context_window = int(next(g for g in window.groups() if g))
+    if prompt:
+      self.prompt_tokens = int(next(g for g in prompt.groups() if g))
+    return bool(prompt and self.context_window)
+
+  def room(self) -> int | None:
+    """Returns remaining output token capacity in the known context window.
+
+    Returns:
+      Available tokens beside the prompt, or `None` if the window size is
+      unknown.
+    """
+    return (
+        self.context_window - self.prompt_tokens - CONTEXT_MARGIN
+        if self.context_window
+        else None
+    )
+
+  def output_limit(self) -> int:
+    """Computes the max output tokens to request on the next completion call.
+
+    Returns:
+      `output_ceiling`, clamped down to `room()` when known (never below
+      `MIN_OUTPUT`).
+    """
+    room = self.room()
+    return (
+        self.output_ceiling
+        if room is None
+        else max(MIN_OUTPUT, min(self.output_ceiling, room))
+    )
+
+  def compact_at(self) -> int:
+    """Returns the prompt token threshold at which to trigger compaction.
+
+    Returns:
+      `COMPACT_AT_TOKENS`, or a lower threshold when the known context window
+      requires more room for output.
+    """
+    if not self.context_window:
+      return COMPACT_AT_TOKENS
+    room = min(self.output_ceiling, self.context_window // 2)
+    return max(
+        self.context_window // 4,
+        min(COMPACT_AT_TOKENS, self.context_window - room - CONTEXT_MARGIN),
+    )
+
+  def estimate_prompt_tokens(self) -> int:
+    """Estimates prompt token count at four JSON characters per token.
+
+    Skips `output_items`, which repeat a Responses API turn's text and calls
+    plus encrypted reasoning whose length does not track its token count.
+
+    Returns:
+      Estimated number of tokens in `self.messages`.
+    """
+    return (
+        sum(
+            len(json.dumps({k: v for k, v in m.items() if k != "output_items"}))
+            for m in self.messages
+        )
+        // 4
+    )
+
+  async def stream(
+      self,
+      messages: list[dict[str, Any]],
+      tool_choice: str,
+      reserve: float,
+      head: str | None = None,
+  ) -> Reply:
+    """Streams a single chat completion call up to `reserve` seconds before end.
+
+    If `head` is provided and the stream is cut off or cancelled, updates
+    `self.session.final_message` with `visible(head + reply.text)`.
+
+    Args:
+      messages: Conversation message list to send.
+      tool_choice: OpenAI `tool_choice` setting (`"auto"` or `"none"`).
+      reserve: Seconds to hold back before the session deadline.
+      head: Prefix text from an earlier truncated response, or `None`.
+
+    Returns:
+      The accumulated `Reply` instance.
+
+    Raises:
+      CutOff: If the stream times out at `left - reserve`.
+      asyncio.CancelledError: If the task is cancelled during streaming.
+    """
+    left = self.session.time_left()
+    self.max_output = self.output_limit()
+    reply = Reply()
+    started = asyncio.get_running_loop().time()
+
+    async def progress():
+      while True:
+        await asyncio.sleep(MODEL_PROGRESS_INTERVAL)
+        elapsed = int(asyncio.get_running_loop().time() - started)
+        await self.session.log(
+            f"model request still in progress ({elapsed}s elapsed);"
+            " no completed response yet"
+        )
+
+    async def read():
+      if self.responses:
+        await self.respond(reply, messages, tool_choice)
+        return
+      stream = await client.chat.completions.create(
+          model=MODEL,
+          messages=marked(messages),
+          tools=self.tools,
+          tool_choice=tool_choice,
+          stream=True,
+          stream_options={"include_usage": True},
+          **self.effort,
+          **{self.token_limit: self.max_output},
+      )
+      async for chunk in stream:
+        reply.usage = chunk.usage or reply.usage
+        if not chunk.choices:
+          continue
+        delta = chunk.choices[0].delta
+        reply.finish = chunk.choices[0].finish_reason or reply.finish
+        reply.text += delta.content or ""
+        reply.reasoning += (
+            getattr(delta, "reasoning_content", None)
+            or getattr(delta, "reasoning", None)
+            or ""
+        )
+        reply.extra = merged(reply.extra, extra_fields(delta, DELTA_FIELDS))
+        for part in delta.tool_calls or []:
+          reply.add_call(part)
+
+    await self.session.log("model request started")
+    progress_task = asyncio.create_task(progress())
+    try:
+      await asyncio.wait_for(read(), None if left is None else left - reserve)
+    except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+      if head is not None:
+        self.session.final_message = (
+            visible(head + reply.text) or self.session.final_message
+        )
+      if isinstance(exc, asyncio.CancelledError):
+        raise
+      raise CutOff() from None
+    except openai.APIError as exc:
+      # the SDK raises an error sent inside a chat stream as an APIError
+      said = {
+          "message": getattr(exc, "message", None) or str(exc),
+          "type": getattr(exc, "type", None),
+          "code": getattr(exc, "code", None),
+      }
+      if isinstance(exc, openai.APIStatusError) or isinstance(
+          stream_error(said), StreamCut
+      ):
+        raise
+      raise StreamBadRequest(said["message"]) from exc
+    finally:
+      progress_task.cancel()
+      with contextlib.suppress(asyncio.CancelledError):
+        await progress_task
+    for n, call in reply.calls.items():
+      call["id"] = call["id"] or f"call_{n}_{len(self.messages)}"
+      # some open models leak chat-template tokens into it
+      call["name"] = call["name"].split("<|")[0].strip()
+    return reply
+
+  async def respond(
+      self, reply: Reply, messages: list[dict[str, Any]], tool_choice: str
+  ) -> None:
+    """Streams a single Responses API call into `reply`.
+
+    Keeps the conversation in Chat Completions format and converts it on each
+    call via `response_input`. Because `store=False`, each response's output
+    items (including encrypted reasoning) are saved and echoed back on
+    subsequent turns. If the stream ends before `response.completed` or
+    `response.incomplete`, `reply.finish` remains `None` so the call is retried.
+
+    Args:
+      reply: The `Reply` to populate as events arrive.
+      messages: Conversation message list to send.
+      tool_choice: `"auto"` or `"none"`.
+
+    Raises:
+      StreamCut: If the stream reports a transient error.
+      StreamBadRequest: If the stream reports a non-retryable bad request.
+    """
+    effort = self.effort.get("reasoning_effort")
+    stream = await client.responses.create(
+        model=MODEL,
+        input=response_input(messages),
+        tools=[
+            {"type": "function", **t["function"], "strict": False}
+            for t in self.tools
+        ],
+        tool_choice=tool_choice,
+        stream=True,
+        store=False,
+        include=["reasoning.encrypted_content"],
+        max_output_tokens=self.max_output,
+        **({"reasoning": {"effort": effort}} if effort else {}),
+    )
+    async for event in stream:
+      kind = getattr(event, "type", "")
+      if kind == "response.output_text.delta":
+        reply.text += event.delta or ""
+      elif kind in ("error", "response.failed"):
+        raise stream_error(
+            getattr(getattr(event, "response", None), "error", None) or event
+        )
+      elif kind in ("response.completed", "response.incomplete"):
+        done = event.response
+        items = [i.model_dump(exclude_none=True) for i in done.output or []]
+        reply.extra = {"output_items": items}
+        reply.text = "".join(
+            part.get("text", "")
+            for item in items
+            if item.get("type") == "message"
+            for part in item.get("content") or []
+            if part.get("type") == "output_text"
+        )
+        for item in items:
+          if item.get("type") == "function_call":
+            reply.calls[len(reply.calls)] = {
+                "id": item.get("call_id") or "",
+                "name": item.get("name") or "",
+                "arguments": item.get("arguments") or "",
+                "extra": {},
+                "function_extra": {},
+            }
+        reply.usage = chat_usage(done.usage)
+        reason = getattr(done.incomplete_details, "reason", None)
+        if kind == "response.completed":
+          reply.finish = "tool_calls" if reply.calls else "stop"
+        else:
+          reply.finish = reason if reason == "content_filter" else "length"
+
+  async def record(self, reply: Reply) -> None:
+    """Updates `prompt_tokens` from `reply` and reports token usage.
+
+    Args:
+      reply: Completed `Reply` from `stream()`.
+    """
+    if reply.usage is None:
+      self.prompt_tokens = self.estimate_prompt_tokens()
+      return
+    self.prompt_tokens = reply.usage.prompt_tokens or 0
+    await self.report(reply)
+
+  async def report(self, reply: Reply) -> None:
+    """Reports token usage from `reply` to the evaluator session if present.
+
+    Args:
+      reply: Completed `Reply` whose `usage` should be reported.
+    """
+    usage = reply.usage
+    if usage is None:
+      return
+    cached = (
+        getattr(
+            getattr(usage, "prompt_tokens_details", None), "cached_tokens", 0
+        )
+        or 0
+    )
+    await self.session.usage(
+        MODEL, usage.prompt_tokens or 0, usage.completion_tokens or 0, cached
+    )
+
+  async def run_tool(self, name: str, args: dict[str, Any]) -> str:
+    """Dispatches a tool call by `name` and returns its clipped text output.
+
+    Args:
+      name: Tool function name (`bash`, `read_file`, `write_file`, `edit_file`,
+        `mcp_find`, `mcp_call`, or a direct MCP tool name).
+      args: Parsed tool arguments dictionary.
+
+    Returns:
+      The tool output or error string.
+    """
+    await self.session.log(f"{name} {json.dumps(args)[:400]}")
+    try:
+      if name == "mcp_call":
+        name, args = str(args.get("tool", "")), args.get("arguments") or {}
+        args = json.loads(args) if isinstance(args, str) else args
+        if name not in self.mcp:
+          return f"error: no tool named {name!r}; use mcp_find"
+      if name in self.mcp:
+        server, t = self.mcp[name]
+        return clip(await server.call(t["name"], args))
+      if name == "mcp_find":
+        return self.find_mcp(str(args.get("query", "")))
+      if name in ENGINEERING_DISPATCH:
+        return await ENGINEERING_DISPATCH[name](self, name, args, clip)
+      handler = {
+          "bash": self.bash,
+          "read_file": self.read_file,
+          "write_file": self.write_file,
+          "edit_file": self.edit_file,
+      }.get(name)
+      return (
+          clip(await handler(**args))
+          if handler
+          else f"error: there is no tool named {name}"
+      )
+    except taskbridge.TaskError as exc:
+      return f"error: {exc}"
+    except InputError as exc:
+      result = f"error: {type(exc).__name__}: {exc}"
+      if name == "check_clay_settlement":
+        self.settlement_input_failures += 1
+        if "numeric_provenance" in str(exc):
+          result += "\n" + SETTLEMENT_PROVENANCE_GUIDANCE
+        if self.settlement_input_failures >= 3:
+          result += (
+              "\nRepeated settlement input failures: review the project"
+              " evidence and schema before retrying. If required inputs"
+              " cannot be verified, report them as missing instead of guessing."
+          )
+      return result
+    except (
+        AttributeError,
+        KeyError,
+        TypeError,
+        ValueError,
+        RuntimeError,
+        UnicodeDecodeError,
+        yaml.YAMLError,
+        ArithmeticError,
+    ) as exc:
+      return f"error: {type(exc).__name__}: {exc}"
+
+  def path(self, path: str) -> str:
+    """Resolves `path` relative to `self.session.workdir` if not absolute.
+
+    Args:
+      path: Absolute or workdir-relative file path.
+
+    Returns:
+      The resolved container path string.
+    """
+    return (
+        path
+        if path.startswith("/")
+        else posixpath.join(self.session.workdir, path)
+    )
+
+  async def bash(self, command: str, timeout_sec: int = 120) -> str:
+    """Executes `command` with bash in the task container.
+
+    Args:
+      command: Shell command string to run.
+      timeout_sec: Timeout in seconds, cut to end before the time kept for the
+        final summary.
+
+    Returns:
+      Formatted exit code and command output string.
+    """
+    cap = int(self.session.limits.get("exec_timeout_sec") or 600)
+    left = self.session.time_left()
+    if left is not None:
+      cap = min(cap, max(1, int(left - self.finish_margin)))
+    result = await self.session.exec(
+        command, taskbridge.positive_int(timeout_sec, 120, cap)
+    )
+    note = " (timed out)" if result.get("timed_out") else ""
+    return (
+        "exit code"
+        f" {result['exit_code']}{note}\n{result['output'] or '(no output)'}"
+    )
+
+  async def find_task_file(self, name: str) -> dict[str, Any]:
+    """Search common task folders for an exact regular-file name."""
+    roots = list(dict.fromkeys(
+        root for root in [self.session.workdir, "/filesystem", "/app/output"]
+        if root and root != "/"
+    ))
+    command = "python3 -c " + shlex.quote(FILE_SEARCH_SCRIPT) + " " + shlex.quote(
+        name
+    ) + " " + shlex.quote(json.dumps(roots))
+    try:
+      result = await self.session.exec(command, 20)
+    except taskbridge.TaskError as exc:
+      return {"matches": [], "incomplete": True, "error": str(exc)}
+    if result.get("exit_code") != 0 or result.get("timed_out"):
+      return {
+          "matches": [], "incomplete": True,
+          "error": f"file search failed: {clip(str(result.get('output') or 'no output'), 1000)}",
+      }
+    try:
+      data = json.loads(result.get("output") or "")
+      if not isinstance(data, dict) or not isinstance(data.get("matches"), list):
+        raise ValueError("unexpected search response")
+      if not all(isinstance(item, str) for item in data["matches"]):
+        raise ValueError("unexpected search paths")
+      errors = data.get("errors")
+      if not isinstance(errors, list) or not all(isinstance(item, str) for item in errors):
+        raise ValueError("unexpected search errors")
+      if not isinstance(data.get("truncated"), bool):
+        raise ValueError("unexpected search status")
+    except (TypeError, ValueError) as exc:
+      return {"matches": [], "incomplete": True, "error": f"invalid search result: {exc}"}
+    return {
+        "matches": data["matches"],
+        "incomplete": data["truncated"] or bool(errors),
+        "error": "; ".join(errors),
+    }
+
+  async def deliverable_issues(self, names: list[str]) -> list[str]:
+    """Check named files, Word packages and explicitly located ZIP outputs."""
+    issues = []
+    for name in names:
+      if "/" in name and name.lower().endswith(".zip"):
+        path = name if name.startswith("/") else posixpath.join(self.session.workdir, name)
+        command = "python3 -c " + shlex.quote(ZIP_OUTPUT_CHECK_SCRIPT) + " " + shlex.quote(path)
+        try:
+          result = await self.session.exec(command, 20)
+          if result.get("exit_code") != 0 or result.get("timed_out"):
+            raise ValueError(f"check failed: {clip(str(result.get('output') or 'no output'), 1000)}")
+          check = json.loads(result.get("output") or "")
+          if (not isinstance(check, dict) or check.get("status") not in {"ok", "missing", "invalid", "unverified"}
+              or not isinstance(check.get("detail"), str)):
+            raise ValueError("unexpected check response")
+          if check["status"] == "missing":
+            issues.append(f"{name}: {check['detail']}")
+          elif check["status"] == "invalid":
+            issues.append(f"{name}: invalid ZIP: {check['detail']}")
+          elif check["status"] == "unverified":
+            issues.append(f"{name}: ZIP verification incomplete: {check['detail']}")
+        except (taskbridge.TaskError, TypeError, ValueError) as exc:
+          issues.append(f"{name}: ZIP verification failed: {exc}")
+        continue
+      search = await self.find_task_file(name)
+      if search["error"]:
+        issues.append(f"{name}: {search['error']}")
+      elif not search["matches"]:
+        issues.append(f"{name}: not found in checked task folders")
+        if search["incomplete"]:
+          issues.append(f"{name}: search was incomplete")
+      elif name.lower().endswith(".docx"):
+        command = (
+            "python3 -c " + shlex.quote(DOCX_CHECK_SCRIPT) + " "
+            + shlex.quote(json.dumps(search["matches"]))
+        )
+        try:
+          result = await self.session.exec(command, 20)
+          if result.get("exit_code") != 0 or result.get("timed_out"):
+            raise ValueError(
+                f"check failed: {clip(str(result.get('output') or 'no output'), 1000)}"
+            )
+          checks = json.loads(result.get("output") or "")
+          if (
+              not isinstance(checks, dict)
+              or set(checks) != set(search["matches"])
+              or not all(isinstance(value, str) for value in checks.values())
+          ):
+            raise ValueError("unexpected check response")
+          if not any(not error for error in checks.values()):
+            issues.append(
+                f"{name}: invalid DOCX package: "
+                + "; ".join(f"{path}: {error}" for path, error in checks.items())
+            )
+        except (taskbridge.TaskError, TypeError, ValueError) as exc:
+          issues.append(f"{name}: DOCX verification failed: {exc}")
+    if not issues:
+      from engineering.structural.diaphragms.a2_package_contract import a2_package_contract
+      from engineering.electrical.device_takeoff.package_contract import device_takeoff_package_contract
+
+      contract = a2_package_contract(self.session.instruction, names)
+      contract_label = "A2"
+      if contract is None:
+        contract = device_takeoff_package_contract(self.session.instruction, names)
+        contract_label = "device takeoff"
+      if contract is not None:
+        path = self.path(contract["archive_path"])
+        try:
+          from engineering.common.package_review import review_package
+
+          contents = await asyncio.wait_for(self.session.read_file(path), timeout=20)
+          report = review_package(contract, contents)
+          issues.extend(f"{contract['archive_path']}: {issue}" for issue in report["issues"])
+        except TimeoutError:
+          issues.append(f"{contract['archive_path']}: {contract_label} package verification timed out reading the archive")
+        except (taskbridge.TaskError, ImportError, InputError) as exc:
+          issues.append(f"{contract['archive_path']}: {contract_label} package verification failed: {exc}")
+    return issues
+
+  async def read_file(self, path: str) -> str:
+    """Reads a UTF-8 text file from `path` in the task container.
+
+    Args:
+      path: File path inside the task container.
+
+    Returns:
+      Decoded file contents, or a notice if the file is binary or empty.
+    """
+    try:
+      data = await self.session.read_file(self.path(path))
+    except taskbridge.TaskError as exc:
+      if "no such file or directory" not in str(exc).lower():
+        raise
+      name = posixpath.basename(path)
+      if not name or name in (".", ".."):
+        raise
+      search = await self.find_task_file(name)
+      if search["error"]:
+        return f"error: {exc}; exact-name search failed: {search['error']}"
+      if search["matches"]:
+        return (
+            f"error: {exc}; exact-name matches in task folders:\n"
+            + "\n".join(search["matches"])
+        )
+      note = " (search incomplete)" if search["incomplete"] else ""
+      return f"error: {exc}; no exact-name matches in checked task folders{note}"
+    if b"\0" in data[:8192]:
+      return (
+          f"{path} is a binary file ({len(data)} bytes); inspect it with bash"
+          " (python3, unzip -l, ...)"
+      )
+    return data.decode("utf-8", "replace") or "(empty file)"
+
+  async def write_file(
+      self, path: str, content: str, append: bool = False
+  ) -> str:
+    """Writes or appends `content` to `path` in the task container.
+
+    Args:
+      path: Destination file path inside the task container.
+      content: Text content to write.
+      append: Whether to append to the file instead of overwriting.
+
+    Returns:
+      Confirmation string with the resulting file size in bytes.
+    """
+    size = await self.session.write_file(
+        self.path(path), content, append=bool(append)
+    )
+    return f"{path} now holds {size} bytes"
+
+  async def edit_file(
+      self, path: str, old_text: str, new_text: str, replace_all: bool = False
+  ) -> str:
+    """Replaces `old_text` with `new_text` in `path` inside the task container.
+
+    Args:
+      path: Target file path inside the task container.
+      old_text: Substring to search for.
+      new_text: Replacement string.
+      replace_all: Whether to replace all occurrences instead of requiring one.
+
+    Returns:
+      Confirmation string or an error message if `old_text` is missing or
+      ambiguous.
+    """
+    text = (await self.session.read_file(self.path(path))).decode("utf-8")
+    count = text.count(old_text) if old_text else 0
+    if count == 0:
+      return f"error: old_text was not found in {path}"
+    if count > 1 and not replace_all:
+      return (
+          f"error: old_text occurs {count} times in {path}; add context to make"
+          " it unique, or set replace_all"
+      )
+    await self.session.write_file(
+        self.path(path),
+        text.replace(old_text, new_text, -1 if replace_all else 1),
+    )
+    return f"replaced {count if replace_all else 1} occurrence(s) in {path}"
+
+  def unread(self) -> list[dict[str, Any]]:
+    """Returns tool result messages appended after the last assistant turn.
+
+    Returns:
+      List of unread `"tool"` role message dictionaries.
+    """
+    last = max(
+        (n for n, m in enumerate(self.messages) if m["role"] == "assistant"),
+        default=0,
+    )
+    return [m for m in self.messages[last:] if m["role"] == "tool"]
+
+  async def compact(self, force: bool = False) -> bool:
+    """Compacts conversation history without modifying unread tool results.
+
+    First truncates older read tool outputs (keeping `KEEP_RECENT_RESULTS`
+    unless `force` is `True`). If that is insufficient, summarizes older turns
+    via a model call. Claude's thinking blocks stay on the kept turns: a block's
+    signature does not depend on the turns before it, and Claude refuses a tool
+    loop whose newest turn lost its block.
+
+    Args:
+      force: Whether compaction was triggered by a context-full error.
+
+    Returns:
+      `True` if any tool results were truncated or turns were summarized.
+    """
+    unread = {id(m) for m in self.unread()}
+    results = [
+        (n, m) for n, m in enumerate(self.messages) if m["role"] == "tool"
+    ]
+    # with `force`, the endpoint's own count of the prompt wins when it is
+    # larger: the estimate can run low
+    cuts, size = [], max(
+        self.estimate_prompt_tokens(), self.prompt_tokens if force else 0
+    )
+    for n, m in results if force else results[:-KEEP_RECENT_RESULTS]:
+      if force and self.context_window and size <= self.compact_at():
+        break
+      if len(m["content"]) > 600 and id(m) not in unread:
+        size -= (len(m["content"]) - 400) // 4
+        m["content"] = (
+            m["content"][:400]
+            + "\n[... removed to save context; run the tool again if needed"
+            " ...]"
+        )
+        cuts.append(n)
+    if cuts:
+      await self.session.log(f"context: cut {len(cuts)} old tool results")
+      self.prompt_tokens = self.estimate_prompt_tokens()
+      if (
+          not force
+          or not self.context_window
+          or self.prompt_tokens <= self.compact_at()
+      ):
+        return True
+    cut = len(self.messages) - 6
+    # the kept turns must not start with tool results whose call was replaced by
+    # the notes
+    while cut > 3 and self.messages[cut]["role"] == "tool":
+      cut -= 1
+    if cut < 10:  # too few turns to be worth a notes call
+      return bool(cuts)
+    try:
+      notes = await self.stream(
+          self.messages[:cut] + [{"role": "user", "content": SUMMARY_PROMPT}],
+          "none",
+          self.finish_margin,
+      )
+    except (openai.APIError, StreamCut, asyncio.TimeoutError) as exc:
+      await self.session.log(
+          f"context: notes failed ({str(exc)[:200] or 'out of time'})"
+      )
+      return bool(cuts)
+    await self.report(notes)
+    if notes.finish is None:
+      await self.session.log(
+          "context: the notes were cut short, so the turns are kept"
+      )
+      return bool(cuts)
+    text = visible(notes.text)
+    if not text:
+      await self.session.log(
+          "context: the notes came back empty, so the turns are kept"
+      )
+      return bool(cuts)
+    if notes.finish == "length":
+      text += "\n[the notes were cut off at the output limit]"
+    self.messages = (
+        self.messages[:2]
+        + [{
+            "role": "user",
+            "content": (
+                "Your notes on the work so far (earlier "
+                "turns were removed to save context):\n"
+                + text
+            ),
+        }]
+        + self.messages[cut:]
+    )
+    await self.session.log(f"context: replaced {cut - 2} messages with notes")
+    self.prompt_tokens = self.estimate_prompt_tokens()
+    return True
+
+  def cut_unread(self) -> bool:
+    """Truncates unread tool results as a last resort when context is full.
+
+    Clips each unread tool output exceeding `2 * UNREAD_KEEP` to an equal share
+    of the remaining context window (or halves it when the window size is
+    unknown).
+
+    Returns:
+      `True` if at least one unread tool result was shortened, else `False`.
+    """
+    unread = [m for m in self.unread() if len(m["content"]) > 2 * UNREAD_KEEP]
+    if not unread:
+      return False
+    share = None
+    if self.context_window:
+      rest = (
+          self.estimate_prompt_tokens()
+          - sum(len(m["content"]) for m in unread) // 4
+      )
+      share = (self.compact_at() - rest) * 4 // len(unread)
+    for m in unread:
+      size = len(m["content"])
+      # a share within 100 characters of the size would barely shrink it
+      keep = size // 2 if share is None or share >= size - 100 else share
+      m["content"] = clip(m["content"], max(UNREAD_KEEP, keep))
+    self.prompt_tokens = self.estimate_prompt_tokens()
+    return True
+
+
+async def solve(session: taskbridge.Session) -> str:
+  """Runs `Agent` on `session` and returns the final answer.
+
+  Args:
+    session: Active task session.
+
+  Returns:
+    The final summary string returned by the agent.
+  """
+  print(
+      f"task: workdir {session.workdir}, model {MODEL},"
+      f" {len(session.mcp_servers)} MCP server(s)",
+      file=sys.stderr,
+  )
+  return await Agent(session).run()
+
+
+if __name__ == "__main__":
+  taskbridge.run(solve)

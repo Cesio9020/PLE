@@ -1,0 +1,80 @@
+"""Tests for independent, partial IFC bounding-box screening."""
+
+import asyncio
+import json
+import unittest
+
+import ifcopenshell
+import yaml
+
+from engineering.civil.site_layout.site_ifc import create_site_ifc
+from engineering.common.ifc_geometry import check_ifc_geometry_candidates
+from engineering.common.validation import InputError
+from harness import Agent
+from tests.civil.test_site_ifc import example
+
+
+def fixture(x_min):
+    layout = example()
+    layout["buildings"][1]["footprint"]["x_min"] = x_min
+    layout["buildings"][1]["height_m"] = 3
+    source = create_site_ifc(layout).encode()
+    model = ifcopenshell.file.from_string(source.decode())
+    ids = [item.GlobalId for item in model.by_type("IfcBuilding")]
+    data = {"ifc_path": "model.ifc", "product_ids": ids,
+            "overlap_tolerance_mm": 2, "evidence": "synthetic selected buildings"}
+    return data, source
+
+
+class IFCGeometryCandidatesTests(unittest.TestCase):
+    def test_overlap_threshold_and_real_world_coordinates(self):
+        data, source = fixture(49.997)
+        report = check_ifc_geometry_candidates(data, source)
+        self.assertEqual(report["status"], "partial")
+        self.assertGreater(report["schema_issue_count"], 0)
+        self.assertEqual(len(report["candidate_pairs"]), 1)
+        self.assertAlmostEqual(report["candidate_pairs"][0]["bounds_overlap_mm"][0], 3)
+        self.assertEqual(report["products"][0]["bounds_min_m"], [-10, 0, 0])
+        self.assertIn("not proof of solid intersection", report["limitations"])
+        data, source = fixture(49.999)
+        self.assertEqual(check_ifc_geometry_candidates(data, source)["candidate_pairs"], [])
+
+    def test_invalid_or_missing_selected_product(self):
+        data, source = fixture(49)
+        with self.assertRaisesRegex(InputError, "IFC parsing failed"):
+            check_ifc_geometry_candidates(data, b"not an IFC")
+        data["product_ids"][0] = "not-a-global-id"
+        with self.assertRaisesRegex(InputError, "not found"):
+            check_ifc_geometry_candidates(data, source)
+
+    def test_harness_dispatch_and_input_protection(self):
+        data, source = fixture(49)
+
+        class FakeSession:
+            workdir = "/work"
+
+            def __init__(self):
+                self.writes = {}
+
+            async def log(self, _message):
+                pass
+
+            async def read_file(self, path):
+                return source if path == "model.ifc" else yaml.safe_dump(data).encode()
+
+            async def write_file(self, path, value):
+                self.writes[path] = value
+                return len(value)
+
+        session = FakeSession()
+        result = asyncio.run(Agent(session).run_tool(
+            "check_ifc_geometry_candidates", {"input_path": "input.yaml", "output_path": "out.json"}))
+        self.assertIn("1 bounding-box candidates", result)
+        self.assertEqual(len(json.loads(session.writes["out.json"])["candidate_pairs"]), 1)
+        result = asyncio.run(Agent(session).run_tool(
+            "check_ifc_geometry_candidates", {"input_path": "input.yaml", "output_path": "./model.ifc"}))
+        self.assertIn("output_path must differ from the input and IFC paths", result)
+
+
+if __name__ == "__main__":
+    unittest.main()

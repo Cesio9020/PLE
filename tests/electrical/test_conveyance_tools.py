@@ -1,0 +1,316 @@
+"""Focused tests of partial MV route and cost workbook tools."""
+
+import ast
+import asyncio
+from io import BytesIO, StringIO
+import math
+import operator
+import re
+import unittest
+
+from openpyxl import Workbook, load_workbook
+import ezdxf
+import yaml
+
+from engineering.common.validation import InputError
+from engineering.electrical.cable_design.conveyance_route import check_conveyance_route
+from engineering.electrical.cable_design.conveyance_workbook import HEADERS, create_conveyance_workbook
+from engineering.electrical.cable_design.conveyance_geometry import analyze_conveyance_geometry
+from engineering.electrical.cable_design.conveyance_coverage import review_conveyance_coverage
+from harness import Agent
+
+
+def template():
+    workbook = Workbook()
+    workbook.remove(workbook.active)
+    for name, headers in HEADERS.items():
+        workbook.create_sheet(name).append(headers.split())
+    output = BytesIO()
+    workbook.save(output)
+    return output.getvalue()
+
+
+def cost_input():
+    rows = {name: [] for name in HEADERS if name != "Markups"}
+    for n in range(1, 8):
+        item = f"C{n:02}"
+        typ = "RMC" if n == 5 else "CEDB"
+        rows["Items"].append({"item_id": item, "recommended_type": typ, "cable_size": "4/0",
+                              "sets": 1, "design_current_a": 100, "ampacity_per_set_a": 150,
+                              "route_length_ft": 100})
+        rows["Alternatives"].append({"item_id": item, "type": typ, "admissible": "Y",
+                                     "governing_clause": "example", "length_ft": 100,
+                                     "recommended": "Y"})
+        rows["Takeoff"].append({"item_id": item, "type": typ, "code": "TEST", "quantity": 1,
+                                "unit": "each", "labor_mh": 1, "labor_usd": 100,
+                                "equipment_usd": 0, "material_usd": 0, "subcontract_usd": 0})
+    rows["LaborRates"].append({"class": "wireman", "base_usd": 20, "fringe_usd": 8, "burden_pct": 0.1})
+    return {"template_path": "template.xlsx", "rows": rows, "bond_duration_months": 15,
+            "markups": {"jooh_pct": 0.095, "hooh_pct": 0.045, "profit_pct": 0.07,
+                        "escalation_factor": 1.02, "contingency_pct": 0.05, "sioh_pct": 0.057,
+                        "area_cost_factor_applied": 1, "wage_determination": "example"}}
+
+
+def arithmetic_formula(formula, cells):
+    expression = re.sub(r"\b[A-Z]+[0-9]+\b", lambda match: str(cells[match.group()]), formula[1:])
+    operations = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
+                  ast.Div: operator.truediv}
+
+    def calculate(node):
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+            return node.value
+        if isinstance(node, ast.BinOp) and type(node.op) in operations:
+            return operations[type(node.op)](calculate(node.left), calculate(node.right))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("MIN", "MAX"):
+            return {"MIN": min, "MAX": max}[node.func.id](*(calculate(arg) for arg in node.args))
+        raise ValueError(f"unsupported test formula: {ast.dump(node)}")
+
+    return calculate(ast.parse(expression, mode="eval").body)
+
+
+def drawing(points):
+    doc = ezdxf.new()
+    doc.header["$INSUNITS"] = 2
+    doc.modelspace().add_lwpolyline(points, dxfattribs={"layer": "selected"})
+    output = StringIO()
+    doc.write(output)
+    return output.getvalue().encode()
+
+
+def geometry_input():
+    return {"source_path": "plan.dxf", "source_evidence": "synthetic plan", "layer": "selected",
+            "vertices": [{"kind": "bend", "radius_ft": 25, "evidence": "synthetic"}],
+            "riser_elbows": [{"end": "start", "radius_ft": 3, "vertical_straight_ft": 4,
+                              "evidence": "synthetic"},
+                             {"end": "end", "radius_ft": 3, "vertical_straight_ft": 4,
+                              "evidence": "synthetic"}]}
+
+
+class ConveyanceTests(unittest.TestCase):
+    def test_dxf_geometry_bend_tangencies_and_terminal_risers(self):
+        result = analyze_conveyance_geometry(geometry_input(), drawing([(0, 0), (100, 0), (100, 100)]))
+        self.assertEqual([part["length_ft"] for part in result["plan_straights"]], [72, 72])
+        self.assertAlmostEqual(result["plan_bends"][0]["angle_deg"], 90)
+        self.assertEqual(result["plan_bends"][0]["entry_ft"], [75, 0])
+        self.assertAlmostEqual(result["plan_bends"][0]["exit_ft"][0], 100)
+        self.assertAlmostEqual(result["plan_bends"][0]["exit_ft"][1], 25)
+        self.assertAlmostEqual(result["centerline_length_ft"], 144 + 25 * math.pi / 2 + 3 * math.pi + 8)
+        with self.assertRaisesRegex(InputError, "cannot accommodate"):
+            analyze_conveyance_geometry(geometry_input(), drawing([(0, 0), (20, 0), (20, 20)]))
+        data = geometry_input()
+        data["vertices"][0] = {"kind": "straight", "evidence": "synthetic"}
+        with self.assertRaisesRegex(InputError, "not a straight-through"):
+            analyze_conveyance_geometry(data, drawing([(0, 0), (100, 0), (100, 100)]))
+
+    def test_adjacent_bends_share_straight_tangent_space(self):
+        data = geometry_input()
+        data["riser_elbows"] = []
+        data["vertices"] = [{"kind": "bend", "radius_ft": 25, "evidence": "synthetic"}] * 2
+        route = drawing([(0, 0), (100, 0), (100, 100), (200, 100)])
+        result = analyze_conveyance_geometry(data, route)
+        self.assertAlmostEqual(result["plan_straights"][1]["length_ft"], 50)
+        self.assertAlmostEqual(result["centerline_length_ft"], 200 + 25 * math.pi)
+        route = drawing([(0, 0), (100, 0), (100, 40), (200, 40)])
+        with self.assertRaisesRegex(InputError, "cannot accommodate"):
+            analyze_conveyance_geometry(data, route)
+
+    def test_route_tree_protection_and_continuity(self):
+        data = {
+            "evidence": "synthetic",
+            "segments": [
+                {"id": "trench", "method": "CE", "points_ft": [[0, 0], [10, 0]],
+                 "excavation_width_ft": 2, "cover_in": 36, "evidence": "plan"},
+                {"id": "bore", "method": "HDD", "points_ft": [[11, 0], [20, 0]],
+                 "excavation_width_ft": 0, "cover_in": 47, "evidence": "plan"},
+            ],
+            "trees": [
+                {"id": "T1", "point_ft": [5, 5], "dbh_in": 5, "status": "retained", "evidence": "survey"},
+                {"id": "T2", "point_ft": [15, 1], "dbh_in": 2, "status": "retained", "evidence": "survey"},
+                {"id": "T3", "point_ft": [5, 0], "dbh_in": 10, "status": "removed", "evidence": "survey"},
+            ],
+            "excavations": [{"id": "pit", "point_ft": [15, 4], "radius_ft": 3, "evidence": "plan"}],
+        }
+        result = check_conveyance_route(data)
+        self.assertEqual(result["length_ft"], 19)
+        self.assertFalse(result["segments"][1]["continuous_from_previous"])
+        self.assertEqual(result["segments"][0]["tree_interactions"][0]["comparison"], "fail")
+        self.assertEqual(result["segments"][1]["tree_interactions"][0]["comparison"], "fail")
+        self.assertEqual(result["excavations"][0]["tree_interactions"][0]["tree_id"], "T2")
+        data["segments"][1]["cover_in"] = 48
+        self.assertEqual(check_conveyance_route(data)["segments"][1]["tree_interactions"][0]["comparison"], "pass")
+        data["segments"][1]["method"] = "JS"
+        self.assertEqual(check_conveyance_route(data)["segments"][1]["tree_interactions"][0]["comparison"], "inconclusive")
+
+    def test_selected_utility_clearances(self):
+        data = {
+            "evidence": "synthetic",
+            "segments": [{"id": "S", "method": "CE", "points_ft": [[0, 0], [100, 0]],
+                          "excavation_width_ft": 4, "cover_in": 36, "evidence": "plan"}],
+            "trees": [], "excavations": [],
+            "utility_checks": [
+                {"id": "parallel", "segment_id": "S", "relation": "parallel",
+                 "points_ft": [[0, 7], [100, 7]], "route_width_in": 36, "route_height_in": 24,
+                 "route_top_depth_in": 36, "utility_diameter_in": 12, "utility_top_depth_in": 72,
+                 "evidence": "survey and profile"},
+                {"id": "crossing", "segment_id": "S", "relation": "crossing",
+                 "points_ft": [[50, -5], [50, 5]], "route_width_in": 36, "route_height_in": 24,
+                 "route_top_depth_in": 36, "utility_diameter_in": 12, "utility_top_depth_in": 72,
+                 "evidence": "survey and profile"},
+            ],
+        }
+        parallel, crossing = check_conveyance_route(data)["utility_checks"]
+        self.assertEqual(parallel["horizontal_edge_clearance_ft"], 5)
+        self.assertEqual(parallel["comparison"], "pass")
+        self.assertEqual(crossing["vertical_edge_clearance_in"], 12)
+        self.assertEqual(crossing["comparison"], "pass")
+        data["utility_checks"][1]["utility_top_depth_in"] = 71
+        self.assertEqual(check_conveyance_route(data)["utility_checks"][1]["comparison"], "fail")
+        data["utility_checks"][1]["points_ft"] = [[50, 5], [50, 10]]
+        with self.assertRaisesRegex(InputError, "must intersect"):
+            check_conveyance_route(data)
+
+    def test_workbook_live_formulas_and_inputs(self):
+        workbook = load_workbook(BytesIO(create_conveyance_workbook(cost_input(), template())), data_only=False)
+        self.assertEqual(set(workbook.sheetnames), set(HEADERS))
+        self.assertEqual(workbook["LaborRates"]["G2"].value, "=D2*(1+F2)+E2")
+        self.assertIn("SUMIFS(Takeoff!", workbook["Alternatives"]["G2"].value)
+        self.assertEqual(workbook["Alternatives"]["S2"].value, "=(Q2+R2)*Markups!$B$8")
+        self.assertEqual(workbook["Alternatives"]["U2"].value, "=T2/E2")
+        self.assertIn("MIN(MAX(B12-2000000,0),500000)*0.0075", workbook["Markups"]["B5"].value)
+        self.assertIn("MAX(B11-12,0)", workbook["Markups"]["B5"].value)
+        self.assertIn("Alternatives!$N$2:$N$8", workbook["Markups"]["B12"].value)
+        self.assertEqual(workbook["Markups"]["B11"].value, 15)
+        self.assertTrue(all(workbook["Alternatives"].cell(2, col).data_type == "f" for col in range(6, 22)))
+        self.assertEqual(workbook["Items"]["I2"].data_type, "f")
+
+    def test_cost_rejects_missing_recommendation_and_takeoff(self):
+        data = cost_input()
+        data["rows"]["Alternatives"][0]["recommended"] = "N"
+        with self.assertRaisesRegex(InputError, "exactly one"):
+            create_conveyance_workbook(data, template())
+        data = cost_input()
+        data["rows"]["Takeoff"].pop()
+        with self.assertRaisesRegex(InputError, "each alternative"):
+            create_conveyance_workbook(data, template())
+
+    def test_bond_formula_across_tiers_and_duration(self):
+        workbook = load_workbook(BytesIO(create_conveyance_workbook(cost_input(), template())))
+        formula = workbook["Markups"]["B5"].value
+        for basis, premium in ((100000, 2500), (400000, 7000), (2000000, 23000),
+                               (2500000, 26750), (3000000, 30000)):
+            self.assertAlmostEqual(arithmetic_formula(formula, {"B12": basis, "B11": 12}), premium / basis)
+            self.assertAlmostEqual(arithmetic_formula(formula, {"B12": basis, "B11": 15}),
+                                   premium * 1.03 / basis)
+
+    def test_labor_allocation_propagates_rates_and_hours(self):
+        data = cost_input()
+        data["rows"]["LaborRates"].append(
+            {"class": "foreman", "base_usd": 40, "fringe_usd": 12, "burden_pct": 0.2})
+        data["rows"]["Takeoff"][0].pop("labor_usd")
+        data["rows"]["Takeoff"][0]["labor_mh"] = 10
+        data["labor_allocations"] = [{"takeoff_row": 2, "crew": [
+            {"class": "wireman", "share": 0.6}, {"class": "foreman", "share": 0.4}]}]
+        workbook = load_workbook(BytesIO(create_conveyance_workbook(data, template())))
+        rate_formula = workbook["LaborRates"]["G2"].value
+        second_formula = workbook["LaborRates"]["G3"].value
+        takeoff_formula = workbook["Takeoff"]["G2"].value
+        second_rate = arithmetic_formula(second_formula, {"D3": 40, "F3": 0.2, "E3": 12})
+        for base, expected in ((20, 420), (30, 486)):
+            rate = arithmetic_formula(rate_formula, {"D2": base, "F2": 0.1, "E2": 8})
+            expression = takeoff_formula.replace("LaborRates!$G$2", str(rate)).replace(
+                "LaborRates!$G$3", str(second_rate))
+            self.assertAlmostEqual(arithmetic_formula(expression, {"F2": 10}), expected)
+        data["labor_allocations"][0]["crew"][0]["share"] = 0.5
+        with self.assertRaisesRegex(InputError, "shares must total"):
+            create_conveyance_workbook(data, template())
+
+    def test_workbook_coverage_reports_missing_items_pulls_and_citations(self):
+        data = cost_input()
+        payload = create_conveyance_workbook(data, template())
+        report = review_conveyance_coverage({"workbook_path": "w.xlsx", "evidence": "synthetic"}, payload)
+        self.assertEqual(report["comparison"], "issues_found")
+        self.assertTrue(any("C01: no cable pulls" in issue for issue in report["issues"]))
+        self.assertTrue(any("C05: expected one EMT alternative" in issue for issue in report["issues"]))
+        self.assertTrue(any("Register citation" in issue for issue in report["issues"]))
+
+        rows = data["rows"]
+        for n in range(1, 8):
+            item = f"C{n:02}"
+            rows["Segments"].append({"item_id": item, "seg_no": 1, "method": "RMC" if n == 5 else "CE",
+                                      "route": "0,0; 1,0"})
+            rows["Pulls"].append({"item_id": item, "pull_id": "P1", "from_id": "START", "to_id": "END",
+                                   "length_ft": 1, "max_tension_lb": 1, "max_sidewall_lb_per_ft": 0,
+                                   "jam_ratio": 3, "fill_pct": 30})
+            types = {"RMC", "EMT", "TRAY-EN", "TRAY-LD"} if n == 5 else {"CEDB", "UEDB", "DBC", "HDD", "OH"}
+            current = "RMC" if n == 5 else "CEDB"
+            for typ in sorted(types - {current}):
+                rows["Alternatives"].append({"item_id": item, "type": typ, "admissible": "N",
+                                             "governing_clause": "example", "length_ft": 100, "recommended": "N"})
+                rows["Takeoff"].append({"item_id": item, "type": typ, "code": "TEST", "quantity": 1,
+                                        "unit": "each", "labor_mh": 1, "labor_usd": 1,
+                                        "equipment_usd": 0, "material_usd": 0, "subcontract_usd": 0})
+        rows["Register"].append({"req_id": "R1", "document": "example", "clause": "1",
+                                 "requirement": "example", "applies_to": "ALL"})
+        payload = create_conveyance_workbook(data, template())
+        report = review_conveyance_coverage({"workbook_path": "w.xlsx", "evidence": "synthetic"}, payload)
+        self.assertEqual(report["comparison"], "selected_coverage_present", report["issues"])
+        rows["Structures"].append({"item_id": "C01", "structure_id": "MH1", "kind": "MH"})
+        payload = create_conveyance_workbook(data, template())
+        report = review_conveyance_coverage({"workbook_path": "w.xlsx", "evidence": "synthetic"}, payload)
+        self.assertTrue(any("C01: pulls do not connect" in issue for issue in report["issues"]))
+
+    def test_workbook_dispatch(self):
+        class FakeSession:
+            def __init__(self):
+                self.writes = {}
+
+            async def read_file(self, path):
+                return template() if path == "template.xlsx" else yaml.safe_dump(cost_input()).encode()
+
+            async def write_file(self, path, value):
+                self.writes[path] = value
+                return len(value)
+
+            async def log(self, _text):
+                pass
+
+        session = FakeSession()
+        message = asyncio.run(Agent(session).run_tool(
+            "create_conveyance_workbook", {"input_path": "in.yaml", "output_path": "out.xlsx"}))
+        self.assertIn("Checker status: partial", message)
+        self.assertEqual(load_workbook(BytesIO(session.writes["out.xlsx"]))["Alternatives"]["K2"].value,
+                         "=SUM(G2:J2)")
+
+    def test_geometry_and_coverage_dispatch(self):
+        class FakeSession:
+            def __init__(self):
+                self.writes = {}
+
+            async def read_file(self, path):
+                if path == "geometry.yaml":
+                    return yaml.safe_dump(geometry_input()).encode()
+                if path == "plan.dxf":
+                    return drawing([(0, 0), (100, 0), (100, 100)])
+                if path == "coverage.yaml":
+                    return yaml.safe_dump({"workbook_path": "w.xlsx", "evidence": "synthetic"}).encode()
+                if path == "w.xlsx":
+                    return create_conveyance_workbook(cost_input(), template())
+                raise ValueError(f"unexpected path {path}")
+
+            async def write_file(self, path, value):
+                self.writes[path] = value
+                return len(value)
+
+            async def log(self, _text):
+                pass
+
+        session = FakeSession()
+        for name, input_path in (("analyze_conveyance_geometry", "geometry.yaml"),
+                                 ("review_conveyance_coverage", "coverage.yaml")):
+            message = asyncio.run(Agent(session).run_tool(name, {"input_path": input_path, "output_path": name}))
+            self.assertIn("Checker status: partial", message)
+            self.assertIn("limitations", session.writes[name])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,178 @@
+"""Ordered tool registry; dispatch remains explicit by discipline."""
+
+from harness_tools.definition import tool
+from harness_tools import civil, common, electrical, mechanical, structural
+
+BASE_TOOLS = [
+    tool(
+        "bash",
+        "Run a bash command in the task container and return its exit code and"
+        " output. Each call starts a new shell in the working directory: only"
+        " files persist between calls.",
+        ["command"],
+        command={"type": "string"},
+        timeout_sec={
+            "type": "integer",
+            "description": (
+                "Stop the command after this many seconds (default 120)."
+            ),
+        },
+    ),
+    tool(
+        "read_file",
+        "Read a text file from the task container.",
+        ["path"],
+        path={"type": "string"},
+    ),
+    tool(
+        "write_file",
+        "Create or overwrite a file in the task container; parent directories"
+        " are created.",
+        ["path", "content"],
+        path={"type": "string"},
+        content={"type": "string"},
+        append={
+            "type": "boolean",
+            "description": (
+                "Add to the end of the file instead (write a large file in"
+                " parts)."
+            ),
+        },
+    ),
+    tool(
+        "edit_file",
+        "Replace exact text in a file. old_text must occur exactly once unless"
+        " replace_all is true.",
+        ["path", "old_text", "new_text"],
+        path={"type": "string"},
+        old_text={"type": "string"},
+        new_text={"type": "string"},
+        replace_all={"type": "boolean"},
+    ),
+]
+
+TOOL_ORDER = [
+    'bash',
+    'read_file',
+    'write_file',
+    'edit_file',
+    'generate_frame_schedule',
+    'check_frame_temporary',
+    'check_frame_programme',
+    'check_site_ifc',
+    'check_site_design',
+    'check_site_layout',
+    'create_site_ifc',
+    'review_submission_package',
+    'screen_panel_connection_batch',
+    'create_panel_connection_review_workbook',
+    'check_panel_connections',
+    'review_diaphragm_response',
+    'create_diaphragm_response_workbook',
+    'create_diaphragm_review_workbook',
+    'summarize_diaphragm_results',
+    'run_diaphragm_mesh_study',
+    'compare_diaphragm_mesh_reactions',
+    'build_diaphragm_pier_springs',
+    'mesh_ifc_diaphragm',
+    'generate_wind_nodal_loads',
+    'solve_semirigid_diaphragm',
+    'check_flexible_diaphragm',
+    'check_steel_beam',
+    'check_clay_settlement',
+    'check_footing_settlement_review',
+    'check_fill_compaction_acceptance',
+    'check_interval_load',
+    'review_feeder_capacity',
+    'check_equipment_list',
+    'check_raceway_circuit',
+    'check_duct_bank',
+    'check_cable_tray',
+    'check_cable_constraints',
+    'calculate_cable_cost',
+    'screen_eccentric_steel_bolt_group',
+    'screen_steel_bolt_group',
+    'calculate_asce716_equipment_seismic',
+    'calculate_equipment_seismic',
+    'review_structural_source_claims',
+    'assess_connection_readiness',
+    'screen_anchor_demands',
+    'calculate_equipment_wind',
+    'screen_roof_beam',
+    'check_cooling_roof_layout',
+    'check_cooling_design',
+    'check_pcw_flush_hydraulics',
+    'check_cooling_plant_limits',
+    'calculate_federal_cooling_lcc',
+    'calculate_federal_factors',
+    'calculate_chiller_eir',
+    'calculate_york_tower_annual',
+    'calculate_york_tower_point',
+    'calculate_cooling_tower_lcc',
+    'screen_raceway_candidates',
+    'check_cable_project',
+    'optimize_raceway_project',
+    'optimize_shared_thermal_project',
+    'check_voltage_drop_circuit',
+    'check_cable_pull',
+    'check_conveyance_route',
+    'create_conveyance_workbook',
+    'analyze_conveyance_geometry',
+    'review_conveyance_coverage',
+    'inspect_ufgs',
+    'create_ufgs_docx',
+    'review_ufgs_decisions',
+    'extract_electrical_ifc',
+    'check_generator_steps',
+    'review_spec_package',
+    'calculate_short_circuit',
+    'calculate_photometric_room',
+    'calculate_photometric_project',
+    'check_common_cable_constraints',
+    'extract_source_rows',
+    'measure_dxf_routes',
+    'check_route_coverage',
+    'calculate_device_bom',
+    'aggregate_device_observations',
+    'find_symbol_candidates',
+    'review_device_assembly',
+    'check_ampacity_floor',
+    'check_grounding_baseline',
+]
+
+TOOL_ORDER.append("review_source_claims")
+TOOL_ORDER.append("check_ifc_geometry_candidates")
+
+_GROUPS = (common, civil, electrical, mechanical, structural)
+_definitions = {item['function']['name']: item for item in BASE_TOOLS}
+DISPATCH = {}
+for group in _GROUPS:
+    for definition in group.TOOLS:
+        name = definition['function']['name']
+        if name in _definitions:
+            raise ValueError(f'duplicate tool definition: {name}')
+        _definitions[name] = definition
+        DISPATCH[name] = group.dispatch
+if len(TOOL_ORDER) != len(set(TOOL_ORDER)) or set(TOOL_ORDER) != set(_definitions):
+    raise ValueError('tool order does not match registered definitions')
+TOOLS = [_definitions[name] for name in TOOL_ORDER]
+
+MCP_TOOLS = [
+    tool(
+        "mcp_find",
+        "Show the description and parameters of the task's own tools that match"
+        " a query.",
+        ["query"],
+        query={
+            "type": "string",
+            "description": "A tool name, or words describing what you need.",
+        },
+    ),
+    tool(
+        "mcp_call",
+        "Run one of the task's own tools.",
+        ["tool", "arguments"],
+        tool={"type": "string", "description": "The tool's name as listed."},
+        arguments={"type": "object"},
+    ),
+]

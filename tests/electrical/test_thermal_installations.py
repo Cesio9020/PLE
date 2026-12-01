@@ -1,0 +1,157 @@
+"""Focused tests of shared duct-bank and tray heating."""
+
+import asyncio
+import copy
+import json
+import math
+import unittest
+
+import yaml
+
+from engineering.common.validation import InputError
+from engineering.electrical.cable_design.thermal_installations import check_cable_tray, check_duct_bank
+from harness import Agent
+
+
+def duct_config():
+    conductor = {
+        "circuit": "F1", "current_carrying_conductors": 3,
+        "operating_current_a": 100, "design_current_a": 120,
+        "rac_ohm_per_m": 0.0003, "bare_diameter_m": 0.015,
+        "insulated_diameter_m": 0.025, "termination_limit_a": 200,
+    }
+    return {
+        "evidence": "design standard and as-built bank geometry",
+        "earth_ambient_c": 25, "conductor_rating_c": 90,
+        "earth_resistivity_k_m_w": 0.6, "encasement_resistivity_k_m_w": 0.55,
+        "insulation_resistivity_k_m_w": 3.5, "duct_resistivity_k_m_w": 6,
+        "air_resistance_k_m_w": 0.4, "load_factor": 1,
+        "bank_center_depth_m": 1, "envelope_width_m": 0.6, "envelope_height_m": 0.4,
+        "ducts": [
+            {"id": "D1", "x_m": -0.1, "depth_m": 1, "inside_diameter_m": 0.08,
+             "outside_diameter_m": 0.09, "occupied": True, "reserved": False,
+             "conductor": conductor},
+            {"id": "D2", "x_m": 0.1, "depth_m": 1, "inside_diameter_m": 0.08,
+             "outside_diameter_m": 0.09, "occupied": True, "reserved": False,
+             "conductor": dict(conductor, circuit="F2")},
+        ],
+    }
+
+
+def tray_config():
+    return {
+        "evidence": "design basis and tray inventory", "ambient_c": 46,
+        "conductor_rating_c": 90, "convection_w_m2_k": 14,
+        "solar_absorptivity": 0.6, "solar_irradiance_w_m2": 1030,
+        "tray_width_m": 0.45, "maximum_fill_fraction": 0.9,
+        "fill_inventory_complete": True, "fill_evidence": "full tray cable list",
+        "additional_cables": [
+            {"description": "grounds", "count": 2, "diameter_m": 0.02,
+             "evidence": "cable data and circuit schedule"},
+        ],
+        "circuits": [
+            {"id": "T1", "sets": 1, "current_carrying_conductors_per_set": 3,
+             "diameter_m": 0.03, "rac_ohm_per_m": 0.0001, "design_current_a": 300,
+             "termination_limit_a_per_set": 400},
+            {"id": "T2", "sets": 1, "current_carrying_conductors_per_set": 3,
+             "diameter_m": 0.03, "rac_ohm_per_m": 0.0001, "design_current_a": 300,
+             "termination_limit_a_per_set": 400},
+        ],
+    }
+
+
+class SharedThermalTests(unittest.TestCase):
+    def test_duct_mutual_heating_uses_operating_current_and_geometry(self):
+        data = duct_config()
+        result = check_duct_bank(data)
+        first, second = result["ducts"]
+        expected = 3 * 100 ** 2 * 0.0003 * 0.6 / (2 * math.pi) * math.log(math.hypot(0.2, 2) / 0.2)
+        self.assertAlmostEqual(first["mutual_heating_rise_k"], expected)
+        self.assertAlmostEqual(second["mutual_heating_rise_k"], expected)
+        resistance = (
+            3.5 / (2 * math.pi) * math.log(0.025 / 0.015)
+            + 6 / (2 * math.pi) * math.log(0.09 / 0.08) + 0.4
+            + 0.6 / (2 * math.pi) * math.log(4 / 0.09)
+            + (0.55 - 0.6) / (2 * math.pi) * math.log(4 / math.sqrt(4 * 0.6 * 0.4 / math.pi))
+        )
+        expected_ampacity = math.sqrt((90 - 25 - expected) / (3 * 0.0003 * resistance))
+        self.assertAlmostEqual(first["ampacity_before_termination_a"], expected_ampacity)
+        data["ducts"][1]["conductor"]["operating_current_a"] = 0
+        result = check_duct_bank(data)
+        self.assertEqual(result["ducts"][0]["mutual_heating_rise_k"], 0)
+        self.assertAlmostEqual(result["ducts"][1]["mutual_heating_rise_k"], expected)
+
+    def test_reserved_and_overlapping_ducts_rejected(self):
+        data = duct_config()
+        data["ducts"][0]["reserved"] = True
+        with self.assertRaisesRegex(InputError, "reserved"):
+            check_duct_bank(data)
+        data = duct_config()
+        data["ducts"][1]["x_m"] = -0.1
+        with self.assertRaisesRegex(InputError, "overlap"):
+            check_duct_bank(data)
+
+    def test_duct_mutual_heating_can_exhaust_headroom(self):
+        data = duct_config()
+        data["ducts"][1]["conductor"]["operating_current_a"] = 1000
+        result = check_duct_bank(data)["ducts"][0]
+        self.assertLess(result["thermal_headroom_k"], 0)
+        self.assertEqual(result["corrected_ampacity_a"], 0)
+        self.assertEqual(result["comparison"], "fail")
+
+    def test_tray_shared_loading_and_fill(self):
+        data = tray_config()
+        result = check_cable_tray(data)
+        self.assertEqual(result["current_carrying_conductors"], 6)
+        self.assertAlmostEqual(result["tray_factor"], 1.18)
+        self.assertAlmostEqual(result["circuits"][0]["solar_heating_rise_k"], 0.6 * 1030 / (math.pi * 14))
+        expected_ampacity = math.sqrt(
+            (90 - 46 - 0.6 * 1030 / (math.pi * 14))
+            / (0.0001 / (math.pi * 0.03 * 14) * 1.18)
+        )
+        self.assertAlmostEqual(result["circuits"][0]["ampacity_before_termination_a_per_set"], expected_ampacity)
+        self.assertEqual(result["circuits"][0]["corrected_ampacity_a_per_set"], 400)
+        self.assertAlmostEqual(result["sum_cable_diameters_m"], 0.22)
+        self.assertEqual(result["fill_comparison"], "pass")
+        data["fill_inventory_complete"] = False
+        self.assertEqual(check_cable_tray(data)["fill_comparison"], "inconclusive")
+        data["tray_width_m"] = 0.2
+        self.assertEqual(check_cable_tray(data)["fill_comparison"], "fail")
+
+    def test_thermal_overload_is_reported_as_failure(self):
+        data = tray_config()
+        data["ambient_c"] = 89
+        result = check_cable_tray(data)
+        self.assertEqual(result["circuits"][0]["corrected_ampacity_a_per_set"], 0)
+        self.assertEqual(result["circuits"][0]["comparison"], "fail")
+
+    def test_harness_dispatch(self):
+        class FakeSession:
+            def __init__(self, data):
+                self.data = data
+                self.writes = {}
+
+            async def log(self, _text):
+                pass
+
+            async def read_file(self, _path):
+                return yaml.safe_dump(self.data).encode()
+
+            async def write_file(self, path, data):
+                self.writes[path] = data
+                return len(data)
+
+        for name, data, key in [
+            ("check_duct_bank", duct_config(), "ducts"),
+            ("check_cable_tray", tray_config(), "circuits"),
+        ]:
+            session = FakeSession(copy.deepcopy(data))
+            message = asyncio.run(Agent(session).run_tool(
+                name, {"input_path": "in.yaml", "output_path": "out.json"},
+            ))
+            self.assertIn("Checker status: partial", message)
+            self.assertEqual(len(json.loads(session.writes["out.json"])[key]), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,252 @@
+"""Tests for multi-footing settlement comparisons and monitoring summaries."""
+
+import unittest
+
+from engineering.civil.geotechnical.geotechnical_checks import (
+    InputError,
+    calculate_footing_settlement_review,
+)
+
+
+def numeric_source(value: float, unit: str) -> dict[str, object]:
+    return {
+        "source_file": "project-record.pdf",
+        "locator": "page 4, table 2",
+        "reported_value": value,
+        "reported_unit": unit,
+        "used_value": value,
+        "used_unit": unit,
+        "conversion": "none",
+    }
+
+
+def clay_layer(layer_id: str, stress_increase_kpa: float) -> dict[str, object]:
+    return {
+        "id": layer_id,
+        "compression_method": "piecewise",
+        "compression_method_evidence": "geotechnical basis, section 5",
+        "thickness_m": 1.0,
+        "initial_void_ratio": 0.8,
+        "compression_index": 0.3,
+        "recompression_index": 0.05,
+        "initial_effective_stress_kpa": 100.0,
+        "preconsolidation_stress_kpa": 200.0,
+        "stress_increase_kpa": stress_increase_kpa,
+        "evidence": "boring B-1, laboratory sheet 2",
+        "numeric_provenance": {
+            "thickness_m": numeric_source(1.0, "m"),
+            "initial_void_ratio": numeric_source(0.8, "dimensionless"),
+            "compression_index": numeric_source(0.3, "dimensionless"),
+            "recompression_index": numeric_source(0.05, "dimensionless"),
+            "initial_effective_stress_kpa": numeric_source(100.0, "kPa"),
+            "preconsolidation_stress_kpa": numeric_source(200.0, "kPa"),
+            "stress_increase_kpa": numeric_source(
+                stress_increase_kpa, "kPa"
+            ),
+        },
+    }
+
+
+def sample_review() -> dict[str, object]:
+    return {
+        "footing_schedule_evidence": "foundation plan, sheet S-101",
+        "required_footing_ids": ["F1", "F2"],
+        "adjacency_schedule_evidence": "foundation plan, sheet S-101",
+        "required_adjacent_pairs": [
+            {"footing_a": "F1", "footing_b": "F2"}
+        ],
+        "monitoring_schedule_evidence": "monitoring schedule, sheet 1",
+        "required_monitoring_point_ids": ["MP-1"],
+        "total_settlement_limit_mm": 30.0,
+        "total_settlement_limit_evidence": "project criteria, section 4",
+        "differential_settlement_limit_mm": 15.0,
+        "differential_settlement_limit_evidence": "project criteria, section 4",
+        "numeric_provenance": {
+            "total_settlement_limit_mm": numeric_source(30.0, "mm"),
+            "differential_settlement_limit_mm": numeric_source(15.0, "mm"),
+            "angular_distortion_limit": numeric_source(
+                1 / 500, "dimensionless"
+            ),
+        },
+        "angular_distortion_limit": 1 / 500,
+        "angular_distortion_limit_evidence": "project criteria, section 4",
+        "footings": [
+            {
+                "id": "F1",
+                "evidence": "foundation calculation, sheet 2",
+                "immediate_settlement_mm": 5.0,
+                "immediate_settlement_evidence": (
+                    "foundation calculation, sheet 3"
+                ),
+                "numeric_provenance": {
+                    "immediate_settlement_mm": numeric_source(5.0, "mm")
+                },
+                "layers": [clay_layer("CL-1", 50.0)],
+            },
+            {
+                "id": "F2",
+                "evidence": "foundation calculation, sheet 2",
+                "immediate_settlement_mm": 6.0,
+                "immediate_settlement_evidence": (
+                    "foundation calculation, sheet 3"
+                ),
+                "numeric_provenance": {
+                    "immediate_settlement_mm": numeric_source(6.0, "mm")
+                },
+                "layers": [clay_layer("CL-1", 80.0)],
+            },
+        ],
+        "adjacent_pairs": [
+            {
+                "footing_a": "F1",
+                "footing_b": "F2",
+                "spacing_m": 10.0,
+                "evidence": "foundation plan, sheet S-101",
+                "numeric_provenance": {
+                    "spacing_m": numeric_source(10.0, "m")
+                },
+            }
+        ],
+        "monitoring_points": [
+            {
+                "id": "MP-1",
+                "footing_id": "F1",
+                "evidence": "monitoring log, sheet 3",
+                "readings": [
+                    {
+                        "date": "2025-01-01",
+                        "cumulative_downward_settlement_mm": 0.0,
+                        "numeric_provenance": {
+                            "cumulative_downward_settlement_mm": (
+                                numeric_source(0.0, "mm")
+                            )
+                        },
+                    },
+                    {
+                        "date": "2025-01-11",
+                        "cumulative_downward_settlement_mm": 2.0,
+                        "numeric_provenance": {
+                            "cumulative_downward_settlement_mm": (
+                                numeric_source(2.0, "mm")
+                            )
+                        },
+                    },
+                ],
+            }
+        ],
+    }
+
+
+class FootingSettlementReviewTests(unittest.TestCase):
+    def test_compares_supplied_footings_and_summarizes_rates(self) -> None:
+        report = calculate_footing_settlement_review(sample_review())
+
+        self.assertEqual(report["status"], "partial")
+        self.assertEqual(report["disposition"], "not_a_full_compliance_finding")
+        self.assertEqual(len(report["footings"]), 2)
+        self.assertIsNotNone(
+            report["footings"][0]["predicted_immediate_plus_primary_mm"]
+        )
+        self.assertEqual(
+            report["footings"][0]["immediate_settlement_evidence"],
+            "foundation calculation, sheet 3",
+        )
+        pair = report["adjacent_pairs"][0]
+        self.assertEqual(
+            pair["differential_vs_limit"], "does_not_exceed_limit"
+        )
+        point = report["monitoring"]["points"][0]
+        self.assertEqual(point["status"], "summarized")
+        self.assertAlmostEqual(
+            point["interval_rates"][0]["rate_mm_per_day"], 0.2
+        )
+        self.assertEqual(
+            point["readings"][0]["numeric_provenance"][
+                "cumulative_downward_settlement_mm"
+            ]["source_file"],
+            "project-record.pdf",
+        )
+        self.assertIn("No stability judgment", report["monitoring"]["interpretation"])
+        self.assertEqual(report["coverage"]["missing_adjacent_pairs"], [])
+        self.assertEqual(report["coverage"]["missing_monitoring_point_ids"], [])
+
+    def test_missing_footing_inputs_are_not_treated_as_zero(self) -> None:
+        data = sample_review()
+        data["footings"] = data["footings"][:1]
+        report = calculate_footing_settlement_review(data)
+
+        self.assertEqual(report["status"], "incomplete")
+        self.assertIsNone(
+            report["footings"][1]["predicted_immediate_plus_primary_mm"]
+        )
+        self.assertEqual(
+            report["footings"][1]["predicted_total_vs_limit"],
+            "not_assessed_missing_inputs",
+        )
+        self.assertIn(
+            "F2: footing calculation is not supplied", report["missing_inputs"]
+        )
+        self.assertEqual(
+            report["adjacent_pairs"][0]["differential_vs_limit"],
+            "not_assessed_missing_footing_inputs",
+        )
+
+    def test_missing_expected_pairs_and_points_are_reported(self) -> None:
+        data = sample_review()
+        data["adjacent_pairs"] = []
+        data["monitoring_points"] = []
+        report = calculate_footing_settlement_review(data)
+
+        self.assertEqual(report["status"], "incomplete")
+        self.assertEqual(
+            report["coverage"]["missing_adjacent_pairs"],
+            [{"footing_a": "F1", "footing_b": "F2"}],
+        )
+        self.assertEqual(
+            report["coverage"]["missing_monitoring_point_ids"], ["MP-1"]
+        )
+
+    def test_unexpected_pairs_and_points_are_reported(self) -> None:
+        data = sample_review()
+        data["required_adjacent_pairs"] = []
+        data["required_monitoring_point_ids"] = []
+        report = calculate_footing_settlement_review(data)
+
+        self.assertEqual(report["status"], "incomplete")
+        self.assertEqual(
+            report["coverage"]["unexpected_adjacent_pairs"],
+            [{"footing_a": "F1", "footing_b": "F2"}],
+        )
+        self.assertEqual(
+            report["coverage"]["unexpected_monitoring_point_ids"], ["MP-1"]
+        )
+
+    def test_monitoring_readings_must_be_chronological(self) -> None:
+        data = sample_review()
+        point = data["monitoring_points"][0]
+        assert isinstance(point, dict)
+        point["readings"].reverse()
+
+        with self.assertRaisesRegex(InputError, "strictly increasing"):
+            calculate_footing_settlement_review(data)
+
+    def test_monitoring_dates_must_use_iso_calendar_format(self) -> None:
+        data = sample_review()
+        point = data["monitoring_points"][0]
+        assert isinstance(point, dict)
+        point["readings"][0]["date"] = "20250101"
+
+        with self.assertRaisesRegex(InputError, "YYYY-MM-DD"):
+            calculate_footing_settlement_review(data)
+
+    def test_inconsistent_immediate_settlement_provenance_is_rejected(self) -> None:
+        data = sample_review()
+        provenance = data["footings"][0]["numeric_provenance"]
+        provenance["immediate_settlement_mm"]["used_value"] = 5.5
+
+        with self.assertRaisesRegex(InputError, "conflicts"):
+            calculate_footing_settlement_review(data)
+
+
+if __name__ == "__main__":
+    unittest.main()

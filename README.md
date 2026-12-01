@@ -1,0 +1,124 @@
+# PLE Baseline
+
+This is a standalone starter harness for the Physical-Engineering's Last Exam
+(PLE). It adapts the repository's `custom-openai` reference agent to the
+competition entry layout:
+
+- `submission.yaml` currently selects `openai/gpt-4.1` for local experiments.
+- `serve.py` starts the PLE WebSocket protocol handler.
+- `harness.py` contains the tool-using agent loop.
+- `harness_tools/` groups tool definitions and dispatch by discipline while
+  preserving the ordered tool interface exposed to the model.
+- `taskbridge.py` implements the task-side protocol and tool bridge.
+
+The harness is intentionally a general-purpose baseline. It does not contain
+task-specific answers. Optional engineering checks cover limited steel-beam,
+flexible- and semi-rigid diaphragm, pier-spring, wind-load, settlement, fill-compaction, interval-load, equipment-list and limited cable
+calculations and candidate comparisons, including bounded joint
+interior-raceway and shared-thermal selection, a partial cable-pulling screen,
+and partial device-takeoff
+aggregation and assembly pricing. Their limitations
+are part of their documented scope.
+Structural tools also provide partial panel-connection batch reports and review
+workbooks using supplied diaphragm reactions; they are not complete designs.
+The civil tools also include a rectangular site IFC4 generator, partial
+phased site reviews, an IFC-to-layout comparison, and partial
+source-backed frame programme and temporary-works reviews, plus a candidate
+frame schedule generator. They do not establish overall site feasibility or
+approve construction.
+The mechanical tools include a partial cooling-system life-cycle cost ledger,
+federal present-value factors, an electric EIR chiller point calculator, and
+tower point and coupled annual scenario calculators, with optional loss-factor
+and saturated-exit water-use estimates. A partial federal cost comparison
+combines annual results, supplied tariffs and published factors; a partial
+limit check compares water and electrical results with supplied limits. They do not model all
+plant systems, size equipment, or determine project compliance.
+
+## Folder map
+
+- The repository root contains the PLE entry point, protocol bridge, model
+  configuration, and dependencies.
+- `engineering/structural/`, `engineering/civil/`, `engineering/electrical/`
+  and `engineering/mechanical/` group implemented calculators by capability;
+  their README files define supported scope and limitations.
+- `tests/structural/`, `tests/civil/`, `tests/electrical/` and
+  `tests/mechanical/` contain calculation and harness-tool tests.
+- `engineering/common/` contains shared validation and federal economic
+  factor utilities, cross-discipline source-claim and package reviews, and a
+  partial IFC schema and bounding-box candidate screen.
+- `harness_tools/` contains common and discipline-specific tool schemas and
+  dispatch; register new tool names in its ordered registry.
+- The PLE benchmark/toolkit checkout is separate from this submission folder.
+
+## Engineering tools
+
+The discipline folders organize optional, deterministic checks. Only tools
+that have been implemented and tested should be described as supported; other
+discipline folders remain planned.
+Harness tool names are unchanged by the capability grouping. Direct Python
+imports must use the new module paths.
+
+When a file read reports that a path does not exist, the harness searches
+common task folders for an exact filename match and reports candidates to the
+agent. Before accepting a final answer, it also searches for output filenames
+explicitly introduced by an output verb and “named”, “called”, or “as” in a
+simple task instruction. Identified `.docx` files are also checked for a
+readable Word package and basic required XML parts. If an identified file is
+missing or invalid, the agent has up to two chances to correct it; unresolved
+checks and time-limit summaries are marked unverified. These bounded checks
+also recognize certain directly requested, quoted `output/*.zip` paths and
+check the exact path for a nonempty readable ZIP with valid member CRCs.
+Archives over 10,000 entries or 512 MiB uncompressed are unverified, as are
+checks that time out. For the specifically recognized Building A2 wind
+instruction and its explicit five-file schema, completion also checks the
+exact archive members, readable formats, workbook sheet names and headers.
+The recognition requires the issued title, output path and full schema; a
+changed or differently worded task may not be recognized. For the specifically
+recognized `ec_0205_d100` device-takeoff task, completion checks the five
+archive members, readable CSV and Markdown files, and CSV headers. The register
+headers come from that task's takeoff criteria manual. These archive reads are
+subject to the protocol's 10 MB limit. All these checks
+remain structural, not engineering verification. Filename-only checks do not
+confirm the required location. These checks do not cover every way a task can
+specify a deliverable.
+For a deeper, explicitly configured file-and-format review, the agent can
+invoke `review_submission_package`; see `engineering/common/README.md`.
+It can also be used manually for other tasks; it does not establish engineering
+adequacy.
+
+While a model request is running, the harness logs its start and an elapsed-time
+heartbeat every 60 seconds. A heartbeat confirms only that the request has not
+completed; it does not prove that the model is making progress.
+
+Each future calculator should document its supported scope, required inputs
+and units, assumptions, and checks it does not perform. The harness must be
+able to complete tasks without calling an engineering calculator.
+
+## Validate
+
+The submission configuration installs Python 3.12. The civil site review
+requires Shapely and IfcOpenShell; the existing local Python 3.15 environment
+may not support their installation. For local testing, use a separate Python 3.12 virtual
+environment and install `requirements.txt` there rather than replacing an
+existing environment.
+
+From the root of the PLE repository, run:
+
+```bash
+uv run python -m kit check ../ple-submission --env-file local.env
+uv run python eval/run.py ../ple-submission --env-file local.env
+uv run python -m kit artifacts ../ple-submission
+```
+
+The first run also requires Docker Desktop, Harbor 0.20.0 with `websockets`,
+access to the gated PLE dataset, and model and judge endpoints. See the PLE
+repository's `eval/README.md` for setup and cost details. `artifacts/` must be
+generated by `eval/run.py`; do not create placeholder artifacts. Before
+submission, record the evaluated model and judge setup and commit the generated,
+unpacked artifacts directory.
+
+For local runs, put `OPENAI_API_KEY` and (if needed) `HF_TOKEN` in `local.env`
+at the root of the PLE repository, outside this entry. That file is ignored by
+the repository. Before submission, change `model_api` to an official
+`google-cloud/<id>` model and confirm the model used to generate artifacts is
+documented in your writeup.

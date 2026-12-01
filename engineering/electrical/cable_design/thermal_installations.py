@@ -1,0 +1,278 @@
+"""Review selected conductors using documented shared-thermal models."""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+from engineering.common.validation import InputError, check_keys, mapping, number, sequence, text
+from engineering.electrical.cable_design.raceway_circuit import _temperature
+
+
+def _integer(value: object, label: str, minimum: int, maximum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
+        raise InputError(f"{label} must be an integer from {minimum} to {maximum}")
+    return value
+
+
+def _finite(values: list[float]) -> None:
+    if not all(math.isfinite(value) for value in values):
+        raise InputError("calculation exceeds the supported numeric range")
+
+
+def check_duct_bank(data: object, *, _allow_empty: bool = False) -> dict[str, Any]:
+    """Evaluate the specified simplified image-method model for occupied ducts."""
+    data = mapping(data, "input")
+    keys = {
+        "evidence", "earth_ambient_c", "conductor_rating_c", "earth_resistivity_k_m_w",
+        "encasement_resistivity_k_m_w", "insulation_resistivity_k_m_w",
+        "duct_resistivity_k_m_w", "air_resistance_k_m_w", "load_factor",
+        "bank_center_depth_m", "envelope_width_m", "envelope_height_m", "ducts",
+    }
+    check_keys(data, keys, keys, "input")
+    evidence = text(data["evidence"], "evidence")
+    ambient = _temperature(data["earth_ambient_c"], "earth_ambient_c")
+    rating = _temperature(data["conductor_rating_c"], "conductor_rating_c")
+    if ambient >= rating:
+        raise InputError("earth_ambient_c must be below conductor_rating_c")
+    earth = number(data["earth_resistivity_k_m_w"], "earth_resistivity_k_m_w")
+    encasement = number(data["encasement_resistivity_k_m_w"], "encasement_resistivity_k_m_w")
+    insulation = number(data["insulation_resistivity_k_m_w"], "insulation_resistivity_k_m_w")
+    duct_resistivity = number(data["duct_resistivity_k_m_w"], "duct_resistivity_k_m_w")
+    air = number(data["air_resistance_k_m_w"], "air_resistance_k_m_w", allow_zero=True)
+    load_factor = number(data["load_factor"], "load_factor", allow_zero=True)
+    if load_factor > 1:
+        raise InputError("load_factor must be between 0 and 1")
+    depth = number(data["bank_center_depth_m"], "bank_center_depth_m")
+    width = number(data["envelope_width_m"], "envelope_width_m")
+    height = number(data["envelope_height_m"], "envelope_height_m")
+    if depth <= height / 2:
+        raise InputError("the top of the encasement must be below ground")
+    envelope_diameter = math.sqrt(4 * width * height / math.pi)
+    raw_ducts = sequence(data["ducts"], "ducts")
+    if not raw_ducts or len(raw_ducts) > 500:
+        raise InputError("ducts must contain between 1 and 500 ducts")
+    ducts = []
+    seen = set()
+    occupied_count = 0
+    for index, raw in enumerate(raw_ducts):
+        label = f"ducts[{index}]"
+        duct = mapping(raw, label)
+        required = {"id", "x_m", "depth_m", "inside_diameter_m", "outside_diameter_m", "occupied", "reserved"}
+        check_keys(duct, required, required | {"conductor"}, label)
+        duct_id = text(duct["id"], f"{label}.id")
+        if duct_id in seen:
+            raise InputError(f"{label}.id duplicates another duct")
+        seen.add(duct_id)
+        x_raw = duct["x_m"]
+        if isinstance(x_raw, bool) or not isinstance(x_raw, (float, int)):
+            raise InputError(f"{label}.x_m must be a finite number")
+        try:
+            x = float(x_raw)
+        except OverflowError as exc:
+            raise InputError(f"{label}.x_m must be a finite number") from exc
+        if not math.isfinite(x):
+            raise InputError(f"{label}.x_m must be a finite number")
+        z = number(duct["depth_m"], f"{label}.depth_m")
+        inside = number(duct["inside_diameter_m"], f"{label}.inside_diameter_m")
+        outside = number(duct["outside_diameter_m"], f"{label}.outside_diameter_m")
+        if outside <= inside:
+            raise InputError(f"{label} outside diameter must exceed inside diameter")
+        if abs(x) + outside / 2 > width / 2 or abs(z - depth) + outside / 2 > height / 2:
+            raise InputError(f"{label} lies outside the encasement")
+        occupied = duct["occupied"]
+        if not isinstance(occupied, bool):
+            raise InputError(f"{label}.occupied must be a boolean")
+        reserved = duct["reserved"]
+        if not isinstance(reserved, bool):
+            raise InputError(f"{label}.reserved must be a boolean")
+        if occupied and reserved:
+            raise InputError(f"{label} cannot be both occupied and reserved")
+        if occupied != ("conductor" in duct):
+            raise InputError(f"{label} must specify conductor only when occupied")
+        item: dict[str, Any] = {"id": duct_id, "x": x, "depth": z, "inside": inside, "outside": outside}
+        if occupied:
+            occupied_count += 1
+            c = mapping(duct["conductor"], f"{label}.conductor")
+            fields = {
+                "circuit", "current_carrying_conductors", "operating_current_a",
+                "design_current_a", "rac_ohm_per_m", "bare_diameter_m",
+                "insulated_diameter_m", "termination_limit_a",
+            }
+            check_keys(c, fields, fields, f"{label}.conductor")
+            item.update({
+                "circuit": text(c["circuit"], f"{label}.conductor.circuit"),
+                "n": _integer(c["current_carrying_conductors"], f"{label}.conductor.current_carrying_conductors", 1, 10000),
+                "operating": number(c["operating_current_a"], f"{label}.conductor.operating_current_a", allow_zero=True),
+                "design": number(c["design_current_a"], f"{label}.conductor.design_current_a"),
+                "rac": number(c["rac_ohm_per_m"], f"{label}.conductor.rac_ohm_per_m"),
+                "bare": number(c["bare_diameter_m"], f"{label}.conductor.bare_diameter_m"),
+                "insulated": number(c["insulated_diameter_m"], f"{label}.conductor.insulated_diameter_m"),
+                "termination": number(c["termination_limit_a"], f"{label}.conductor.termination_limit_a"),
+            })
+            if not item["bare"] < item["insulated"] < inside:
+                raise InputError(f"{label} conductor diameters must increase and fit inside the duct")
+        ducts.append(item)
+    if not occupied_count and not _allow_empty:
+        raise InputError("at least one duct must be occupied")
+
+    for index, duct in enumerate(ducts):
+        for other in ducts[:index]:
+            if math.hypot(duct["x"] - other["x"], duct["depth"] - other["depth"]) < (duct["outside"] + other["outside"]) / 2:
+                raise InputError(f"ducts {duct['id']!r} and {other['id']!r} overlap")
+
+    results = []
+    for duct in ducts:
+        if "circuit" not in duct:
+            continue
+        mutual = 0.0
+        for other in ducts:
+            if "circuit" not in other or other is duct:
+                continue
+            distance = math.hypot(duct["x"] - other["x"], duct["depth"] - other["depth"])
+            image_distance = math.hypot(duct["x"] - other["x"], duct["depth"] + other["depth"])
+            watts = other["n"] * other["operating"] ** 2 * other["rac"]
+            mutual += load_factor * watts * earth / (2 * math.pi) * math.log(image_distance / distance)
+        ri = insulation / (2 * math.pi) * math.log(duct["insulated"] / duct["bare"])
+        rd = duct_resistivity / (2 * math.pi) * math.log(duct["outside"] / duct["inside"]) + air
+        re = earth / (2 * math.pi) * math.log(4 * depth / duct["outside"])
+        rb = (encasement - earth) / (2 * math.pi) * math.log(4 * depth / envelope_diameter)
+        thermal_resistance = ri + rd + re + rb
+        _finite([mutual, ri, rd, re, rb, thermal_resistance])
+        if thermal_resistance <= 0:
+            raise InputError(f"duct {duct['id']!r} has non-positive thermal resistance")
+        headroom = rating - ambient - mutual
+        raw_ampacity = math.sqrt(headroom / (duct["n"] * duct["rac"] * thermal_resistance)) if headroom > 0 else 0.0
+        ampacity = min(raw_ampacity, duct["termination"])
+        _finite([raw_ampacity, ampacity])
+        results.append({
+            "duct": duct["id"], "circuit": duct["circuit"],
+            "mutual_heating_rise_k": mutual,
+            "thermal_resistance_k_m_w": thermal_resistance,
+            "thermal_headroom_k": headroom,
+            "ampacity_before_termination_a": raw_ampacity,
+            "corrected_ampacity_a": ampacity,
+            "design_current_a": duct["design"],
+            "comparison": "pass" if ampacity >= duct["design"] else "fail",
+        })
+    return {
+        "status": "partial", "evidence": evidence, "inputs": dict(data),
+        "envelope_equivalent_diameter_m": envelope_diameter, "ducts": results,
+        "limitations": (
+            "Simplified project-supplied image-method thermal model only; each occupied duct "
+            "represents one set. Inventory, actual currents, geometry, material values, "
+            "temperature-dependent AC resistance and applicability are not verified. "
+            "Does not check voltage drop, fill, grounding, protection, reserved-duct rules, "
+            "construction clearance or overall design approval."
+        ),
+    }
+
+
+def check_cable_tray(data: object, *, _allow_empty: bool = False) -> dict[str, Any]:
+    """Evaluate selected conductors together in one sun-exposed tray."""
+    data = mapping(data, "input")
+    keys = {
+        "evidence", "ambient_c", "conductor_rating_c", "convection_w_m2_k",
+        "solar_absorptivity", "solar_irradiance_w_m2", "tray_width_m",
+        "maximum_fill_fraction", "fill_inventory_complete", "fill_evidence",
+        "additional_cables", "circuits",
+    }
+    check_keys(data, keys, keys, "input")
+    evidence = text(data["evidence"], "evidence")
+    ambient = _temperature(data["ambient_c"], "ambient_c")
+    rating = _temperature(data["conductor_rating_c"], "conductor_rating_c")
+    if ambient >= rating:
+        raise InputError("ambient_c must be below conductor_rating_c")
+    convection = number(data["convection_w_m2_k"], "convection_w_m2_k")
+    absorption = number(data["solar_absorptivity"], "solar_absorptivity", allow_zero=True)
+    if absorption > 1:
+        raise InputError("solar_absorptivity must not exceed 1")
+    solar = number(data["solar_irradiance_w_m2"], "solar_irradiance_w_m2", allow_zero=True)
+    width = number(data["tray_width_m"], "tray_width_m")
+    fill_limit = number(data["maximum_fill_fraction"], "maximum_fill_fraction")
+    if fill_limit > 1:
+        raise InputError("maximum_fill_fraction must not exceed 1")
+    fill_complete = data["fill_inventory_complete"]
+    if not isinstance(fill_complete, bool):
+        raise InputError("fill_inventory_complete must be a boolean")
+    fill_evidence = text(data["fill_evidence"], "fill_evidence")
+    raw_circuits = sequence(data["circuits"], "circuits")
+    if (not raw_circuits and not _allow_empty) or len(raw_circuits) > 1000:
+        raise InputError("circuits must contain between 1 and 1000 entries")
+    circuits = []
+    seen = set()
+    for index, raw in enumerate(raw_circuits):
+        label = f"circuits[{index}]"
+        c = mapping(raw, label)
+        fields = {
+            "id", "sets", "current_carrying_conductors_per_set", "diameter_m",
+            "rac_ohm_per_m", "design_current_a", "termination_limit_a_per_set",
+        }
+        check_keys(c, fields, fields, label)
+        ident = text(c["id"], f"{label}.id")
+        if ident in seen:
+            raise InputError(f"{label}.id duplicates another circuit")
+        seen.add(ident)
+        circuits.append({
+            "id": ident,
+            "sets": _integer(c["sets"], f"{label}.sets", 1, 1000),
+            "n": _integer(c["current_carrying_conductors_per_set"], f"{label}.current_carrying_conductors_per_set", 1, 10000),
+            "diameter": number(c["diameter_m"], f"{label}.diameter_m"),
+            "rac": number(c["rac_ohm_per_m"], f"{label}.rac_ohm_per_m"),
+            "design": number(c["design_current_a"], f"{label}.design_current_a"),
+            "termination": number(c["termination_limit_a_per_set"], f"{label}.termination_limit_a_per_set"),
+        })
+    total_n = sum(c["sets"] * c["n"] for c in circuits)
+    if total_n < 3 and not (_allow_empty and total_n == 0):
+        raise InputError("the tray model requires at least three current-carrying conductors")
+    diameter_sum = sum(c["sets"] * c["n"] * c["diameter"] for c in circuits)
+    additional = sequence(data["additional_cables"], "additional_cables")
+    if len(additional) > 1000:
+        raise InputError("additional_cables must contain at most 1000 entries")
+    for index, raw in enumerate(additional):
+        label = f"additional_cables[{index}]"
+        cable = mapping(raw, label)
+        fields = {"description", "count", "diameter_m", "evidence"}
+        check_keys(cable, fields, fields, label)
+        text(cable["description"], f"{label}.description")
+        text(cable["evidence"], f"{label}.evidence")
+        diameter_sum += (
+            _integer(cable["count"], f"{label}.count", 1, 100000)
+            * number(cable["diameter_m"], f"{label}.diameter_m")
+        )
+    tray_factor = 1 + 0.06 * (total_n - 3) if total_n else None
+    results = []
+    for circuit in circuits:
+        assert tray_factor is not None
+        rth = 1 / (math.pi * circuit["diameter"] * convection)
+        solar_rise = absorption * solar * circuit["diameter"] * rth
+        headroom = rating - ambient - solar_rise
+        raw = math.sqrt(headroom / (circuit["rac"] * rth * tray_factor)) if headroom > 0 else 0.0
+        per_set = min(raw, circuit["termination"])
+        total = per_set * circuit["sets"]
+        _finite([rth, solar_rise, headroom, raw, per_set, total])
+        results.append({
+            "circuit": circuit["id"], "solar_heating_rise_k": solar_rise,
+            "thermal_headroom_k": headroom, "ampacity_before_termination_a_per_set": raw,
+            "corrected_ampacity_a_per_set": per_set, "corrected_ampacity_a_total": total,
+            "design_current_a": circuit["design"],
+            "comparison": "pass" if total >= circuit["design"] else "fail",
+        })
+    _finite([diameter_sum])
+    fill_fraction = diameter_sum / width
+    return {
+        "status": "partial", "evidence": evidence, "inputs": dict(data),
+        "current_carrying_conductors": total_n, "tray_factor": tray_factor,
+        "sum_cable_diameters_m": diameter_sum, "fill_fraction": fill_fraction,
+        "fill_evidence": fill_evidence,
+        "fill_comparison": (
+            "fail" if fill_fraction > fill_limit else "pass" if fill_complete else "inconclusive"
+        ),
+        "circuits": results,
+        "limitations": (
+            "Shared thermal model only. Inventory, single-layer spacing, resistance at the "
+            "conductor rating and environmental inputs are caller-supplied and unverified. "
+            "Fill is a diameter-sum comparison, not a check of physical spacing. Voltage "
+            "drop, grounding, protection and overall design approval are not checked."
+        ),
+    }

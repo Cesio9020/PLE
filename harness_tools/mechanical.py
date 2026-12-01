@@ -1,0 +1,309 @@
+"""Tool schemas and dispatch for mechanical."""
+
+from __future__ import annotations
+
+import json
+import posixpath
+from typing import Any, Callable
+
+import yaml
+from engineering.common.validation import InputError
+from harness_tools.definition import tool
+
+TOOLS = [
+    tool(
+        "check_cooling_roof_layout",
+        "Check supplied rectangular tower layouts against equipment and framing zones, "
+        "average support load, intake, obstruction, cell and basin clearances. "
+        "Read engineering/mechanical/README.md for scope and limitations.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to roof layout YAML."},
+        output_path={"type": "string", "description": "Path for partial JSON report."},
+    ),
+    tool(
+        "check_cooling_design",
+        "Check coupled full-fan design and one-cell-out cooling conditions, equipment "
+        "flow limits and supplied average roof-support pressures. Read engineering/"
+        "mechanical/README.md for inputs and limitations; not design approval.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to cooling design-check YAML."},
+        output_path={"type": "string", "description": "Path for partial JSON report."},
+    ),
+    tool(
+        "check_pcw_flush_hydraulics",
+        "Screen one caller-reconstructed cooling-water circuit using a selected flow, explicit velocity "
+        "criterion, viscosity, lift, line dimensions and roughness, component bypasses and parallel skid "
+        "curves, hose and strainer data. Calculates leg velocities, Darcy/Colebrook head, volumes and "
+        "individual skid duty without curve extrapolation. This project method sums only single-leg main "
+        "lines, assumes equal flow sharing and applies component rated drops at total circuit flow. "
+        "Source completeness, topology, pressure ratings, power, filtration and safety are not verified. "
+        "See engineering/mechanical/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to flushing hydraulics YAML."},
+        output_path={"type": "string", "description": "Path for JSON report."},
+    ),
+    tool(
+        "check_cooling_plant_limits",
+        "Compare annual cooling-plant makeup and peak coincident demand plus separately "
+        "simulated 24-hour design-day makeup and blowdown against supplied limits. "
+        "Read engineering/mechanical/README.md for YAML and limitations. Does not "
+        "establish design compliance.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to plant limit-check YAML."},
+        output_path={"type": "string", "description": "Path for partial JSON report."},
+    ),
+    tool(
+        "calculate_federal_cooling_lcc",
+        "Price SATURATED-EXIT annual tower reports using supplied electricity, demand, "
+        "makeup, blowdown and treatment rates; apply NIST DOE factors and listed capital "
+        "events, and compare to a supplied basic design. Read engineering/mechanical/"
+        "README.md for the YAML and limitations. Does not select a compliant design.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to federal cooling cost request YAML."},
+        output_path={"type": "string", "description": "Path for partial JSON report."},
+    ),
+    tool(
+        "calculate_federal_factors",
+        "Calculate DOE present-value factors from a supplied NIST annual supplement XLSX "
+        "for an explicitly chosen energy row, operating-year interval, water escalation "
+        "and optional single-cost years. Read engineering/mechanical/README.md for "
+        "the required YAML and limitations. Does not determine project eligibility.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to factor request YAML."},
+        output_path={"type": "string", "description": "Path for partial JSON report."},
+    ),
+    tool(
+        "calculate_chiller_eir",
+        "Calculate one water-cooled electric EIR chiller operating point from an IDF "
+        "dataset and supplied temperatures and cooling load. Read engineering/mechanical/"
+        "README.md for YAML and limitations. Does not determine equipment compliance.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to chiller point YAML."},
+        output_path={"type": "string", "description": "Path for partial JSON report."},
+    ),
+    tool(
+        "calculate_york_tower_annual",
+        "Calculate annual cooling-tower scenario results, including cell staging, "
+        "YorkCalc temperatures, cubic fan power and fixed-curve pump power. Optional "
+        "reset control calculates fan operation; optional chiller_model couples "
+        "electric EIR chillers to tower scenarios; optional water_balance estimates "
+        "loss-factor or saturated-exit water use. Read engineering/mechanical/"
+        "README.md for YAML and limitations.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to annual tower scenario YAML."},
+        output_path={"type": "string", "description": "Path for partial JSON report."},
+    ),
+    tool(
+        "calculate_york_tower_point",
+        "Calculate a single YorkCalc cooling-tower point from a supplied IDF coefficient "
+        "object, heat rejection, water and air flows, and wet bulb. Read "
+        "engineering/mechanical/README.md for YAML and limits. It does not simulate "
+        "controls, chiller performance, water use, annual performance or compliance.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to tower-point YAML."},
+        output_path={"type": "string", "description": "Path for partial JSON report."},
+    ),
+    tool(
+        "calculate_cooling_tower_lcc",
+        "Calculate the present value of explicitly supplied cooling-system alternatives. "
+        "YAML requires study_years, discount_rate (decimal annual rate), dollar_basis "
+        "('real' or 'nominal'), evidence, and alternatives. Each alternative requires "
+        "id, evidence, initial_cost_usd, periods, and events. Each period requires "
+        "start_year, end_year, electricity_kwh, electricity_usd_per_kwh, water_m3, "
+        "water_usd_per_m3, maintenance_usd, other_usd, and evidence; periods must cover "
+        "every year exactly once. Optional wastewater_m3 and wastewater_usd_per_m3 "
+        "must be supplied together; otherwise wastewater is excluded unless included "
+        "in other_usd. Optional peak_demand_kw, demand_usd_per_kw_month, and billing_months "
+        "must be supplied together; otherwise demand is excluded unless included in "
+        "other_usd. Optional basic_alternative_id selects an alternative to calculate net savings. "
+        "Each event requires year, kind ('investment', 'replacement', "
+        "'disposal', or 'salvage'), amount_usd, and evidence. Initial costs occur at year 0; annual "
+        "costs and events occur at year end. Use verified values in the stated dollar "
+        "basis, with escalation already reflected in periods. This does not size a "
+        "system, verify costs or establish project compliance.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to evidence-backed life-cycle cost YAML."},
+        output_path={"type": "string", "description": "Path for partial JSON report."},
+    ),
+]
+
+async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..., str]) -> str:
+    if name == "calculate_chiller_eir":
+      from engineering.common.validation import check_keys, mapping, text
+      from engineering.mechanical.hvac.chiller_eir import calculate_chiller_eir
+
+      raw = await self.session.read_file(args["input_path"])
+      data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
+      keys = {"idf_path", "object_name", "leaving_chilled_water_c", "entering_condenser_water_c", "load_w"}
+      check_keys(data, keys, keys | {"small_load_w"}, "input")
+      idf_path = text(data["idf_path"], "idf_path")
+      idf_bytes = await self.session.read_file(idf_path)
+      report = calculate_chiller_eir(
+          idf_bytes, text(data["object_name"], "object_name"),
+          data["leaving_chilled_water_c"], data["entering_condenser_water_c"],
+          data["load_w"], small_load_w=data.get("small_load_w"),
+      )
+      report["source_path"] = idf_path
+      report["status"] = "partial"
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(
+          f"Wrote {size} bytes to {args['output_path']}\n"
+          "Checker status: partial\n"
+          "Chiller point only; verify inputs and equipment limits.\n"
+          f"{contents}"
+      )
+    if name == "calculate_york_tower_annual":
+      from engineering.common.validation import mapping, text
+      from engineering.mechanical.cooling_towers.york_tower_annual import calculate_york_tower_annual
+
+      raw = await self.session.read_file(args["input_path"])
+      data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
+      coefficient_path = text(data.get("coefficient_path"), "coefficient_path")
+      coefficients = await self.session.read_file(coefficient_path)
+      chiller_bytes = None
+      if "chiller_model" in data:
+          chiller_data = mapping(data["chiller_model"], "chiller_model")
+          chiller_path = text(chiller_data.get("idf_path"), "chiller_model.idf_path")
+          chiller_bytes = await self.session.read_file(chiller_path)
+      report = calculate_york_tower_annual(data, coefficients, chiller_bytes)
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(
+          f"Wrote {size} bytes to {args['output_path']}\n"
+          "Checker status: partial\n"
+          "Annual scenario analysis only; verify inputs, assumptions and engineering suitability.\n"
+          f"{contents}"
+      )
+    if name == "check_cooling_roof_layout":
+      from engineering.mechanical.cooling_towers.roof_layout import check_cooling_roof_layout
+
+      raw = await self.session.read_file(args["input_path"])
+      report = check_cooling_roof_layout(yaml.safe_load(raw.decode("utf-8")))
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(
+          f"Wrote {size} bytes to {args['output_path']}\n"
+          "Checker status: partial\n"
+          "Verify sources and all unchecked design requirements.\n"
+          f"{contents}"
+      )
+    if name == "check_cooling_design":
+      from engineering.common.validation import mapping, text
+      from engineering.mechanical.cooling_towers.design_checks import check_cooling_design
+
+      raw = await self.session.read_file(args["input_path"])
+      data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
+      coefficients = await self.session.read_file(text(data.get("coefficient_path"), "coefficient_path"))
+      chiller = await self.session.read_file(text(data.get("chiller_path"), "chiller_path"))
+      report = check_cooling_design(data, coefficients, chiller)
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(
+          f"Wrote {size} bytes to {args['output_path']}\n"
+          "Checker status: partial\n"
+          "Verify sources and all unchecked design requirements.\n"
+          f"{contents}"
+      )
+    if name == "check_pcw_flush_hydraulics":
+      from engineering.mechanical.pcw_flushing.hydraulics import check_pcw_flush_hydraulics
+
+      if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
+        raise InputError("output_path must differ from input_path")
+      raw = await self.session.read_file(args["input_path"])
+      report = check_pcw_flush_hydraulics(yaml.safe_load(raw.decode("utf-8")))
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(f"Wrote {size} bytes to {args['output_path']}\nChecker status: {report['status']}\n"
+                  f"Hydraulic screen: {report['hydraulic_screen']}\n{contents}")
+    if name == "check_cooling_plant_limits":
+      from engineering.common.validation import mapping, text
+      from engineering.mechanical.cooling_towers.plant_limits import check_cooling_plant_limits
+
+      raw = await self.session.read_file(args["input_path"])
+      data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
+      annual_path = text(data.get("annual_report_path"), "annual_report_path")
+      day_path = text(data.get("design_day_report_path"), "design_day_report_path")
+      annual = json.loads(await self.session.read_file(annual_path))
+      day = json.loads(await self.session.read_file(day_path))
+      report = check_cooling_plant_limits(data, annual, day)
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(
+          f"Wrote {size} bytes to {args['output_path']}\n"
+          "Checker status: partial\n"
+          "Verify sources and all unchecked design requirements.\n"
+          f"{contents}"
+      )
+    if name == "calculate_federal_cooling_lcc":
+      from engineering.common.validation import mapping, sequence, text
+      from engineering.mechanical.cooling_towers.federal_cooling_lcc import calculate_federal_cooling_lcc
+
+      raw = await self.session.read_file(args["input_path"])
+      data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
+      request = mapping(data.get("factor_request"), "factor_request")
+      workbook_path = text(request.get("workbook_path"), "factor_request.workbook_path")
+      workbook = await self.session.read_file(workbook_path)
+      annual_reports = {}
+      for index, raw_item in enumerate(sequence(data.get("alternatives"), "alternatives")):
+          item = mapping(raw_item, f"alternatives[{index}]")
+          path = text(item.get("annual_report_path"), f"alternatives[{index}].annual_report_path")
+          if path not in annual_reports:
+              annual_reports[path] = json.loads(await self.session.read_file(path))
+      report = calculate_federal_cooling_lcc(data, workbook, annual_reports)
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(
+          f"Wrote {size} bytes to {args['output_path']}\n"
+          "Checker status: partial\n"
+          "Verify sources, event schedules and design feasibility.\n"
+          f"{contents}"
+      )
+    if name == "calculate_federal_factors":
+      from engineering.common.validation import mapping, text
+      from engineering.common.economics.federal_factor_report import calculate_federal_factor_report
+
+      raw = await self.session.read_file(args["input_path"])
+      data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
+      workbook_path = text(data.get("workbook_path"), "workbook_path")
+      workbook = await self.session.read_file(workbook_path)
+      report = calculate_federal_factor_report(data, workbook)
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(
+          f"Wrote {size} bytes to {args['output_path']}\n"
+          "Checker status: partial\n"
+          "Verify the source, factor selections, timing and costs.\n"
+          f"{contents}"
+      )
+    if name == "calculate_york_tower_point":
+      from engineering.common.validation import mapping, text
+      from engineering.mechanical.cooling_towers.york_tower import calculate_york_tower_point
+
+      raw = await self.session.read_file(args["input_path"])
+      data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
+      coefficient_path = text(data.get("coefficient_path"), "coefficient_path")
+      coefficients = await self.session.read_file(coefficient_path)
+      report = calculate_york_tower_point(data, coefficients)
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(
+          f"Wrote {size} bytes to {args['output_path']}\n"
+          "Checker status: partial\n"
+          "Fixed tower point only; verify inputs and engineering suitability.\n"
+          f"{contents}"
+      )
+    if name == "calculate_cooling_tower_lcc":
+      from engineering.mechanical.cooling_towers.cooling_tower_lcc import calculate_cooling_tower_lcc
+
+      raw = await self.session.read_file(args["input_path"])
+      report = calculate_cooling_tower_lcc(yaml.safe_load(raw.decode("utf-8")))
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(
+          f"Wrote {size} bytes to {args['output_path']}\n"
+          "Checker status: partial\n"
+          "Discounted listed costs only; verify inputs and engineering suitability.\n"
+          f"{contents}"
+      )
+    raise ValueError(f"unregistered mechanical tool: {name}")
