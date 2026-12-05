@@ -44,6 +44,35 @@ from engineering.electrical.cable_design.thermal_installations import check_cabl
 
 TOOLS = [
     tool(
+        "review_power_data_dependencies",
+        "Bound power/data loss times for a caller-evidenced, acyclic, all-dependencies-required "
+        "graph under one fixed scenario; compare required nodes at a horizon. Missing source "
+        "states or backup durations produce bounds, not assumed success. No restoration or "
+        "alternative-path simulation; not an energization authorization. See "
+        "engineering/electrical/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to dependency-review YAML."},
+        output_path={"type": "string", "description": "Path for partial JSON report."},
+    ),
+    tool(
+        "review_solar_minimum",
+        "Apply explicitly selected SRP-3 Rev 3 Screen D to twelve complete calendar months "
+        "of XLSX AMI data and compare the prior memo's minimum. No other supplemental "
+        "screens or interconnection approval are evaluated; see engineering/electrical/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to solar minimum review YAML."},
+        output_path={"type": "string", "description": "Path for partial JSON report."},
+    ),
+    tool(
+        "review_interconnection_readiness",
+        "Review caller-evidenced requirements for supplemental review, PTO or backfeed. "
+        "Separate out-of-scope reviews, blockers, unknowns and recorded deadline forecasts. "
+        "Does not authorize energization or verify inventory completeness; see engineering/electrical/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to operation-specific readiness YAML."},
+        output_path={"type": "string", "description": "Path for partial JSON report."},
+    ),
+    tool(
         "check_interval_load",
         "Compare capacity in kW with a minimum from a fixed-local-clock interval "
         "load series. Read configuration YAML and either its csv_path CSV with "
@@ -419,6 +448,46 @@ TOOLS = [
 ]
 
 async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..., str]) -> str:
+    if name == "review_power_data_dependencies":
+      from engineering.electrical.interconnection.dependency_review import review_power_data_dependencies
+
+      if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
+        raise InputError("output_path must differ from input_path")
+      raw = await self.session.read_file(args["input_path"])
+      report = review_power_data_dependencies(yaml.safe_load(raw.decode("utf-8")))
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(f"Wrote {size} bytes to {args['output_path']}\n"
+                  f"Checker status: partial; {report['comparison']}; not an authorization.\n" + contents)
+    if name == "review_solar_minimum":
+      from engineering.electrical.interconnection.solar_review import review_solar_minimum
+      from engineering.common.validation import mapping, text
+
+      raw = await self.session.read_file(args["input_path"])
+      data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
+      config = mapping(data.get("interval_review"), "interval_review")
+      path = text(config.get("xlsx_path"), "interval_review.xlsx_path")
+      output = posixpath.normpath(self.path(args["output_path"]))
+      if output in {posixpath.normpath(self.path(p)) for p in (args["input_path"], path)}:
+        raise InputError("output_path must differ from input and workbook paths")
+      workbook = await self.session.read_file(path)
+      report = review_solar_minimum(data, workbook)
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(f"Wrote {size} bytes to {args['output_path']}\n"
+                  f"Checker status: partial; Screen D: {report['screen_d']['comparison']}; "
+                  "other screens and approval not evaluated.\n" + contents)
+    if name == "review_interconnection_readiness":
+      from engineering.electrical.interconnection.readiness import review_interconnection_readiness
+
+      if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
+        raise InputError("output_path must differ from input_path")
+      raw = await self.session.read_file(args["input_path"])
+      report = review_interconnection_readiness(yaml.safe_load(raw.decode("utf-8")))
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(f"Wrote {size} bytes to {args['output_path']}\n"
+                  f"Checker status: partial; {report['comparison']}; not an authorization.\n" + contents)
     if name == "review_feeder_capacity":
       if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
         raise InputError("output_path must differ from input_path")

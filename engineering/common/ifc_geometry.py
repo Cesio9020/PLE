@@ -17,7 +17,10 @@ def check_ifc_geometry_candidates(data: object, source: bytes) -> dict[str, Any]
     """Return possible clashes between caller-selected products, not solid intersections."""
     data = mapping(data, "input")
     keys = {"ifc_path", "product_ids", "overlap_tolerance_mm", "evidence"}
-    check_keys(data, keys, keys, "input")
+    check_keys(data, keys, keys | {"solid_intersections"}, "input")
+    solid_intersections = data.get("solid_intersections", False)
+    if not isinstance(solid_intersections, bool):
+        raise InputError("solid_intersections must be a boolean")
     path = text(data["ifc_path"], "ifc_path")
     evidence = text(data["evidence"], "evidence")
     tolerance = number(data["overlap_tolerance_mm"], "overlap_tolerance_mm", allow_zero=True) / 1000
@@ -43,6 +46,8 @@ def check_ifc_geometry_candidates(data: object, source: bytes) -> dict[str, Any]
     settings = ifcopenshell.geom.settings()
     settings.set(settings.USE_WORLD_COORDS, True)
     products = []
+    entities = []
+    shapes = []
     for identifier in ids:
         try:
             product = model.by_guid(identifier)
@@ -61,6 +66,9 @@ def check_ifc_geometry_candidates(data: object, source: bytes) -> dict[str, Any]
         hi = [max(vertices[i::3]) for i in range(3)]
         products.append({"id": identifier, "ifc_class": product.is_a(),
                          "bounds_min_m": lo, "bounds_max_m": hi})
+        if solid_intersections:
+            entities.append(product)
+            shapes.append(shape)
     candidates = []
     for index, first in enumerate(products):
         for second in products[index + 1:]:
@@ -70,17 +78,36 @@ def check_ifc_geometry_candidates(data: object, source: bytes) -> dict[str, Any]
             if all(value > tolerance for value in overlap):
                 candidates.append({"first": first["id"], "second": second["id"],
                                    "bounds_overlap_mm": [value * 1000 for value in overlap]})
+    intersections = None
+    if solid_intersections:
+        tree = ifcopenshell.geom.tree()
+        try:
+            for shape in shapes:
+                tree.add_element(shape)
+            clashes = tree.clash_intersection_many(entities, entities, tolerance, True)
+            intersections = [{
+                "first": ifcopenshell.entity_instance(clash.a).GlobalId,
+                "second": ifcopenshell.entity_instance(clash.b).GlobalId,
+                "reported_penetration_mm": clash.distance * 1000,
+                "clash_type": clash.clash_type,
+            } for clash in clashes]
+        except RuntimeError as exc:
+            raise InputError(f"IFC intersection screening failed: {exc}") from exc
+        if any(not math.isfinite(hit["reported_penetration_mm"]) for hit in intersections):
+            raise InputError("IFC intersection screening returned non-finite penetration")
     return {
         "status": "partial", "source_path": path, "source_sha256": hashlib.sha256(source).hexdigest(),
         "evidence": evidence, "overlap_tolerance_mm": tolerance * 1000,
         "schema_issue_count": len(logger.statements),
         "schema_issues": [str(issue["message"]) for issue in logger.statements],
-        "products": products, "candidate_pairs": candidates,
+        "products": products, "candidate_pairs": candidates, "solid_intersections": intersections,
         "limitations": (
             "Uses tessellated world-coordinate axis-aligned bounding boxes of only the selected "
             "products. Overlapping boxes are possible clashes, not proof of solid intersection; "
-            "touching boxes and overlaps at or below tolerance are excluded. IFC schema validation "
-            "does not establish the task-specific modelling contract, correct geometry, connectivity, "
+            "touching boxes and overlaps at or below tolerance are excluded. "
+            "Optional intersections are reported by IfcOpenShell's geometry engine with the supplied "
+            "tolerance, not an independent proof of exact solid geometry or task-specific clash rules. "
+            "IFC schema validation does not establish the task-specific modelling contract, correct geometry, connectivity, "
             "code compliance, or completeness of the selected products."
         ),
     }

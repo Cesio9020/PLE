@@ -175,6 +175,18 @@ review workbook, not a finished task deliverable.
 support-relative drift from supplied matching reports; all inputs and the model require independent review.
 - review_submission_package compares an archive to a caller-supplied file and workbook-header contract. \
 It does not evaluate engineering contents or prove task compliance.
+- create_review_document assembles an unsigned Word draft from authored sections and cited files with SHA-256 \
+hashes. It does not verify claims, issue approvals, sign documents or create external work packages.
+- fill_review_template replaces uniquely identified simple template paragraphs and preserves selected headings. \
+Review the draft and layout; it does not verify evidence, sign documents, or perform external actions.
+- review_excavation_uplift screens a uniform soil plug against caller-supplied confined heads and safety \
+criteria. It does not check seepage, wall or anchor design, groundwater control, or authorize excavation.
+- review_excavation_support screens specified toe geometry and conditional anchor load and bond arithmetic; \
+it does not solve wall equilibrium or approve excavation. review_frontage_trees compares supplied frontage \
+counts and a sourced ratio, not actual tree placement, irrigation or code compliance.
+- review_layered_settlement screens rectangular footings using supplied 2:1 layered elastic inputs; it is not \
+a complete foundation design. review_estimate reconciles caller-transcribed quantities and prices, not missing \
+plan items. review_spillway screens supplied freeboard and weir arithmetic, not routed floods or downstream safety.
 - For layered-clay settlement, use check_clay_settlement only for the 1-D primary consolidation component, and only \
 when the task fits its documented scope. Supply verified per-layer effective stress increases and cite their project \
 evidence in the YAML. Select and cite the compression method required by the project basis; never choose one silently. \
@@ -303,6 +315,18 @@ support pressures. It does not assess beams, anchors or approve the design.
 - check_pcw_flush_hydraulics screens caller-reconstructed flushing circuits using supplied pipe, bypass, \
 component, hose and pump-curve evidence. Verify circuit boundaries, applicable velocity, all equipment \
 and safety limits independently; it does not infer connections or approve a flushing plan.
+- analyze_fire_timeseries interpolates supplied temperature-rise limits; compare_fire_validation computes \
+signed error, uncertainty and supplied acceptance limits; review_fire_assembly compares transcribed model, \
+test and certification attributes. Verify sources, units and applicability; none certifies fire performance. \
+Use create_review_document to assemble an unsigned source-cited memo from reviewed results.
+- analyze_cfd_log summarizes printed residuals and compares a supplied observed period with a supplied \
+correlation; iteration labels are not necessarily physical time. review_cfd_configuration checks only \
+caller-selected dictionary rules. review_cfd_mesh and estimate_cfd_runtime screen supplied evidence and \
+assumptions, not physical validation or a guaranteed run. See engineering/mechanical/README.md.
+- review_mep_routes screens explicitly supplied orthogonal centerlines, entry-network connectivity, \
+plan-distance row coverage, elevation bands and AABB overlap candidates, plus optional CRAH, headroom, \
+separation, sprinkler and PDU screens. Verify geometry, source completeness, physical joints, solid \
+clashes, code and IFC separately.
 - screen_roof_beam compares simply supported beam actions and vertical reactions for explicitly supplied \
 load combinations against supplied capacities. It does not generate wind or seismic loads or design connections.
 - calculate_equipment_wind calculates forces and moments for caller-supplied wind coefficients, pressure \
@@ -322,6 +346,11 @@ parameters; it does not determine the code basis, hazard, classification or anch
 - review_structural_source_claims flags missing and differing manually transcribed values; it does not \
 read sources, determine governing revisions or verify claims.
 - When the task says how the result is checked (a time limit, a format, a test), check it that way yourself.
+- For an as-of review, distinguish facts in the record from assumptions and later events. Check all requested \
+criteria, respect explicitly separate reviews, and identify missing evidence without inventing approvals or findings.
+- If the task requests an external action such as an OpenProject work package, discover the task's available tools \
+early, perform the requested action, and inspect its response for success and the returned identifier. If the \
+action fails or the service is unavailable, report that explicitly; a local draft is not a created work package.
 - Write each deliverable exactly where, under the name and in the format the task asks for. Write it early, then \
 improve it.
 - Produce office and binary formats (docx, xlsx, pdf, ...) with code, such as python3 and the libraries in the \
@@ -444,14 +473,23 @@ def named_deliverables(instruction: str) -> list[str]:
       r"[`\"']",
       re.I,
   )
+  docx_path = re.compile(
+      r"\b(?:return|submit|deliver|save|create|write|provide|produce)\b"
+      r"[^.\n]{0,180}?\b(?:named|called|as)\s+[`\"']?"
+      r"((?:/(?:[\w.-]+/)*|(?:[\w.-]+/)+)[\w][\w.-]*\.docx)"
+      r"(?=$|[\s`\"',;.!?)])",
+      re.I,
+  )
   found = [(match.start(), match.group(1)) for match in pattern.finditer(instruction)]
   found += [(match.start(), match.group(1)) for match in archive_path.finditer(instruction)]
+  found += [(match.start(), match.group(1)) for match in docx_path.finditer(instruction)]
   names = list(dict.fromkeys(value for _, value in sorted(found)))
   return [
       name for name in names
-      if not (name.startswith("output/") and any(
-          other.startswith("/") and other.endswith("/" + name) for other in names
-      ))
+      if not any(
+          other != name and "/" in other and other.endswith("/" + name)
+          for other in names
+      )
   ]
 
 
@@ -1903,7 +1941,7 @@ class Agent:
     }
 
   async def deliverable_issues(self, names: list[str]) -> list[str]:
-    """Check named files, Word packages and explicitly located ZIP outputs."""
+    """Check named files and explicitly located Word and ZIP outputs."""
     issues = []
     for name in names:
       if "/" in name and name.lower().endswith(".zip"):
@@ -1926,7 +1964,11 @@ class Agent:
         except (taskbridge.TaskError, TypeError, ValueError) as exc:
           issues.append(f"{name}: ZIP verification failed: {exc}")
         continue
-      search = await self.find_task_file(name)
+      search = (
+          {"matches": [self.path(name)], "error": "", "incomplete": False}
+          if "/" in name and name.lower().endswith(".docx")
+          else await self.find_task_file(name)
+      )
       if search["error"]:
         issues.append(f"{name}: {search['error']}")
       elif not search["matches"]:

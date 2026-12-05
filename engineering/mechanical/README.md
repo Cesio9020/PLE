@@ -5,6 +5,444 @@ point calculator is in `hvac/`. Federal present-value factor utilities are
 shared in `../common/economics/`. The retained EnergyPlus license covers the
 relevant reference-based modules in both mechanical subfolders.
 
+# MEP route screening
+
+`review_mep_routes` screens caller-transcribed, axis-aligned route centerlines
+in millimetres. It takes `input_path` (YAML) and `output_path` (JSON); the
+paths must differ. This is a synthetic example, not a coordinated design:
+
+```yaml
+evidence: reviewed plan, section and chosen route geometry
+connection_tolerance_mm: 0
+overlap_tolerance_mm: 2
+row_reach_mm: 2500
+minimum_row_fraction: 0.8
+finished_floor_mm: 0
+clear_height_mm: 2600
+rows:
+  - id: row-a
+    start_mm: [0, 0]
+    end_mm: [10000, 0]
+    evidence: equipment plan and schedule
+obstacles:
+  - id: column
+    min_mm: [5000, 1000, 0]
+    max_mm: [5400, 1400, 3050]
+    evidence: structural plan and section
+services:
+  - id: tray
+    entry_mm: [0, 1000, 2900]
+    evidence: entry and route plan
+    segments:
+      - id: main
+        start_mm: [0, 1000, 2900]
+        end_mm: [10000, 1000, 2900]
+        half_extents_mm: [0, 150, 50]
+```
+
+Provide every service, route segment, row and obstacle needed for the
+intended review; the tool cannot infer omitted geometry. Each row is a
+nonzero horizontal or vertical plan line. Each segment is a nonzero 3D
+axis-aligned line. `half_extents_mm` supplies the positive transverse
+half-widths of its bounding box, and must be zero along its length. Include
+pipe insulation, real cross-sectional sizes and all relevant clearances in
+the supplied geometry. Straight segments terminate at the supplied endpoints;
+end-cap shapes and fitting geometry are not modeled.
+
+The tool connects same-service segments whose 3D **centerlines** are within
+the supplied Euclidean connection tolerance, starting at the service entry.
+It lists connected and disconnected segments. A tolerance can bridge a
+physical gap, so this is not proof of an actual fitting or joint. Row
+coverage uses the union of plan locations within `row_reach_mm` Euclidean
+distance of the centerline projections, including around their ends. It
+reports coverage from all segments and separately from the entry-connected
+network; the supplied fraction is checked against the latter. This is a
+geometric screen, not proof of the task's service-coverage rule: elevation,
+obstacles, drops and actual service are not considered.
+
+Candidate overlaps are found by comparing segment bounding boxes with
+supplied obstacle boxes and boxes of other services. An overlap is reported
+only when it exceeds `overlap_tolerance_mm` on **all three axes**. Boxes may
+overlap when actual solids do not; empty results do not prove a clash-free
+model. Same-service overlaps are intentionally excluded. Candidate counts
+cover all pairs, but each returned list is capped at 10,000 and
+`candidates_truncated` flags truncation.
+
+The band lengths split each segment **centerline** below finished floor,
+between floor and the supplied clear height, and at or above that height;
+vertical segments are divided at the boundaries. They are sums of supplied
+segment lengths, so duplicate routes count twice. They do not measure actual
+occupied volume or establish headroom.
+
+Optional `coordination` checks can be added to the same input:
+
+```yaml
+coordination:
+  headroom_services: [tray, bus, chw]
+  crah:
+    service: chw
+    max_plan_distance_mm: 2500
+    units:
+      - {id: crah-1, point_mm: [1000, 1000], evidence: equipment plan}
+  separation:
+    first_service: tray
+    second_service: bus
+    minimum_mm: 300
+    evidence: applicable separation rule
+  pdus:
+    service: chw
+    dedicated_height_mm: 1800
+    units:
+      - id: pdu-1
+        min_mm: [1000, 1000, 0]
+        max_mm: [1762, 1813, 1959]
+        evidence: plan and schedule
+  sprinklers:
+    services: [tray, bus, chw]
+    clearance_mm: 460
+    heads:
+      - {id: head-1, point_mm: [3000, 1000, 3025], evidence: plan and section}
+```
+
+These illustrative service IDs must exist in the full input. `crah` measures
+2D Euclidean distance from each supplied point to the nearest
+entry-connected centerline projection. With no connected network, distance
+is null. `separation` reports the smallest maximum axis gap between
+different-service bounding boxes and counts pairs below the supplied
+minimum; it is not Euclidean clearance. `pdus` checks positive-volume
+bounding-box overlap with the zone directly above each supplied footprint.
+`sprinklers` reports the worst vertical distance between a supplied
+deflector point and a route box top directly below it; no projection match
+returns null, not a passing result. It does not evaluate nearby obstructions,
+head coverage or the NFPA obstruction rules. `headroom_services` flags boxes
+intersecting the open elevation band from finished floor to minimum clear
+height, even where an intentional penetration might exist.
+
+These optional checks are conservative geometric screens of supplied
+approximations, not verified clearances or proof of service. The tool does
+not generate or inspect IFC, verify model coordinates, source accuracy or
+inventory, or establish code compliance. Use `check_ifc_geometry_candidates`
+for separate IFC screening and independently review solids and the
+project-specific modelling contract.
+
+# CFD solver, configuration, mesh and runtime review
+
+These are partial reviews, not evidence that a CFD case is converged,
+verified, validated or approved. Each harness tool takes `input_path` (YAML)
+and `output_path` (JSON); the output must not overwrite the input or an
+associated source file. Examples are synthetic. Supply and independently
+review the applicable project rules, sources and units.
+
+`analyze_cfd_log` reads and hashes a UTF-8 OpenFOAM-style log. It summarizes
+printed initial residuals for selected fields after the supplied window
+start, retains first/last samples and the last printed `ClockTime`, and
+compares an optional **caller-supplied** observed period to a supplied
+plume correlation, `f = coefficient / sqrt(diameter_m)`:
+
+```yaml
+log_path: /work/log.solve
+fields: [Ux, p]
+window_start: 400
+time_basis: iteration
+diameter_m: 3
+frequency_coefficient: 1.5
+correlation_source: project modeling standard
+observed_period_s: 1.15
+period_source: identified monitor record
+```
+
+`time_basis` must be `iteration` or `physical_s` and explicitly describes the
+log's `Time` labels. `window_start` uses that basis. The coefficient is in
+Hz sqrt(m); the output includes predicted frequency in Hz, period in seconds,
+and signed observed-period difference as a percentage of predicted period.
+Supply `observed_period_s` and `period_source` together, or omit both. The
+tool does not extract a period from sparse residual samples, interpret
+pseudo-time as physical seconds, or prove a plateau, convergence or its
+cause. It reports missing selected fields rather than assuming success.
+Residuals are as printed, including repeated solves; elided log intervals,
+restarts and the representativeness of the last clock value require review.
+
+`review_cfd_configuration` compares selected scalar entries in a UTF-8,
+OpenFOAM-style dictionary against explicit rules:
+
+```yaml
+dictionary_path: /work/system/controlDict
+rules:
+  - {key: application, operator: equals, expected: fireFoam, source: project standard}
+  - {key: adjustTimeStep, operator: equals, expected: 'yes', source: project standard}
+  - {key: maxCo, operator: at_most, expected: 0.9, source: project standard}
+  - {key: maxDeltaT, operator: at_most, expected: 0.01, source: reference case}
+```
+
+`equals` compares exact strings; quote YAML values such as `'yes'` and
+numeric strings. `at_most` and `at_least` compare finite numeric scalars
+against nonnegative numeric limits. Missing entries and nonnumeric values
+are reported separately. Only top-level scalar entries and caller-listed
+rules are checked. Nested blocks are skipped; includes, macros, quotes and
+complex top-level entries are rejected instead of being silently expanded.
+It does not check other dictionaries, runtime overrides, time-series
+sampling, solver selection beyond supplied rules, or all project requirements.
+
+`review_cfd_mesh` computes the supplied LES plume-resolution index and
+optionally checks a transcribed resolved-TKE fraction and averaging window:
+
+```yaml
+run_mesh_id: fine
+run_mesh_source: run log and mesh identification
+study_mesh_id: fine
+study_mesh_source: mesh study
+run_treatment: LES
+study_treatment: LES
+heat_release_w: 30000000
+density_kg_m3: 1.2
+specific_heat_j_kg_k: 1005
+temperature_k: 293
+gravity_m_s2: 9.81
+cell_size_m: 0.5
+index_min: 5
+index_max: 10
+criteria_source: project verification standard
+resolved_tke:
+  fraction: 0.84
+  minimum_fraction: 0.8
+  averaging_periods: 20
+  minimum_periods: 10
+  source: probe and sampling record
+```
+
+Heat release is in W; density in kg/m³; specific heat in J/(kg K);
+temperature in K; gravity in m/s²; and cell size in m. The tool computes
+`D* = (Q / (rho * cp * T * sqrt(g)))**0.4` and `D*/cell_size`.
+`run_mesh_id` or `study_mesh_id` may be null; treatment is `LES`, `RANS` or
+`unknown`. Matching IDs are caller assertions, not proof the same mesh was
+used. LES evidence is never treated as applicable to a RANS run. The optional
+TKE fraction and its window are checked separately; probe location, statistical
+convergence and source reliability remain unverified. The tool does not
+calculate a RANS grid convergence index, verify geometry, or validate physics.
+`index_within_supplied_band` is only an arithmetic comparison with the
+caller-supplied band, not an overall mesh acceptance.
+
+The following optional fields can be added to the same mesh-review input:
+
+```yaml
+refinement:
+  background_cell_m: 0.5
+  additional_levels: 2
+  linear_factor_per_level: 2
+  source: mesh-study refinement description
+probe_region:
+  height_fraction_dstar: 0.75
+  radial_distance_m: 0
+  region_radius_m: null
+  region_height_m: null
+  source: probe description; region extents not yet established
+ambient_scenarios:
+  - id: warm_fixed_density
+    temperature_k: 308.15
+    density_kg_m3: 1.204
+    source: site temperature; fixed density assumed for sensitivity only
+  - id: hot_fixed_density
+    temperature_k: 315.15
+    density_kg_m3: 1.204
+    source: site temperature; fixed density assumed for sensitivity only
+reported_basis:
+  diameter_m: 3.76
+  source: reported plume scale
+```
+
+`refinement` calculates a **nominal** local cell size as background size
+divided by the supplied linear factor raised to the additional levels; it
+reports both background and nominal local indices and flags the representative
+scale for review when they differ. The caller must establish
+whether that factor, level and cell size actually describe the relevant
+region. A local index outside the specified band is not automatically a
+failed physical model or a decision about which cell size is representative.
+
+`probe_region` compares a probe's radial offset and height, expressed as a
+fraction of the calculated `D*`, with caller-supplied cylindrical-region
+radius and height measured from the source top. If a known bound excludes the
+probe, the result is `outside`; if neither excludes it but either bound is
+null, it is `unknown`. A boundary point is `inside`. This does not establish
+the actual geometry, flow regime, probe location or TKE sampling quality.
+
+Each `ambient_scenarios` entry must supply **both** temperature and density,
+with a source or assumption; no site pressure or density is invented. The
+tool holds heat release, specific heat, gravity and supplied cell sizes
+fixed, and reports changes to D* and the main/nominal local indices.
+For example, holding density fixed while increasing temperature is a
+sensitivity assumption, not necessarily a site-air model. With an ideal gas
+at fixed pressure and fixed specific heat, density changes inversely with
+absolute temperature, so `rho * T` and D* remain unchanged. Humidity,
+pressure and temperature-dependent properties must be supplied or assessed
+separately. `reported_basis` records the unrounded difference between the
+calculated D* and a caller-transcribed reported value; it does not decide
+whether any discrepancy is material.
+
+`estimate_cfd_runtime` scales a benchmark by simulated **duration** and
+returns seconds of wall time for one case and for a serial matrix:
+
+```yaml
+benchmark_wall_s: 9000
+benchmark_simulated_s: 40
+target_simulated_s: 60
+case_count: 4
+benchmark_source: recorded benchmark and hardware
+conditions:
+  - {name: same hardware and solver, status: met, evidence: benchmark record}
+  - {name: comparable time step and I/O, status: unknown, evidence: pending transient test}
+time_step: {observed: 0.003, limit: 0.01, source: benchmark log}
+courant: {observed: 0.89, limit: 0.9, source: benchmark log}
+```
+
+Conditions are caller-assessed as `met`, `not_met` or `unknown`, with
+evidence. Optional `time_step` (s) and dimensionless `courant` compare an
+observed value with its supplied upper limit. Any condition marked `not_met`
+or a supplied limit exceeded makes the basis `not_met`; unknown conditions
+make it `unknown` otherwise. `met_by_caller` means only that the supplied
+assertions and limits are met, not that they have been independently
+verified or that all relevant conditions were supplied. A constant benchmark
+rate may not hold with adaptive time steps, changing Courant number, hardware,
+parallel efficiency or I/O. Estimates exclude queueing and unprovided costs;
+the matrix sum is not elapsed wall time for parallel jobs.
+
+For source-hashed, unsigned Word drafts, use `create_review_document` as
+described below. Reviewers must verify the case, calculations, source
+applicability and any required stamp language themselves.
+
+# Fire simulation validation and evidence review
+
+These are partial, caller-directed tools, not fire-resistance certification.
+The harness tools each take `input_path` (YAML) and `output_path` (JSON).
+Output must differ from the input and, for the time-series tool, the CSV.
+The examples below are synthetic; use reviewed project-specific criteria,
+units, evidence and uncertainties instead.
+
+`analyze_fire_timeseries` reads a UTF-8 CSV with a header, optionally preceded
+by `#` comment lines, hashes it and interpolates the first observed crossing
+of each supplied rise criterion. Temperatures and baselines must use the
+same `C` or `F` scale; time must be `min` or `s`. For example:
+
+```yaml
+series_path: /work/run.csv
+time_column: time_min
+time_unit: min
+temperature_unit: C
+criteria:
+  - id: mean
+    column: mean_C
+    baseline: 20
+    limit_rise: 100
+    evidence: test report section 5.1
+  - id: point
+    column: max_C
+    baseline: 20
+    limit_rise: 150
+    evidence: test report section 5.2
+```
+
+Times must be strictly increasing and all requested values finite. Each
+threshold is baseline plus rise. Crossings and values in all requested
+columns at each crossing use linear interpolation; sample brackets are
+reported. At an exact sample the crossing time is that sample's time. A
+first sample already at or above the threshold is left-censored, with no
+invented crossing time or governing criterion. An unreached limit has a null
+crossing; it is not extrapolated. `governing_criteria` lists all tied earliest
+observed crossings only when no criterion is left-censored. Interpolation can
+miss unobserved between-sample excursions. Review sampling, baseline,
+threshold definitions and column crosswalks before interpreting a result.
+
+`compare_fire_validation` evaluates an explicitly supplied prediction and
+test value with the caller-supplied fractional acceptance limit, and computes
+root-sum-square uncertainty from independent components:
+
+```yaml
+prediction: 112
+prediction_source: simulation crossing report
+test_value: 100
+test_source: laboratory report section 5
+unit: min
+acceptance_fraction: 0.1
+criterion_source: project validation procedure section 5
+uncertainty_components:
+  - {id: numerical, value: 4, source: procedure section 4}
+  - {id: input, value: 6, source: procedure section 4}
+  - {id: experimental, value: 5, source: procedure section 4}
+amendment:
+  value: 110
+  source: client transmittal
+  reissued_report: null
+  calibration_certificate: null
+  supersession_statement: null
+use_amendment: false
+```
+
+The amendment and `use_amendment` fields are optional. A revised value is
+never adopted merely because it was submitted: opting in requires nonempty
+caller-supplied references for the reissued lab report, calibration
+certificate and supersession statement. These references and the authority
+of the amended value are **not authenticated** by the tool. A different
+project's amendment policy requires independent review.
+
+The report keeps signed error `prediction - adopted_test_value`, the
+unrounded absolute-error limit, inclusive primary comparison, RSS
+uncertainty, separate inclusive uncertainty comparison, and the maximum
+prediction meeting the primary criterion. It does not round before
+comparison, establish component independence or substitute for professional
+judgment. Both comparisons matter; passing one alone is not an unqualified
+validation claim.
+
+`review_fire_assembly` compares an explicit list of required assembly
+attributes across test, model and certification evidence:
+
+```yaml
+assembly_id: synthetic-wall
+attributes:
+  - name: leaf_thickness
+    test: {value: 50, unit: mm, source: test report section 2}
+    model: {value: 50, unit: mm, source: run geometry}
+    certification: {value: 50, unit: mm, source: certification section 1}
+  - name: cavity_contents
+    test: {value: open air, unit: description, source: test report section 2}
+    model: null
+    certification: {value: open air, unit: description, source: certification section 1}
+```
+
+Use `null` for missing evidence. Distinct names and a source for each supplied
+value are required. The report flags differences, unit incompatibility and
+missing entries, including conflicts in incomplete comparisons. Numeric and
+text values are compared exactly; there is no unit conversion, tolerance,
+semantic equivalence or source verification. Include every material,
+geometry, installation and test-condition attribute relevant to the specific
+certification; the tool cannot know whether the inventory is complete.
+Agreement is unverified and is not proof of certification or conformance.
+
+For memo support, use the existing `create_review_document` tool with
+caller-authored sections and the actual source files, including these JSON
+reports when appropriate. For example:
+
+```yaml
+title: Fire validation review
+sources:
+  - {id: run, path: /work/run.csv, locator: selected temperature columns}
+  - {id: calc, path: /work/validation.json, locator: comparison results}
+  - {id: lab, path: /work/test-report.pdf, locator: section 5}
+sections:
+  - heading: Findings
+    paragraphs:
+      - text: "Insert independently reviewed S, D, signed error, uncertainty and criteria here, with units."
+        source_ids: [run, calc, lab]
+  - heading: Limitations and next actions
+    paragraphs:
+      - text: "Describe the exposure, unresolved evidence and limits of the claim."
+        source_ids: [lab]
+```
+
+`create_review_document` hashes the source files and produces an unsigned
+draft; it does not generate or verify conclusions, create external actions,
+or sign and approve the memo. Explicitly address project-required scope,
+uncertainty, rating authority, wildfire exposure, and review checklist items
+when applicable. See `../common/README.md` for the document tool.
+
 # Process cooling-water flushing hydraulic screen
 
 `check_pcw_flush_hydraulics` screens **one caller-reconstructed circuit**. The

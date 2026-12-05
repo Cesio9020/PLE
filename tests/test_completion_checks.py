@@ -105,6 +105,32 @@ class CompletionTests(unittest.TestCase):
         self.assertEqual(named_deliverables(instruction), ["/filesystem/project/output/submission.zip"])
         self.assertEqual(named_deliverables("Read `output/input.zip` for reference."), [])
 
+    def test_extracts_explicit_word_paths(self):
+        instruction = (
+            "Read /filesystem/source.docx. Save it as /filesystem/result.docx. "
+            "Return a Word document named result.docx."
+        )
+        self.assertEqual(named_deliverables(instruction), ["/filesystem/result.docx"])
+        self.assertEqual(
+            named_deliverables("Save it as `output/result.docx`."),
+            ["output/result.docx"],
+        )
+        self.assertEqual(named_deliverables("Read /filesystem/source.docx."), [])
+
+    def test_word_output_must_be_at_explicit_path(self):
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root, "output", "result.docx")
+            output.parent.mkdir()
+            write_docx(Path(root, "result.docx"))
+            session = LocalSession(root, "Save it as output/result.docx.")
+            response = asyncio.run(ReplyAgent(session).run())
+            self.assertIn("output/result.docx", response)
+            self.assertIn("Unverified agent summary", response)
+            output.write_text("invalid document")
+            self.assertIn("invalid DOCX", asyncio.run(ReplyAgent(session).run()))
+            write_docx(output)
+            self.assertEqual(asyncio.run(ReplyAgent(session).run()), "The result is ready.")
+
     def test_zip_at_requested_path_is_required_and_must_be_readable(self):
         with tempfile.TemporaryDirectory() as root:
             output = Path(root, "output", "submission.zip")

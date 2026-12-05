@@ -12,6 +12,25 @@ from harness_tools.definition import tool
 
 TOOLS = [
     tool(
+        "fill_review_template",
+        "Create a draft by replacing uniquely identified simple paragraphs in a supplied "
+        "Word template while preserving specified section headings and other package parts. "
+        "Does not remove visual signatures or verify citations, content, signatures or approvals. "
+        "See engineering/common/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to template-edit YAML."},
+        output_path={"type": "string", "description": "Path for the new draft DOCX."},
+    ),
+    tool(
+        "create_review_document",
+        "Create an unsigned Word review from caller-authored sections and source references; "
+        "include source file SHA-256 values. Does not verify cited claims, completeness, approvals, "
+        "signatures or external actions. See engineering/common/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to review document YAML."},
+        output_path={"type": "string", "description": "Path for the draft DOCX."},
+    ),
+    tool(
         "review_submission_package",
         "Review an explicitly supplied ZIP contract for required files, readable formats and workbook headers. "
         "Does not check engineering content; see engineering/common/README.md.",
@@ -32,16 +51,100 @@ TOOLS = [
     tool(
         "check_ifc_geometry_candidates",
         "Validate an IFC4 model with EXPRESS rules and screen selected products for "
-        "overlapping world-coordinate bounding boxes. Box overlaps are candidates, "
-        "not verified solid clashes; omitted products and task-specific rules are not checked. "
+        "overlapping world-coordinate bounding boxes and optionally run IFC geometry-engine "
+        "intersection screening. Omitted products and task-specific rules are not checked. "
         "See engineering/common/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to IFC geometry review YAML."},
         output_path={"type": "string", "description": "Path for partial JSON review."},
     ),
+    tool(
+        "extract_review_markups",
+        "Reconcile a review-log XML with annotations in selected drawing PDFs and identify "
+        "sheet-like text candidates. Optional caller-supplied view bounds locate candidates. "
+        "Does not verify callouts, review validity, or completeness; see engineering/common/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to markup extraction YAML."},
+        output_path={"type": "string", "description": "Path for partial JSON report."},
+    ),
+    tool(
+        "trace_drawing_impacts",
+        "Trace changed drawing views through explicitly supplied, reviewed view-to-view references. "
+        "Does not verify the references or their completeness; see engineering/common/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to drawing impact YAML."},
+        output_path={"type": "string", "description": "Path for partial JSON report."},
+    ),
 ]
 
 async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..., str]) -> str:
+    if name == "fill_review_template":
+      from hashlib import sha256
+      from engineering.common.template_document import fill_review_template
+      from engineering.common.validation import mapping, text
+
+      raw = await self.session.read_file(args["input_path"])
+      data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
+      template_path = text(data.get("template_path"), "template_path")
+      output = posixpath.normpath(self.path(args["output_path"]))
+      if output in {posixpath.normpath(self.path(path)) for path in (args["input_path"], template_path)}:
+        raise InputError("output_path must differ from the input and template paths")
+      if not output.lower().endswith(".docx"):
+        raise InputError("output_path must end in .docx")
+      template = await self.session.read_file(template_path)
+      contents = fill_review_template(data, template)
+      size = await self.session.write_file(args["output_path"], contents)
+      return (f"Wrote {size} bytes to {args['output_path']}; template SHA-256 {sha256(template).hexdigest()}.\n"
+              "Draft only; review content, citations and layout; no signature or approval is established.")
+    if name == "create_review_document":
+      from engineering.common.review_document import create_review_document, review_document_source_paths
+
+      raw = await self.session.read_file(args["input_path"])
+      data = yaml.safe_load(raw.decode("utf-8"))
+      paths = review_document_source_paths(data)
+      output = posixpath.normpath(self.path(args["output_path"]))
+      if output in {posixpath.normpath(self.path(path)) for path in [args["input_path"], *paths]}:
+        raise InputError("output_path must differ from the input and source paths")
+      if not output.lower().endswith(".docx"):
+        raise InputError("output_path must end in .docx")
+      sources = {path: await self.session.read_file(path) for path in paths}
+      contents = create_review_document(data, sources)
+      size = await self.session.write_file(args["output_path"], contents)
+      return (f"Wrote {size} bytes to {args['output_path']}\n"
+              "Unsigned draft; source claims, completeness and external actions require independent verification.")
+    if name == "extract_review_markups":
+      from engineering.common.drawing_review import extract_review_markups
+      from engineering.common.validation import mapping, sequence, text
+
+      raw = await self.session.read_file(args["input_path"])
+      data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
+      log_path = text(data.get("review_log_path"), "review_log_path")
+      paths = [text(mapping(item, "drawing").get("pdf_path"), "drawing.pdf_path")
+               for item in sequence(data.get("drawings"), "drawings")]
+      output = posixpath.normpath(self.path(args["output_path"]))
+      protected = [args["input_path"], log_path, *paths]
+      if output in {posixpath.normpath(self.path(path)) for path in protected}:
+        raise InputError("output_path must differ from the input, log and PDF paths")
+      log = await self.session.read_file(log_path)
+      pdfs = {path: await self.session.read_file(path) for path in paths}
+      report = extract_review_markups(data, log, pdfs)
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(f"Wrote {size} bytes to {args['output_path']}\n"
+                  "Checker status: partial; callouts and view ownership require review.\n"
+                  f"{contents}")
+    if name == "trace_drawing_impacts":
+      from engineering.common.drawing_review import trace_drawing_impacts
+
+      if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
+        raise InputError("output_path must differ from input_path")
+      raw = await self.session.read_file(args["input_path"])
+      report = trace_drawing_impacts(yaml.safe_load(raw.decode("utf-8")))
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(f"Wrote {size} bytes to {args['output_path']}\n"
+                  "Checker status: partial; reference coverage is unverified.\n"
+                  f"{contents}")
     if name == "check_ifc_geometry_candidates":
       from engineering.common.ifc_geometry import check_ifc_geometry_candidates
       from engineering.common.validation import mapping, text

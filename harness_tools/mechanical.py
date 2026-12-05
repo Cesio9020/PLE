@@ -12,6 +12,78 @@ from harness_tools.definition import tool
 
 TOOLS = [
     tool(
+        "review_mep_routes",
+        "Screen caller-supplied orthogonal MEP centerlines for entry connectivity, plan-distance row "
+        "coverage, elevation bands, candidate AABB overlaps and optional CRAH, headroom, "
+        "separation, PDU and sprinkler screens. "
+        "Not an IFC, solid-clash, code or complete routing check. See engineering/mechanical/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to MEP routing review YAML."},
+        output_path={"type": "string", "description": "Path for partial JSON report."},
+    ),
+    tool(
+        "analyze_cfd_log",
+        "Summarize selected printed OpenFOAM initial residuals and compare a caller-supplied observed "
+        "period with a supplied plume correlation; pseudo-time is not physical time. "
+        "See engineering/mechanical/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to CFD log review YAML."},
+        output_path={"type": "string", "description": "Path for partial JSON report."},
+    ),
+    tool(
+        "review_cfd_configuration",
+        "Compare explicit rules with supported top-level scalar OpenFOAM dictionary entries. "
+        "Does not inspect the whole case or establish compliance. See engineering/mechanical/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to configuration review YAML."},
+        output_path={"type": "string", "description": "Path for partial JSON report."},
+    ),
+    tool(
+        "review_cfd_mesh",
+        "Compare caller-transcribed mesh identity and turbulence treatments, calculate LES plume "
+        "resolution and optional TKE checks. Does not verify a RANS run or validate physics. "
+        "See engineering/mechanical/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to CFD mesh review YAML."},
+        output_path={"type": "string", "description": "Path for partial JSON report."},
+    ),
+    tool(
+        "estimate_cfd_runtime",
+        "Scale a caller-supplied benchmark and separately track required conditions, time-step and "
+        "Courant margins. Reports serial matrix wall time and uncertainty; not a guaranteed cost. "
+        "See engineering/mechanical/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to CFD runtime estimate YAML."},
+        output_path={"type": "string", "description": "Path for partial JSON report."},
+    ),
+    tool(
+        "analyze_fire_timeseries",
+        "Interpolate first observed crossings of caller-supplied temperature-rise criteria in a CSV, "
+        "with explicit time and temperature units and source hash. No extrapolation or certification. "
+        "See engineering/mechanical/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to fire time-series YAML."},
+        output_path={"type": "string", "description": "Path for partial JSON report."},
+    ),
+    tool(
+        "compare_fire_validation",
+        "Compare a supplied simulation prediction with a test value, signed error, RSS uncertainty "
+        "and supplied acceptance criterion. Amendment documentation is caller-asserted, not verified. "
+        "See engineering/mechanical/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to validation comparison YAML."},
+        output_path={"type": "string", "description": "Path for partial JSON report."},
+    ),
+    tool(
+        "review_fire_assembly",
+        "Compare caller-transcribed test, model and certification assembly attributes and source references. "
+        "Missing, different or incomparable attributes are flagged; agreement is unverified. "
+        "See engineering/mechanical/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to assembly evidence YAML."},
+        output_path={"type": "string", "description": "Path for partial JSON report."},
+    ),
+    tool(
         "check_cooling_roof_layout",
         "Check supplied rectangular tower layouts against equipment and framing zones, "
         "average support load, intake, obstruction, cell and basin clearances. "
@@ -128,6 +200,78 @@ TOOLS = [
 ]
 
 async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..., str]) -> str:
+    if name == "review_mep_routes":
+      from engineering.mechanical.mep_routing import review_mep_routes
+
+      if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
+          raise InputError("output_path must differ from input_path")
+      raw = await self.session.read_file(args["input_path"])
+      report = review_mep_routes(yaml.safe_load(raw.decode("utf-8")))
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(f"Wrote {size} bytes to {args['output_path']}\n"
+                  "Checker status: partial; connectivity and clash candidates require independent review.\n"
+                  f"{contents}")
+    if name in {"analyze_cfd_log", "review_cfd_configuration", "review_cfd_mesh", "estimate_cfd_runtime"}:
+      from engineering.common.validation import mapping, text
+      from engineering.mechanical.cfd_review import (
+          analyze_cfd_log, estimate_cfd_runtime, review_cfd_configuration, review_cfd_mesh,
+      )
+
+      raw = await self.session.read_file(args["input_path"])
+      data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
+      source_key = {"analyze_cfd_log": "log_path", "review_cfd_configuration": "dictionary_path"}.get(name)
+      protected = [args["input_path"]]
+      source_path = None
+      if source_key is not None:
+          source_path = text(data.get(source_key), source_key)
+          protected.append(source_path)
+      output = posixpath.normpath(self.path(args["output_path"]))
+      if output in {posixpath.normpath(self.path(path)) for path in protected}:
+          raise InputError("output_path must differ from the input and source paths")
+      if name == "analyze_cfd_log":
+          if source_path is None:
+              raise InputError("log_path is required")
+          report = analyze_cfd_log(data, await self.session.read_file(source_path))
+      elif name == "review_cfd_configuration":
+          if source_path is None:
+              raise InputError("dictionary_path is required")
+          report = review_cfd_configuration(data, await self.session.read_file(source_path))
+      elif name == "review_cfd_mesh":
+          report = review_cfd_mesh(data)
+      else:
+          report = estimate_cfd_runtime(data)
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(f"Wrote {size} bytes to {args['output_path']}\n"
+                  "Checker status: partial; sources and engineering applicability require review.\n"
+                  f"{contents}")
+    if name in {"analyze_fire_timeseries", "compare_fire_validation", "review_fire_assembly"}:
+      from engineering.common.validation import mapping, text
+      from engineering.mechanical.fire_validation import (
+          analyze_fire_timeseries, compare_fire_validation, review_fire_assembly,
+      )
+
+      raw = await self.session.read_file(args["input_path"])
+      data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
+      protected = [args["input_path"]]
+      if name == "analyze_fire_timeseries":
+          source_path = text(data.get("series_path"), "series_path")
+          protected.append(source_path)
+      output = posixpath.normpath(self.path(args["output_path"]))
+      if output in {posixpath.normpath(self.path(path)) for path in protected}:
+          raise InputError("output_path must differ from the input and source paths")
+      if name == "analyze_fire_timeseries":
+          report = analyze_fire_timeseries(data, await self.session.read_file(source_path))
+      elif name == "compare_fire_validation":
+          report = compare_fire_validation(data)
+      else:
+          report = review_fire_assembly(data)
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(f"Wrote {size} bytes to {args['output_path']}\n"
+                  "Checker status: partial; sources and engineering applicability require review.\n"
+                  f"{contents}")
     if name == "calculate_chiller_eir":
       from engineering.common.validation import check_keys, mapping, text
       from engineering.mechanical.hvac.chiller_eir import calculate_chiller_eir

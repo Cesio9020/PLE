@@ -47,8 +47,36 @@ class IFCGeometryCandidatesTests(unittest.TestCase):
         with self.assertRaisesRegex(InputError, "not found"):
             check_ifc_geometry_candidates(data, source)
 
+    def test_optional_ifc_intersections_use_supplied_tolerance(self):
+        data, source = fixture(49.997)
+        data["solid_intersections"] = True
+        report = check_ifc_geometry_candidates(data, source)
+        self.assertEqual(len(report["solid_intersections"]), 1)
+        hit = report["solid_intersections"][0]
+        self.assertEqual({hit["first"], hit["second"]}, set(data["product_ids"]))
+        self.assertAlmostEqual(hit["reported_penetration_mm"], 3)
+        data, source = fixture(49.999)
+        data["solid_intersections"] = True
+        self.assertEqual(check_ifc_geometry_candidates(data, source)["solid_intersections"], [])
+        data["solid_intersections"] = "yes"
+        with self.assertRaisesRegex(InputError, "boolean"):
+            check_ifc_geometry_candidates(data, source)
+
+    def test_intersection_screen_rejects_bounding_box_false_positive(self):
+        data, source = fixture(49)
+        model = ifcopenshell.file.from_string(source.decode())
+        basin = model.by_guid(data["product_ids"][1])
+        curve = basin.Representation.Representations[0].Items[0].SweptArea.OuterCurve
+        curve.Points = [model.createIfcCartesianPoint(point) for point in
+                        [(49.0, 90.0), (65.0, 74.0), (65.0, 90.0), (49.0, 90.0)]]
+        data["solid_intersections"] = True
+        report = check_ifc_geometry_candidates(data, model.to_string().encode())
+        self.assertEqual(len(report["candidate_pairs"]), 1)
+        self.assertEqual(report["solid_intersections"], [])
+
     def test_harness_dispatch_and_input_protection(self):
         data, source = fixture(49)
+        data["solid_intersections"] = True
 
         class FakeSession:
             workdir = "/work"
@@ -70,7 +98,9 @@ class IFCGeometryCandidatesTests(unittest.TestCase):
         result = asyncio.run(Agent(session).run_tool(
             "check_ifc_geometry_candidates", {"input_path": "input.yaml", "output_path": "out.json"}))
         self.assertIn("1 bounding-box candidates", result)
-        self.assertEqual(len(json.loads(session.writes["out.json"])["candidate_pairs"]), 1)
+        report = json.loads(session.writes["out.json"])
+        self.assertEqual(len(report["candidate_pairs"]), 1)
+        self.assertEqual(len(report["solid_intersections"]), 1)
         result = asyncio.run(Agent(session).run_tool(
             "check_ifc_geometry_candidates", {"input_path": "input.yaml", "output_path": "./model.ifc"}))
         self.assertIn("output_path must differ from the input and IFC paths", result)

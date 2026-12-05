@@ -16,16 +16,8 @@ from engineering.structural.steel_beams.beam_checks import (
 )
 
 
-def mesh_ifc_slab(data: object, ifc_bytes: bytes) -> dict[str, Any]:
-    """Create grid cells for one caller-selected horizontal IFC slab."""
-    data = _mapping(data, "input")
-    keys = {"evidence", "ifc_path", "slab_global_id", "mesh_size_ft", "g_prime_kip_per_in"}
-    _check_keys(data, keys, keys, "input")
-    evidence = _nonempty_text(data["evidence"], "evidence")
-    path = _nonempty_text(data["ifc_path"], "ifc_path")
-    guid = _nonempty_text(data["slab_global_id"], "slab_global_id")
-    h = _positive_number(data["mesh_size_ft"], "mesh_size_ft")
-    stiffness = _positive_number(data["g_prime_kip_per_in"], "g_prime_kip_per_in")
+def _slab_footprint(ifc_bytes: bytes, guid: str) -> Polygon:
+    """Project the selected horizontal slab's tessellation into feet."""
     if not isinstance(ifc_bytes, bytes):
         raise InputError("IFC source bytes were not supplied")
     try:
@@ -68,6 +60,20 @@ def mesh_ifc_slab(data: object, ifc_bytes: bytes) -> dict[str, Any]:
     footprint = unary_union(triangles)
     if footprint.geom_type != "Polygon" or not footprint.is_valid or footprint.area <= 0:
         raise InputError("slab projection must be one valid polygon")
+    return footprint
+
+
+def mesh_ifc_slab(data: object, ifc_bytes: bytes) -> dict[str, Any]:
+    """Create grid cells for one caller-selected horizontal IFC slab."""
+    data = _mapping(data, "input")
+    keys = {"evidence", "ifc_path", "slab_global_id", "mesh_size_ft", "g_prime_kip_per_in"}
+    _check_keys(data, keys, keys, "input")
+    evidence = _nonempty_text(data["evidence"], "evidence")
+    path = _nonempty_text(data["ifc_path"], "ifc_path")
+    guid = _nonempty_text(data["slab_global_id"], "slab_global_id")
+    h = _positive_number(data["mesh_size_ft"], "mesh_size_ft")
+    stiffness = _positive_number(data["g_prime_kip_per_in"], "g_prime_kip_per_in")
+    footprint = _slab_footprint(ifc_bytes, guid)
     min_x, min_y, max_x, max_y = footprint.bounds
     if min_x < -1e-7 or min_y < -1e-7:
         raise InputError("slab footprint must have non-negative grid coordinates")

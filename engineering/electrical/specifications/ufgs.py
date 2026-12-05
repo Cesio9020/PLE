@@ -4,13 +4,12 @@ from __future__ import annotations
 
 from copy import deepcopy
 from hashlib import sha256
-from io import BytesIO
 import re
-import zipfile
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape
 
 from engineering.common.validation import InputError, check_keys, mapping, sequence, text
+from engineering.common.word_document import create_word_package
 
 
 _BLOCKS = {"TTL", "TXT", "ITM", "OLI", "LST", "ORG", "RID", "RTL", "DTA"}
@@ -174,19 +173,4 @@ def create_ufgs_docx(data: object, source: bytes) -> bytes:
         ET.fromstring(document)
     except ET.ParseError as exc:
         raise InputError(f"paragraphs contain invalid XML characters: {exc}") from exc
-    output = BytesIO()
-    with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr("[Content_Types].xml",
-                         '<?xml version="1.0" encoding="UTF-8"?>'
-                         '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
-                         '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
-                         '<Default Extension="xml" ContentType="application/xml"/>'
-                         '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
-                         '</Types>')
-        archive.writestr("_rels/.rels",
-                         '<?xml version="1.0" encoding="UTF-8"?>'
-                         '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-                         '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
-                         '</Relationships>')
-        archive.writestr("word/document.xml", document.encode("utf-8"))
-    return output.getvalue()
+    return create_word_package(document.encode("utf-8"))

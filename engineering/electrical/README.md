@@ -5,6 +5,193 @@ checks), `cable_design/` (cable, raceway, thermal and cost checks), and
 `device_takeoff/` (reviewed device observations and priced assemblies).
 `source_rows.py` remains a shared electrical source-data utility.
 
+## Power and data dependency screening
+
+`review_power_data_dependencies` screens one caller-specified scenario. It
+models a directed acyclic graph where every listed dependency is required.
+It does not discover alternative feeds, verify evidence or authorize an
+operation. The YAML input is passed as `input_path` and a JSON report is
+written to `output_path`; the output cannot replace the input.
+
+```yaml
+scenario: "POI open after witness test"
+scenario_evidence: "signed agreement and test record, with time basis"
+horizon_hours: 6
+inventory_complete: false
+inventory_evidence: "source paths reviewed; alternatives not fully verified"
+nodes:
+  - id: poi_supply
+    kind: source
+    state: unavailable
+    evidence: "POI open under the chosen scenario"
+  - id: rtu_power
+    kind: dependent
+    evidence: "station power path"
+    dependencies:
+      - {node: poi_supply, kind: power, evidence: "reviewed one-line"}
+    backup_hours: 5.5
+    backup_evidence: "UPS runtime at load, assumed initially charged"
+  - id: inverter_data
+    kind: dependent
+    evidence: "inverter controller and point source"
+    dependencies:
+      - {node: poi_supply, kind: power, evidence: "controller source"}
+    backup_hours: null
+    backup_evidence: "alternative controller supply not established"
+  - id: live_telemetry
+    kind: dependent
+    evidence: "RTU and inverter point chain"
+    dependencies:
+      - {node: rtu_power, kind: power, evidence: "RTU supply"}
+      - {node: inverter_data, kind: data, evidence: "inverter point source"}
+    backup_hours: 0
+    backup_evidence: "no modeled fresh data alternative"
+required_nodes: [live_telemetry]
+```
+
+All values are scenario inputs, not inferred facts. A source is `available`,
+`unavailable` or `unknown` **from scenario start through the horizon**;
+there is no timed restoration. A dependent node has at least one prerequisite;
+each edge is `power`, `data` or `other` and has its own evidence. The graph
+must be acyclic, with unique node IDs and no repeated prerequisite. The
+`backup_hours` value must be a nonnegative number or `null` for unknown.
+It is the time the **entire node** can remain functional after its first
+dependency is lost, with backup initially ready and no recharge. Thus a UPS
+can back up the RTU power node, but must not be assigned to a telemetry
+node as a substitute for missing fresh inverter data.
+
+Loss bounds are hours after scenario start. Unknown inputs use a lower and
+upper bound; `null` with the corresponding `*_loss_unbounded: true` denotes
+an infinite bound, not zero. The first dependency loss governs each node;
+known node backup delays that loss. A loss exactly at the horizon is
+`modeled_loss_by_horizon`, because the node cannot support an observation
+at that instant. An unknown range crossing the horizon is `inconclusive`.
+An incomplete inventory prevents an overall modeled-available result;
+modeled loss still describes the supplied graph, not the actual site.
+
+The checker does not simulate switching, alternative paths, restoration,
+load sharing, recharging, transfer time, battery state, data freshness or
+stale/forced values. Separate scenarios and engineering review are needed
+for those. A node reported modeled available is not proof of valid telemetry,
+code compliance or permission to operate.
+
+## Supplemental Screen D and energization readiness
+
+These two tools produce **partial reviews**, not interconnection approvals.
+Both take `input_path` YAML (JSON is also accepted) and `output_path` JSON.
+Outputs cannot replace the configuration; the solar tool also protects its
+AMI workbook.
+
+### `review_solar_minimum`
+
+This explicitly selects **SRP-3 Rev 3 Screen D**, not a universal DER rule.
+It reuses `check_interval_load`'s XLSX parser, cadence, completeness,
+endpoint and evidenced-exclusion checks, and adds twelve-calendar-month
+validation plus a prior-memo comparison. Required input:
+
+```yaml
+method: "SRP-3 Rev 3 Screen D"
+review_date: "2025-07-14"
+interval_review:
+  xlsx_path: /filesystem/ami.xlsx
+  sheet_name: "AMI Interval Load"
+  timestamp_column: A
+  load_column: B
+  first_data_row: 5
+  last_data_row: 35044
+  source_evidence: "source workbook and verified cells/units"
+  criteria_evidence: "SRP-3 Rev 3 section 4"
+  period_start: "2024-07-01T00:00:00"
+  period_end_exclusive: "2025-07-01T00:00:00"
+  cadence_minutes: 15
+  window_start: "10:00"
+  window_end: "16:00"
+  window_end_inclusive: true
+  capacity_kw: 1800
+  capacity_evidence: "filed application or source memo"
+  exclusions: []
+  exclusions_confirmed: false
+  exclusions_review_evidence: "event-record completeness not established"
+prior_memo:
+  id: "earlier memo identifier"
+  minimum_load_kw: 1100
+  cadence_minutes: 60
+  countersigned: true
+  evidence: "earlier memo analysis and review block"
+```
+
+Illustrative configuration only. Confirm the workbook, capacity, complete
+record range, local-clock basis and endpoint interpretation independently.
+The period ends at midnight on the first of the review month. Shorter
+records permitted by the procedure's fallback are intentionally rejected;
+they require a separate longest-continuous-complete-period review. The
+fixed-clock parser does not handle DST.
+
+The output embeds the interval report and workbook SHA-256. If the
+comparison is conclusive and the minimum differs from the supplied prior
+value, `prior_memo_action` is `supersede_prior_screen_d`. Countersignature
+does not suppress that recommendation. Missing intervals or unconfirmed
+exclusions instead yield `recompute_review_required`. The tool does not
+authenticate earlier signatures, flag or cross-reference source documents,
+or file/sign the new memo. Screens A/B/C/E, other DIS-01 requirements and
+overall advancement remain unchecked.
+
+### `review_interconnection_readiness`
+
+Use an **operation-specific** inventory for `supplemental_review`, `pto`
+or `backfeed`; there are no automatically inferred PTO/backfeed conditions.
+Required input:
+
+```yaml
+project_id: "application identifier"
+operation: backfeed
+review_date: "2025-07-14"
+target_date: "2025-07-29"
+inventory_complete: false
+inventory_evidence: "partial source review; remaining conditions unresolved"
+requirements:
+  - id: customer-inspection
+    topic: "Customer inspection acceptance"
+    scope: in_scope
+    scope_evidence: "operation-specific requirement or unresolved applicability"
+    state: unresolved
+    criterion_evidence: "applicable clause and acceptance criterion"
+    record_date: "2025-07-14"
+    record_evidence: "source record and locator"
+    owner: "responsible organization or 'assignment required'"
+    action: "Resolve applicability and obtain required acceptance"
+    forecast_date: null
+    forecast_evidence: null
+```
+
+Each row requires every displayed field; `action` may be null only for
+nonpending rows. IDs must be unique ignoring case. Scope is `in_scope` or
+`separate_review`; state is `satisfied`, `blocked`, `unresolved` or
+`not_applicable`. Cite the authority for any separate review or
+nonapplicability; the tool does not validate that choice. It requires at
+least one in-scope row and rejects record dates after the review cutoff.
+Owners are caller-transcribed assignments or explicitly proposed owners,
+not inferred from source authorship.
+
+For pending in-scope rows, an optional `forecast_date` and
+`forecast_evidence` must be provided together. These mean a recorded
+**completion forecast**, not an inspection booking or supplier lead time
+alone. Forecasts never clear a blocker or establish actual completion.
+Unknown forecasts remain unknown; dates equal to the target are included.
+The tool does not compute dependencies, business-day leads or contingencies.
+
+Known blockers return `blocked_on_record`. Unresolved requirements or an
+incomplete inventory return `inconclusive` when no blocker is recorded.
+Only a complete, caller-confirmed inventory with no pending in-scope rows
+returns `documented_requirements_satisfied`, still with `status: partial`.
+An incomplete inventory always prevents a positive overall deadline
+assessment; individual row forecasts remain visible.
+
+This is a review ledger, not a source parser, engineering-compliance engine,
+authorization, signature or OpenProject client. Retain the configuration
+and original sources with the report. Do not report a work package as
+created without executing and verifying the task's actual service.
+
 ## Division 26 specification support
 
 These are partial preparation and review tools, not an automatic design,

@@ -318,6 +318,121 @@ compatibility. Identical bolt shear stiffness, rigid-plate behavior and linear
 elastic response must be justified. Other connection failure modes remain
 unchecked; individual shear passes do not constitute a complete design.
 
+## Seismic model envelope screen
+
+`screen_seismic_envelopes` compares caller-supplied nonnegative demand
+magnitudes from flexible, rigid and semi-rigid models against a supplied
+capacity, separately for each case and check. Invoke with `input_path` and
+`output_path`; the output cannot overwrite the input. This example is synthetic:
+
+```yaml
+project_id: example
+basis: LRFD
+evidence: synthetic basis
+cases:
+  - id: X-positive
+    evidence: synthetic load case
+    checks:
+      - id: deck-zone-1
+        unit: plf
+        capacity: 100
+        capacity_evidence: synthetic capacity
+        models:
+          flexible: {magnitude: 80, evidence: synthetic flexible result}
+          rigid: {magnitude: 100, evidence: synthetic rigid result}
+          semi_rigid: {magnitude: 90, evidence: synthetic semi-rigid result}
+```
+
+All three models and a positive capacity must be present for each supplied
+check. The result reports the maximum magnitude, every tied governing model
+and a numerical pass/fail for the individual comparison. It does not derive
+models, verify matching geometry, units, ASD/LRFD basis, capacities or case
+coverage, generate torsion or orthogonal combinations, or assess interaction
+between simultaneous forces. A passing comparison is **not** design approval.
+
+## Jointed precast wall segment
+
+`analyze_jointed_wall_segment` condenses an ordered run of solid precast
+panels, each fixed at its base and tied to the same horizontal roof
+displacement, under one kip of lateral force. It uses gross axial area,
+5/6 gross shear area, 0.5 gross flexural inertia, `Ec = 57000 sqrt(f'c)`
+psi and `Gc = Ec / 2.4`, matching DAP-2 Rev 1 section 3. Invoke with
+`input_path` and `output_path`; the output cannot overwrite the input.
+This input is the published DAP-2 Appendix A VP-1 example, not Building B's
+actual panel layout:
+
+```yaml
+segment_id: VP-1
+evidence: DAP-2 Rev 1 Appendix A
+height_ft: 28
+concrete_strength_psi: 6000
+panels:
+  - {id: P1, length_ft: 10, thickness_in: 8, evidence: DAP-2 Appendix A}
+  - {id: P2, length_ft: 10, thickness_in: 8, evidence: DAP-2 Appendix A}
+  - {id: P3, length_ft: 10, thickness_in: 8, evidence: DAP-2 Appendix A}
+  - {id: P4, length_ft: 10, thickness_in: 8, evidence: DAP-2 Appendix A}
+joints:
+  - {id: J1, stiffness_kip_per_in: 960, evidence: DAP-2 Appendix A}
+  - {id: J2, stiffness_kip_per_in: 960, evidence: DAP-2 Appendix A}
+  - {id: J3, stiffness_kip_per_in: 960, evidence: DAP-2 Appendix A}
+```
+
+Joints are ordered between adjacent panels and their input is the total
+spring stiffness of each joint, including connector count; zero is allowed
+for an unconnected joint. The result gives segment stiffness in kip/in,
+panel shears, base moments and axial forces, and joint shears per kip of
+segment force. Positive panel axial force denotes tension; joint shear uses
+the signed relative edge displacement from left to right. The published
+example gives 1,279.4 kip/in with joints and 769.2 kip/in without joints.
+
+This is a **partial unit-response analysis**, not a capacity check. It does
+not model openings, partial-height spandrels, foundation flexibility,
+parapets, diaphragm distribution, load combinations, tie-downs, joints'
+strength, stability, drift limits, or compliance. Supplied geometry, connector
+stiffness, fixity, and the continuous-chord idealization require independent
+verification.
+
+## One-story seismic load terms
+
+`calculate_one_story_seismic_loads` reports a weight ledger, `V = Cs W`,
+directional roof-tributary weights and separate diaphragm force terms. Invoke
+it with `input_path` and `output_path`; the output cannot overwrite the input.
+This input reproduces the rounded FEMA P-2192-V1 section 7.6.1 example, not
+the current task:
+
+```yaml
+project_id: FEMA one-story example
+evidence: FEMA P-2192-V1 section 7.6.1 pages 285-287
+coefficient_evidence: FEMA P-2192-V1 section 7.6.1 pages 286-287
+cs: 0.25
+sds: 1.0
+ie: 1.0
+weights:
+  - {id: roof, role: roof, weight_kip: 4320, evidence: FEMA example}
+  - {id: longitudinal, role: wall_x, weight_kip: 2526, evidence: FEMA example}
+  - {id: transverse, role: wall_y, weight_kip: 1516, evidence: FEMA example}
+```
+
+Provide positive weights in kips, including at least one entry for each role
+and distinct IDs. `roof` includes equipment and other roof-tributary mass;
+`wall_x` and `wall_y` are roof-tributary wall weights parallel to each
+global axis. These are not total wall weights: the caller must calculate and
+document the wall-to-roof tributary reaction, including parapet lever effects
+where applicable, and independently verify that assigning all effective
+seismic weight to the roof level is appropriate. For X loading, the diaphragm weight is roof plus Y-wall
+weight; for Y loading, roof plus X-wall weight. The parallel wall weight is
+reported separately, not distributed to springs.
+
+The report lists strength-level terms `Cs Wpx`, `0.2 SDS Ie Wpx` and `0.4 SDS Ie Wpx` separately
+for review. It does **not** select a design force: FEMA P-2192-V1 section
+7.3.1 describes an additional `Fx` lower bound, while its section 7.6.1
+single-story example reports directional values below the total base shear.
+The applicable interpretation and interaction of bounds require independent
+verification. The caller must supply a final, independently verified `Cs`
+and complete weight inventory for each phase and construction stage.
+Hazard, period, code applicability, transfer forces, torsion, load
+combinations, capacity and design compliance are not checked.
+
 ## Equipment seismic forces from supplied coefficients
 
 `calculate_equipment_seismic` multiplies equipment weight by a caller-supplied
@@ -612,6 +727,320 @@ separate helpers below cover selected geometry, wind-load and convergence
 steps; they do not supply a complete five-file wind submission or establish
 code compliance. A suitably qualified engineer must verify the model, load
 path, results and applicability independently.
+
+## Rectangular pure-shear roof model
+
+`solve_roof_shear_model` is a separate partial linear model for rectangular
+shear panels, axial bars and point springs. It is not the bilinear membrane
+model above. Invoke with `input_path` and `output_path`; the output cannot
+overwrite the input. This small example is synthetic:
+
+```yaml
+evidence: Cite the framing, panel, spring and load bases
+nx: 1
+ny: 1
+dx_ft: 6
+dy_ft: 30
+regularization_k_kip_per_in: 0.00000001
+element_formulation: constant_shear
+panels:
+  - grid: [0, 0]
+    strip_g_prime_kip_per_in: [30, 30, 30, 30, 30]
+bars:
+  - {id: bottom, start: [0, 0], end: [1, 0], ea_kip: 221850}
+  - {id: left, start: [0, 0], end: [0, 1], ea_kip: 87580}
+springs:
+  - {id: x1, node: [0, 0], axis: x, k_kip_per_in: 20}
+  - {id: y1, node: [0, 0], axis: y, k_kip_per_in: 20}
+  - {id: x2, node: [0, 1], axis: x, k_kip_per_in: 20}
+# Optional, independently sourced rectangular opening bounds in feet:
+# openings:
+#   - {id: O1, bounds_ft: [1, 10, 4, 20], evidence: "Opening plan"}
+# opening_tolerance_ft: 0.000001
+load_cases:
+  - name: synthetic-x
+    evidence: Illustrative force and torsion, not project data
+    direction: x
+    distribution: area
+    force_kip: 12
+    eccentricity_ft: 3
+    point_loads:
+      - {id: equipment, position_ft: [2, 10], force_kip: 1, evidence: Illustrative only}
+```
+
+Coordinates are `(i * dx_ft, j * dy_ft)` in feet, starting at zero.
+Explicitly list every panel and all grid-edge axial bars and point springs.
+`element_formulation` defaults to `constant_shear`, using one constant shear
+strain per panel. The optional `integrated_shear` uses 2-by-2 quadrature of
+the bilinear shear strain only, with no membrane normal stiffness. It can
+reduce zero-energy modes but is a different model, with nonuniform panel
+shear; it does not reproduce a prescribed constant-shear panel method.
+Panel strips have equal depth along y and act in series: their effective G′
+is their harmonic mean. The model homogenizes those strips and does not
+resolve their individual local shear fields. A zero strip makes the whole series panel inactive;
+its shear is reported as null, not zero demand. This is not a detailed
+opening model. Bar `ea_kip` is EA, spring stiffness and regularization are in
+kip/in, and the optional simultaneous axial members on a grid edge must be
+supplied explicitly or combined by the caller.
+
+For framing inside disabled panels, optional `framing_nodes` introduce
+independent nodes at sourced positions in feet, and `framing_bars` connect
+them to each other or to grid nodes using axis-aligned axial members:
+
+```yaml
+framing_nodes:
+  - {id: header-node, position_ft: [0, 15], evidence: "Opening framing plan"}
+framing_bars:
+  - id: joist-part
+    start: {grid: [0, 0]}
+    end: {framing_node: header-node}
+    ea_kip: 87580
+    evidence: "Joist stiffness and termination detail"
+```
+
+Both lists must be nonempty when used, all extra nodes must connect to a
+framing bar, and an extra node cannot coincide with a grid node. These
+independent nodes have no automatic connection to panel edges and therefore
+are rejected if they touch an active panel. Existing grid bars must be split
+or removed explicitly; the tool does not infer a frame or transfer forces
+through an opening. Extra node displacements are reported separately.
+
+When supplied, `openings` screens each rectangle for active shear panels with
+positive-area overlap, bars crossing its interior, and springs inside it.
+Boundary contact alone is not flagged; this geometric screen does not apply
+the task's conservative deck-cell contact rule. `opening_tolerance_ft`,
+default zero, treats intersections no wider than that value and bars or
+springs within that distance of an edge as boundary contact; it must be small
+relative to each opening. A crossing bar may represent
+an intentionally designed spanning member, so conflicts require review rather
+than automatic deletion. `opening_review.status` distinguishes conflicts,
+no detected conflicts, and `not_checked` when bounds were omitted. The screen
+does not check opening headers, connections, load transfer or input geometry.
+The numerical `load_path_status` does not incorporate this opening review;
+check both before interpreting a case.
+
+For `area`, a positive resultant is distributed by nodal tributary area; for
+`opposite_edges`, half is distributed on each edge perpendicular to the
+force. Area loading defaults to `area_basis: whole_roof`. As a separate
+sensitivity, `area_basis: active_panels` distributes the same total force
+over only the nonzero-stiffness panels; an asymmetric active area shifts
+the resultant and its inherent moment. This redistributes load and is not
+proof that the project actually transfers missing-area loads that way.
+Optional positive `point_loads` are **additional** forces in the same
+direction; they are bilinearly distributed to the surrounding nodes. Their
+locations create an inherent moment about the roof centre. The signed moment
+`(distributed force + point forces) * eccentricity_ft` is applied as a
+force couple on the two opposite transverse edges; positive is
+counterclockwise. This is one particular couple distribution, not the only
+possible local torsional load distribution. Inspect whether it matches the
+project's required loading, and ensure the added forces are not already
+included in the distributed force.
+
+The report contains signed centre panel shear and maximum absolute panel
+shear (plf). For integrated shear, the maximum is evaluated at all four
+panel corners; for constant shear it equals the absolute centre value. It
+also reports bar axial force, spring
+reactions, nodal displacements, equilibrium residuals and the sum of
+regularization reaction magnitudes divided by the applied resultant.
+The 2% screen uses that conservative magnitude sum, not net cancellation.
+Any directly loaded degree of freedom with no physical stiffness is also
+listed and flagged for review, even when it carries less than 2% of the
+overall force. This test does not identify every coupled mechanism.
+Inspect its value and run regularization sensitivity checks; a low value
+does not validate the geometry or load path. Constant-shear panels have
+zero-energy modes, and regularization can conceal a mechanism. Integrated
+shear does not eliminate every possible mechanism or model idealization.
+Neither
+equilibrium nor a small residual verifies physical applicability. The tool
+does not derive input properties or cases, provide detailed opening framing,
+evaluate capacities or classification, or establish compliance.
+
+## Single-face roof snow drift
+
+`calculate_roof_snow_drift` screens one explicitly selected face using the
+DC-2 project's EOR-DC-RD-01 Rev 2 sections 5.3-5.5 method. Invoke with
+`input_path` and `output_path`; the output cannot overwrite the input.
+Example inputs are illustrative:
+
+```yaml
+obstruction_id: enclosure-west-face
+evidence: Cite the issued geometry and project snow criteria
+method: EOR-DC-RD-01 Rev 2 sections 5.3-5.5
+face_type: windward
+fetch_ft: 60
+obstruction_height_ft: 12
+ground_snow_psf: 63
+flat_roof_snow_psf: 43.66
+snow_density_pcf: 22.19
+```
+
+For `windward` use the roof fetch to the face; for `sheltered` use the
+along-wind obstruction length; for `parapet` use the upwind roof dimension.
+The fetch must be supplied and verified; values below 20 ft are evaluated at
+20 ft. Windward and parapet drift heights use the specified 0.75 factor. The
+result gives full-height or truncated triangular drift width, face surcharge
+and balanced snow plus surcharge. A parapet follows its separate project rule;
+for other obstructions with clear height at or below 2 ft, or for any
+obstruction not above balanced snow, the result is `not_evaluated` with a
+reason, not a zero-load design result.
+
+The method and all values must be independently sourced and applicable.
+This tool does not determine fetch from IFC, locate or clip bands, compare
+all four wind directions, combine loads, screen roof zones or check capacity.
+It is a partial calculation, not compliance or design approval.
+
+## Rectangular roof snow-cell envelope
+
+`screen_roof_snow` screens IFC roof cells against caller-supplied rectangular
+obstructions and straight, full-span parapets, using the same explicitly
+selected project method. Invoke with `input_path` and `output_path`; the output
+cannot overwrite the input or IFC. Example:
+
+```yaml
+roof_cells:
+  evidence: Cite the issued model, grid and opening requirement
+  ifc_path: /filesystem/project/roof.ifc
+  slab_global_id: REPLACE_WITH_SELECTED_SLAB_GLOBAL_ID
+  origin_ft: [0, 0]
+  cell_width_ft: 6
+  cell_depth_ft: 6
+  contact_tolerance_ft: 0.000001
+method: EOR-DC-RD-01 Rev 2 sections 5.3-5.5
+ground_snow_psf: 63
+flat_roof_snow_psf: 43.66
+snow_density_pcf: 22.19
+obstructions:
+  - id: enclosure
+    evidence: Cite geometry and height
+    group: S02
+    bounds_ft: [60, 60, 180, 120]
+    height_ft: 12
+parapets:
+  - id: north-parapet
+    evidence: Cite inside face and height
+    group: S03
+    side: N
+    inside_face_ft: 179.3333333333
+    height_ft: 3.5
+```
+
+Coordinates, dimensions, and parapet inside-face coordinates are world feet.
+`bounds_ft` is `[x0, y0, x1, y1]`; sides W/E/S/N correspond to -X/+X/-Y/+Y.
+`group` labels a caller-selected scenario or category and is not validated
+against the project. Either source list may be empty, but not both. The caller
+must establish that supplied bounds represent rectangular faces and all
+applicable sources; the IFC is used for the slab and openings, not to verify
+obstructions. The tool rejects nonrectangular roof outlines beyond the supplied
+geometric tolerance.
+
+Each rectangular obstruction generates windward and sheltered calculations on
+each face, using roof-edge fetch and obstruction length respectively. Each
+parapet receives its full roof dimension as fetch and a drift directed inward.
+The report includes clipped band bounds, individual calculations and face/wind
+provenance. For each non-excluded cell it reports the highest triangular
+surcharge anywhere in the closed cell, by group and overall; these are maxima,
+not sums. Closed boundary contact may assign a peak to an adjacent cell.
+Opening contact is conservatively excluded, as described below, and partial
+perimeter cells remain review items. Unevaluated faces are explicitly listed;
+their omission is not proof of zero load. A zero from evaluated bands is not a
+verified design load.
+
+Bands terminate at the supplied face ends, are clipped to the roof bounding
+rectangle, and may overlap other objects. Openings and intervening obstructions
+do not modify fetch. The screen does not verify IFC schema or source
+completeness, make a zone layout, check deck or connections, perform load
+combinations, or establish compliance. Independently review all geometry,
+the adopted criteria and assumptions.
+
+## NORDECK B-36 candidate screen
+
+`screen_roof_deck` compares candidate 6 ft, three-span-continuous NORDECK B-36
+panels at one location using EOR-DC-RD-01 Rev 2 and the 2026 NORDECK B-36
+manual. Invoke with `input_path` and `output_path`; the output cannot overwrite
+the input. Example:
+
+```yaml
+method: EOR-DC-RD-01 Rev 2 and NORDECK B-36 2026
+evidence: Cite loads, their location, geometry and applicable source documents
+snow_psf: 147.94              # balanced snow plus surcharge
+roof_live_psf: 20
+collateral_dead_psf: 10.5    # excludes deck self-weight
+roofing_dead_psf: 4.5        # included in collateral dead; excludes suspended MEP
+net_uplift_psf: 101.2        # pressure before 0.9 dead-load resistance
+bearing_in: 1.5              # must be verified, not assumed as an actual detail
+support_thickness_in: 0.125  # must be verified, not assumed as an actual detail
+edge_or_opening: true
+candidates:
+  - id: example-18
+    gage: 18
+    support_fasteners: 9
+    sidelap_type: SCREW-10
+    sidelaps_per_span: 3
+    # Optional: supply both fields from a matching candidate-specific model:
+    # shear_demand_plf: 500
+    # shear_evidence: Cite matching stiffness, load cases and analysis
+```
+
+The method embeds the cited manual's section properties, pull-over strengths,
+end-reaction capacities and diaphragm buckling limits for gages 22, 20, 18
+and 16. Support fastener counts are 4, 5, 7 or 9 per 36 in cover; sidelap
+types are `SCREW-10` or `BP`, with 2–5 connectors per span. BP is rejected
+on gages 18 and 16. Minimum bearing and support thickness are enforced.
+The code reproduces catalogue sections 3.1, 3.3, 5.2–5.3 and 6.3 and criteria
+sections 8–10. It applies the 36/7 and three-sidelap minimum when
+`edge_or_opening` is true. Its uniform end reaction is 0.4 wL for three equal
+uniformly loaded continuous spans. Snow or roof live load, whichever is
+larger, is used for variable-load deflection; collateral dead plus deck
+self-weight is included in the ASD total gravity load. For uplift, only
+roofing and deck self-weight contribute to the 0.9 dead-load resistance.
+
+Each comparison is a conditional screen, not an overall pass. The shear
+capacity and stiffness are calculated, but shear demand remains
+`not_evaluated` unless the caller supplies both a demand and evidence from a
+model for that candidate. The tool does not generate that model or verify
+its load cases. Equal uniform loads on all three spans are assumed; variable
+and partial-span patterns, interior bearing, erection, concentrated loads,
+pull-out, other connection details, diaphragm deflection and classification,
+chords, collectors, load paths, and zoning are not checked. Validate source
+applicability, the load distribution, bearing and support details independently.
+
+## Roof-cell opening review
+
+`review_roof_cells` screens a caller-selected flat IFC slab using a rectangular
+grid. Invoke it with `input_path` and `output_path`; the output cannot overwrite
+the input or IFC. Example:
+
+```yaml
+evidence: Cite the issued model, grid and opening requirement
+ifc_path: /filesystem/project/roof.ifc
+slab_global_id: REPLACE_WITH_SELECTED_SLAB_GLOBAL_ID
+origin_ft: [0, 0]
+cell_width_ft: 6
+cell_depth_ft: 6
+contact_tolerance_ft: 0.000001
+```
+
+Coordinates are world feet; the caller must verify the model's units and
+coordinate system. Cells are indexed from the supplied grid origin, which
+must be at or below and left of the slab bounding minimum. For each cell with
+positive area inside the outer roof outline, the report lists bounds and:
+
+- `opening_excluded`: the closed cell intersects or lies within the specified
+  tolerance of any projected opening, including edge or corner contact.
+- `perimeter_review`: the cell has no opening contact but extends outside the
+  roof outline.
+- `candidate`: the cell is fully within the outer outline and has no reported
+  opening contact.
+
+The tolerance is a caller-selected geometric tolerance, not a required
+clearance. Treating boundary-only contact as excluded is deliberately
+conservative and may exclude cells that a different boundary convention
+would allow. `opening_contacts` lists zero-based indices into
+`opening_outlines_ft`, intersection area and distance; it does not identify
+the IFC opening entities. The tool uses the existing flat-slab tessellation
+projection, not the old centre-point cell selection. It does not validate IFC
+schema, establish the completeness or authority of openings, assess other
+obstructions, place deck, check roof coverage, or verify engineering design.
 
 ## Flat IFC slab mesh
 

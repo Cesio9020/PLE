@@ -4,6 +4,211 @@ Implemented partial tools are grouped in `geotechnical/` (settlement),
 `earthworks/` (fill compaction), `site_layout/` (site and IFC reviews),
 and `construction_planning/` (frame programme and temporary works).
 
+## Layered elastic footing settlement
+
+`review_layered_settlement` integrates the caller-supplied rectangular 2:1
+stress distribution `Q / ((B + z)(L + z))` with `strain = stress / Es`. Depths
+are measured below the footing bearing surface in ft, loads are net service
+loads in kip, and moduli are ksf. Specify the project integration depth as
+the greater of `minimum_depth_ft` and `width_depth_factor * width_ft`; each
+layer's bottom is cumulative. A profile that does not reach that depth gives
+an inconclusive footing and pair comparison. Layers are integrated using
+uniform depth increments of `step_ft` (the last may be shorter). Each
+increment uses the modulus at its midpoint; a midpoint exactly on an
+interface uses the lower layer.
+
+```yaml
+basis_evidence: "synthetic method and criteria"
+minimum_depth_ft: 10
+width_depth_factor: 4
+step_ft: 0.25
+settlement_limit_in: 1
+angular_distortion_limit: 0.002
+footings:
+  - id: F1
+    width_ft: 4
+    length_ft: 4
+    net_service_load_kip: 80
+    evidence: "synthetic footing geometry and net load"
+    layers:
+      - {bottom_depth_ft: 8, modulus_ksf: 200, evidence: "synthetic soil layer"}
+      - {bottom_depth_ft: 20, modulus_ksf: 1000, evidence: "synthetic soil layer"}
+pairs: []
+```
+
+For adjacent footing reviews, supply `pairs` entries with `first`, `second`,
+`spacing_ft`, and `evidence`. The tool does not verify that all footings and
+adjacent pairs are supplied, nor account for overlapping pressure bulbs.
+It does not check bearing, groundwater, consolidation, pier improvement,
+reinforcement, wall stability, frost, costs or other design requirements.
+
+## Estimate reconciliation
+
+`review_estimate` reports caller-transcribed changes, per-line amounts, a
+subtotal when every supplied row is resolved, and an optional bond calculation.
+It does not discover missing plan items or verify the source data.
+
+```yaml
+basis_evidence: "synthetic estimate, plans and unit schedule"
+extension_rounding: dollar
+rows:
+  - id: pipe
+    unit: ft
+    original_quantity: 90
+    original_unit_price: 10
+    original_amount: 900
+    planned_quantity: 100.2
+    quantity_rounding: ceil_ft
+    price_mode: unit_rate
+    scheduled_unit_price: 12
+    plan_evidence: "synthetic sheet C-1"
+    price_evidence: "synthetic price schedule"
+  - id: allowance
+    unit: each
+    original_quantity: 1
+    original_unit_price: null
+    original_amount: 350
+    planned_quantity: null
+    quantity_rounding: none
+    price_mode: actual
+    scheduled_unit_price: null
+    plan_evidence: "no new dimension provided"
+    price_evidence: "synthetic schedule: Actual"
+bond:
+  other_sections_total: 5000
+  multiplier: 1.1
+  rounding_increment: 1000
+  rounding: up
+  evidence: "synthetic bond basis"
+```
+
+Set original quantity and amount to null for an added plan item. A null
+planned quantity retains an existing quantity; `ceil_ft` rounds only a
+supplied planned quantity up to whole feet. `unit_rate` requires a scheduled
+rate and calculates quantity times rate, rounded half-up to the supplied
+`extension_rounding` (`cent` or `dollar`). `actual`
+and `unmatched` retain the carried amount; only `unmatched` raises a schedule
+flag. An added item lacking a price or quantity makes subtotal and bond
+inconclusive. For no bond calculation set `bond: null`. Monetary results and
+quantities are decimal strings; the caller must select and substantiate the
+bond multiplier, other-section total and rounding method (`up` or `nearest`).
+
+## Spillway freeboard and weir screen
+
+`review_spillway` compares a supplied routed stage to the caller's freeboard
+and, conditionally, uses `Q = C L H^1.5` in US customary units. It also checks
+whether any positive-flow head can fit between crest and berm while retaining
+the supplied freeboard. It does not derive the design flood or route it.
+
+```yaml
+basis_evidence: "synthetic drawing, flood model and criteria"
+crest_elevation_ft: 100
+berm_elevation_ft: 102
+crest_length_ft: 20
+weir_coefficient: 3
+required_freeboard_ft: 1
+routed_wsel_ft: null
+design_flow_cfs: null
+```
+
+Use null for an unknown routed water surface or design discharge. Verify
+coefficient applicability and datum. This does not assess tailwater,
+submergence, approach velocity, apron protection, downstream conveyance,
+adopted criteria or approvals. A stage/capacity comparison is not a design.
+
+## Excavation plug uplift
+
+`review_excavation_uplift` compares a uniform soil plug's factored weight with
+confined-water pressure at the aquifer top. The YAML input and JSON output paths
+must differ. All elevations are feet on one verified vertical datum; weights
+are pounds per cubic foot. Enter the project-specified resistance and safety
+factors, not assumed universal values.
+
+```yaml
+basis_evidence: "synthetic project criteria and source locations"
+excavation_elevation_ft: 106
+aquifer_top_elevation_ft: 100
+plug_unit_weight_pcf: 120
+water_unit_weight_pcf: 62.4
+resistance_factor: 0.9
+required_factor_of_safety: 1.5
+scenarios:
+  - {id: design, head_elevation_ft: 106.5, evidence: "synthetic design head"}
+  - {id: trigger, head_elevation_ft: 107, evidence: "synthetic trigger"}
+  - {id: unknown, head_elevation_ft: null, evidence: "head not established"}
+```
+
+For each supplied head the tool computes uplift as water unit weight times the
+positive height of head above the aquifer top. It compares factored plug
+weight to uplift and reports the limiting head for the supplied safety factor.
+At or below aquifer top, the output reports zero pressure **in this simplified
+model**, rather than an infinite numeric factor of safety. Unknown heads are
+inconclusive. The calculated limit is not an operating trigger.
+
+This assumes a uniform intact plug and a drained excavation; it does not verify
+source evidence, pumping, monitoring, seepage, piping, wall and anchor
+capacity, adjacent structures, stability by other mechanisms, or excavation
+safety. A comparison is not approval.
+
+## Excavation support arithmetic
+
+`review_excavation_support` screens a caller-selected anchor reaction and bond
+calculation and reports whether the toe extends below the assumed resistance
+layer. Input is YAML and output is JSON; they must be different paths.
+
+```yaml
+basis_evidence: "synthetic drawing, load and anchor calculations"
+excavation_elevation_ft: 106
+toe_elevation_ft: 99.5
+assumed_resistance_layer_bottom_ft: 100
+anchor_elevation_ft: 125.5
+anchor_angle_deg: 20
+free_length_ft: 25
+bond_length_ft: 24
+anchor_spacing_ft: 6
+hole_diameter_in: 6
+bond_stress_psi: 20
+required_bond_factor_of_safety: 1.5
+driving_load_lb_per_ft: 19610
+unfactored_passive_load_lb_per_ft: 16211
+passive_factor_of_safety: 1.5
+```
+
+The assumed horizontal anchor reaction is the positive part of driving load
+minus unfactored passive load divided by its safety factor; the axial anchor
+load uses the supplied spacing and angle below horizontal. Bond capacity uses
+the cylindrical hole perimeter, bond length and supplied bond stress. The tool
+also reports bond start/end elevations and depth below the assumed soil layer.
+If the toe extends below that layer, bond comparison is inconclusive because
+the supplied passive reaction may be inappropriate. This does not independently
+derive earth/water pressures or solve wall equilibrium, verify mobilization,
+soil, anchors, seepage, nearby structures or approve excavation.
+
+## Street frontage inventory
+
+`review_frontage_trees` compares explicitly supplied lengths and counts with a
+caller-selected spacing ratio. It accepts `aggregate` or `per_segment`
+rounding; the chosen method and frontage eligibility must be supported by
+project evidence.
+
+```yaml
+criteria_evidence: "synthetic frontage rule"
+spacing_ft: 20
+rounding: aggregate
+inventory_complete: false
+inventory_evidence: "selected frontage only; full inventory not verified"
+segments:
+  - {id: "S1", length_ft: 100, trees: 3, evidence: "synthetic drawing"}
+  - {id: "S2", length_ft: null, trees: null, evidence: "not yet reviewed"}
+```
+
+Missing lengths or counts are `null`; an incomplete inventory prevents a
+definitive count comparison and `additional_trees` is null. The separately
+reported `conditional_count_shortfall` is arithmetic for the supplied data,
+not a verified project requirement. The count calculation does not establish exact
+plant spacing, eligible frontage, species, utilities, irrigation demand or
+authority approval. It does not read or authenticate source documents.
+
 `geotechnical/geotechnical_checks.py` estimates 1-D primary consolidation settlement by
 both a single-case calculator and a multi-footing review helper. The user/model
 must provide evidence-backed soil parameters, per-layer stress increases,

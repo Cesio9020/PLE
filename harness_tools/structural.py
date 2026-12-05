@@ -7,7 +7,7 @@ import posixpath
 from typing import Any, Callable
 
 import yaml
-from engineering.common.validation import InputError
+from engineering.common.validation import InputError, mapping, text
 from harness_tools.definition import tool
 from engineering.structural.steel_beams.beam_checks import (
     beam_from_mapping,
@@ -16,6 +16,74 @@ from engineering.structural.steel_beams.beam_checks import (
 )
 
 TOOLS = [
+    tool(
+        "solve_roof_shear_model",
+        "Solve explicit rectangular pure-shear panels, axial bars and springs under wind or seismic "
+        "load cases. Partial only, not a design; see engineering/structural/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to roof shear-model YAML."},
+        output_path={"type": "string", "description": "Path for partial JSON response."},
+    ),
+    tool(
+        "screen_roof_deck",
+        "Compare NORDECK B-36 candidates under supplied uniform gravity and uplift, and optional "
+        "candidate-specific shear demands. Partial only; see engineering/structural/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to roof-deck candidate YAML."},
+        output_path={"type": "string", "description": "Path for partial JSON review."},
+    ),
+    tool(
+        "screen_roof_snow",
+        "Screen IFC roof cells against supplied rectangular obstruction and parapet drifts "
+        "using DC-2 criteria. Partial only, not a deck design; see engineering/structural/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to roof snow-screen YAML."},
+        output_path={"type": "string", "description": "Path for partial JSON review."},
+    ),
+    tool(
+        "calculate_roof_snow_drift",
+        "Calculate one face's snow-drift surcharge using explicitly selected DC-2 roof criteria "
+        "and supplied inputs. Not a complete snow-load or deck design; see engineering/structural/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to snow-drift YAML."},
+        output_path={"type": "string", "description": "Path for partial JSON review."},
+    ),
+    tool(
+        "review_roof_cells",
+        "Screen rectangular roof cells against projected openings in a selected IFC slab; "
+        "conservatively exclude opening contact and flag partial perimeter cells. "
+        "Partial only; see engineering/structural/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to roof-cell review YAML."},
+        output_path={"type": "string", "description": "Path for partial JSON review."},
+    ),
+    tool(
+        "screen_seismic_envelopes",
+        "Compare supplied flexible, rigid and semi-rigid demand magnitudes with supplied capacities "
+        "case by case. Does not generate or verify models, cases or capacities; not design approval. "
+        "See engineering/structural/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to seismic envelope YAML."},
+        output_path={"type": "string", "description": "Path for partial JSON review."},
+    ),
+    tool(
+        "analyze_jointed_wall_segment",
+        "Calculate partial linear stiffness and unit-force responses of solid, jointed precast "
+        "wall panels tied to a common roof displacement. No design approval or capacity checks; "
+        "see engineering/structural/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to jointed-wall YAML."},
+        output_path={"type": "string", "description": "Path for partial JSON response."},
+    ),
+    tool(
+        "calculate_one_story_seismic_loads",
+        "Calculate partial one-story seismic weight, base shear and diaphragm force terms "
+        "from supplied weights and a final response coefficient. Does not select a final "
+        "diaphragm force or establish code compliance; see engineering/structural/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to seismic load YAML."},
+        output_path={"type": "string", "description": "Path for partial JSON report."},
+    ),
     tool(
         "screen_panel_connection_batch",
         "Screen supplied panels from explicitly mapped, coincident diaphragm spring reactions. "
@@ -235,6 +303,107 @@ TOOLS = [
 ]
 
 async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..., str]) -> str:
+    if name == "solve_roof_shear_model":
+      from engineering.structural.diaphragms.roof_shear_model import solve_roof_shear_model
+
+      if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
+        raise InputError("output_path must differ from input_path")
+      raw = await self.session.read_file(args["input_path"])
+      report = solve_roof_shear_model(yaml.safe_load(raw.decode("utf-8")))
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(f"Wrote {size} bytes to {args['output_path']}\n"
+                  "Checker status: partial; inspect regularization, geometry and load-path limitations.\n")
+    if name == "screen_roof_deck":
+      from engineering.structural.diaphragms.roof_deck_screen import screen_roof_deck
+
+      if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
+        raise InputError("output_path must differ from input_path")
+      raw = await self.session.read_file(args["input_path"])
+      report = screen_roof_deck(yaml.safe_load(raw.decode("utf-8")))
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(f"Wrote {size} bytes to {args['output_path']}\n"
+                  "Checker status: partial; diaphragm demand and other limitations require review.\n"
+                  + contents)
+    if name == "screen_roof_snow":
+      from engineering.structural.snow.roof_envelope import screen_roof_snow
+
+      raw = await self.session.read_file(args["input_path"])
+      data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
+      roof_cells = mapping(data.get("roof_cells"), "roof_cells")
+      source_path = text(roof_cells.get("ifc_path"), "roof_cells.ifc_path")
+      output = posixpath.normpath(self.path(args["output_path"]))
+      if output in {posixpath.normpath(self.path(args["input_path"])),
+                    posixpath.normpath(self.path(source_path))}:
+        raise InputError("output_path must differ from the input and IFC paths")
+      source = await self.session.read_file(source_path)
+      report = screen_roof_snow(data, source)
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(f"Wrote {size} bytes to {args['output_path']}\n"
+                  f"Checker status: partial; {len(report['unevaluated_faces'])} faces not evaluated.\n")
+    if name == "calculate_roof_snow_drift":
+      from engineering.structural.snow.roof_drift import calculate_roof_snow_drift
+
+      if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
+        raise InputError("output_path must differ from input_path")
+      raw = await self.session.read_file(args["input_path"])
+      report = calculate_roof_snow_drift(yaml.safe_load(raw.decode("utf-8")))
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(f"Wrote {size} bytes to {args['output_path']}\n"
+                  f"Checker status: partial; calculation: {report['calculation']}.\n" + contents)
+    if name == "review_roof_cells":
+      from engineering.structural.diaphragms.roof_cells import review_roof_cells
+
+      raw = await self.session.read_file(args["input_path"])
+      data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
+      source_path = text(data.get("ifc_path"), "ifc_path")
+      output = posixpath.normpath(self.path(args["output_path"]))
+      if output in {posixpath.normpath(self.path(args["input_path"])),
+                    posixpath.normpath(self.path(source_path))}:
+        raise InputError("output_path must differ from the input and IFC paths")
+      source = await self.session.read_file(source_path)
+      report = review_roof_cells(data, source)
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(f"Wrote {size} bytes to {args['output_path']}\n"
+                  "Checker status: partial; opening contacts and perimeter cells require review.\n"
+                  + contents)
+    if name == "screen_seismic_envelopes":
+      from engineering.structural.seismic.envelope import screen_seismic_envelopes
+
+      if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
+        raise InputError("output_path must differ from input_path")
+      raw = await self.session.read_file(args["input_path"])
+      report = screen_seismic_envelopes(yaml.safe_load(raw.decode("utf-8")))
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(f"Wrote {size} bytes to {args['output_path']}\n"
+                  "Checker status: partial; supplied demands and capacities are unverified.\n" + contents)
+    if name == "analyze_jointed_wall_segment":
+      from engineering.structural.seismic.jointed_wall import analyze_jointed_wall_segment
+
+      if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
+        raise InputError("output_path must differ from input_path")
+      raw = await self.session.read_file(args["input_path"])
+      report = analyze_jointed_wall_segment(yaml.safe_load(raw.decode("utf-8")))
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(f"Wrote {size} bytes to {args['output_path']}\n"
+                  "Checker status: partial; unit response is not a design check.\n" + contents)
+    if name == "calculate_one_story_seismic_loads":
+      from engineering.structural.seismic.one_story_loads import calculate_one_story_seismic_loads
+
+      if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
+        raise InputError("output_path must differ from input_path")
+      raw = await self.session.read_file(args["input_path"])
+      report = calculate_one_story_seismic_loads(yaml.safe_load(raw.decode("utf-8")))
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(f"Wrote {size} bytes to {args['output_path']}\n"
+                  "Checker status: partial; diaphragm design force is not selected.\n" + contents)
     if name in {"check_panel_connections", "screen_steel_bolt_group", "screen_eccentric_steel_bolt_group", "calculate_equipment_seismic",
                 "calculate_asce716_equipment_seismic", "review_structural_source_claims"}:
       if name == "check_panel_connections":

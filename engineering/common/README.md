@@ -1,5 +1,63 @@
 # Common engineering utilities
 
+## Source-referenced review document
+
+`create_review_document` writes an unsigned DOCX assembled from caller-authored
+text and cited source files. Supply `input_path` YAML and a distinct `.docx`
+`output_path`:
+
+```yaml
+title: "Interconnection review"
+sources:
+  - id: permit
+    path: /filesystem/permit.pdf
+    locator: "page 1, energization condition"
+sections:
+  - heading: "Determination"
+    paragraphs:
+      - text: "The permit identifies a condition to review."
+        source_ids: [permit]
+      - text: "The reviewing engineer must confirm applicability."
+        source_ids: []
+```
+
+The source register includes each supplied locator and a SHA-256 hash of the
+file read by the tool. A source may appear under multiple IDs and locators.
+The tool rejects output paths that normalize to the YAML or a cited source
+path; it does not detect symlink or hard-link aliases. The tool does not
+interpret source files, validate citations or conclusions, establish inventory
+completeness, sign the document, authorize work or create work packages.
+Paragraphs may have no source IDs for authored commentary; that is not proof
+that a factual statement is supported. Review the final document's content and
+layout separately.
+
+## Word template review draft
+
+`fill_review_template` copies a supplied DOCX and substitutes caller-authored
+text into exact, uniquely matching simple paragraphs. Supply `input_path` and
+a different `.docx` `output_path`:
+
+```yaml
+template_path: /filesystem/memo-template.docx
+preserve_paragraphs: ["1. PURPOSE", "2. FINDINGS"]
+replacements:
+  - paragraph: "Describe the purpose here."
+    text: "Draft purpose; cite the source and page here."
+  - paragraph: "List the findings here."
+    text: "Draft finding; cite the source and page here."
+```
+
+The tool requires each preserved heading and replacement paragraph to occur
+exactly once, and rejects complex or multi-text replacement paragraphs. It
+preserves other ZIP members and existing section formatting. It reports the
+template hash. A replacement must be one paragraph without tabs or newlines;
+provide source references within the authored text. Output path protection
+compares normalized paths, not filesystem aliases. Signed and macro-enabled
+templates are rejected. The tool does not verify references or engineering,
+create a signature or approve work; it does not remove visual signatures
+already present in a template. Inspect the resulting layout and all template
+fields. Do not populate someone else's signature.
+
 `validation.py` provides shared input-validation helpers.
 `economics/` contains the caller-supplied federal present-value factor
 workbook reader and factor-report utility.
@@ -52,6 +110,7 @@ ifc_path: /path/to/model.ifc
 product_ids: [IFC_GLOBAL_ID_1, IFC_GLOBAL_ID_2]
 overlap_tolerance_mm: 2
 evidence: selection and model revision
+solid_intersections: true
 ```
 
 Replace the example IDs with 2–300 distinct actual `GlobalId` values. The
@@ -62,7 +121,12 @@ specified tolerance on all three axes. Products without valid geometry are
 errors. IfcOpenShell's EXPRESS validator requires `pytest` at runtime.
 
 An overlapping box pair is only a **candidate**, not proof of solid
-intersection. The screen does not inspect unselected elements, verify
+intersection. If the optional `solid_intersections` is true, the report also
+contains intersections returned by IfcOpenShell's geometry engine using the
+same tolerance in metres internally. The reported penetration and clash type
+are engine results, not an independent proof of exact geometry or equivalence
+to a particular task's clash rule. If omitted or false, this field is null.
+The screen does not inspect unselected elements, verify
 connectivity or the task-specific IFC property schema, or establish engineering
 compliance. A report with no candidates is not an approval.
 
@@ -103,3 +167,56 @@ instruction and the `ec_0205_d100` data-hall device takeoff instruction and
 their known five-file schemas; otherwise the agent must invoke it with a
 supplied contract. For the device task, the register header is from the cited
 takeoff criteria manual rather than the instruction itself.
+
+## Drawing review and view impacts
+
+`extract_review_markups` reads a `markup_log` XML file and selected PDFs. It
+matches comment `markup_ref` values to PDF annotation `/NM` identifiers,
+retains unmatched annotations, and reports missing, unique or multiple
+matches. PDF annotation authors, dates, colors, rectangles and notes are
+reported as recorded; author agreement is not a validity determination.
+Optional view bounds are caller-reviewed rectangles in unrotated PDF user
+coordinates (points, origin at lower left for typical PDFs), not automatically
+identified view blocks. An annotation overlapping multiple bounds reports
+all candidates.
+
+```yaml
+review_log_path: /path/review-log.xml
+drawings:
+  - sheet: S-101
+    pdf_path: /path/S-101.pdf
+    views:
+      - {id: "1", page: 1, bounds: [100, 100, 1000, 800], evidence: "S-101 view boundary"}
+```
+
+For each text fragment resembling a sheet designation, the report lists its
+position, overlapping supplied views and short text fragments nearby. These
+are **candidates**, not confirmed callouts or targets: title-block sheet IDs
+can also match, and drawn graphics, text grouping, rotated/transformed pages,
+images and fonts may not be recognized. Review the actual pages and source
+scope, including superseded and record sheets where relevant. A missing match
+does not establish that a comment is invalid. The report hashes the supplied
+sources and cannot overwrite them.
+
+`trace_drawing_impacts` takes an independently reviewed view-level graph and
+traces references backwards from changed views, including across disciplines:
+
+```yaml
+package: example
+coverage_evidence: "Reviewed supplied sheets; coverage is not independently verified"
+views:
+  - {sheet: S-501, view: A}
+  - {sheet: M-101, view: "1"}
+references:
+  - from: {sheet: M-101, view: "1"}
+    to: {sheet: S-501, view: A}
+    evidence: "M-101 view 1 callout to S-501 view A"
+changed_views:
+  - {sheet: S-501, view: A}
+```
+
+The report distinguishes changed sheets from other impacted sheets and
+includes one supporting reference path per affected view. Cycles are handled.
+All endpoints must be listed; both tools use `input_path` and `output_path`.
+The tracer does not read or authenticate drawing evidence, establish graph
+completeness, classify comments, or determine the legal issue requirements.

@@ -20,6 +20,60 @@ from engineering.civil.site_layout.site_ifc import create_site_ifc
 
 TOOLS = [
     tool(
+        "review_layered_settlement",
+        "Screen caller-supplied rectangular footing loads and layered elastic moduli using a 2:1 stress "
+        "distribution, and compare selected adjacent settlements. Not a complete foundation design. "
+        "See engineering/civil/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to layered settlement YAML."},
+        output_path={"type": "string", "description": "Path for partial JSON review."},
+    ),
+    tool(
+        "review_estimate",
+        "Reconcile caller-transcribed estimate rows, quantities and selected schedule prices, "
+        "including carried Actual/unmatched amounts and an optional bond calculation. "
+        "Does not inspect plans, find missing items or verify prices. See engineering/civil/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to estimate reconciliation YAML."},
+        output_path={"type": "string", "description": "Path for partial JSON review."},
+    ),
+    tool(
+        "review_spillway",
+        "Screen caller-supplied spillway stage, freeboard and conditional broad-crested weir capacity. "
+        "Does not route floods, check apron or downstream flow, or approve a design. "
+        "See engineering/civil/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to spillway review YAML."},
+        output_path={"type": "string", "description": "Path for partial JSON review."},
+    ),
+    tool(
+        "review_excavation_support",
+        "Screen caller-supplied excavation toe geometry and conditional anchor load/bond arithmetic. "
+        "Flags penetration below the assumed soil layer; does not solve wall equilibrium or approve "
+        "excavation. See engineering/civil/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to support-review YAML."},
+        output_path={"type": "string", "description": "Path for partial JSON review."},
+    ),
+    tool(
+        "review_frontage_trees",
+        "Reconcile supplied frontage lengths and tree counts using an explicitly chosen ratio "
+        "and rounding method. Does not verify actual planting, spacing, irrigation or approval. "
+        "See engineering/civil/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to frontage-review YAML."},
+        output_path={"type": "string", "description": "Path for partial JSON review."},
+    ),
+    tool(
+        "review_excavation_uplift",
+        "Compare a uniform soil-plug resistance with specified confined groundwater heads "
+        "and a supplied factor of safety. Reports the calculated head limit and unknown scenarios. "
+        "Does not check seepage, shoring or authorize excavation; see engineering/civil/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to excavation uplift review YAML."},
+        output_path={"type": "string", "description": "Path for partial JSON review."},
+    ),
+    tool(
         "generate_frame_schedule",
         "Generate a candidate frame programme from issued CSVs and caller-supplied "
         "scaffold widths and reshoring choices. Writes a JSON report containing "
@@ -210,6 +264,45 @@ TOOLS = [
 ]
 
 async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..., str]) -> str:
+    if name in ("review_layered_settlement", "review_estimate", "review_spillway"):
+      from engineering.civil.geotechnical.layered_settlement import review_layered_settlement
+      from engineering.civil.estimate_review import review_estimate
+      from engineering.civil.spillway_review import review_spillway
+
+      if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
+        raise InputError("output_path must differ from input_path")
+      raw = await self.session.read_file(args["input_path"])
+      checks = {"review_layered_settlement": review_layered_settlement,
+                "review_estimate": review_estimate, "review_spillway": review_spillway}
+      report = checks[name](yaml.safe_load(raw.decode("utf-8")))
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(f"Wrote {size} bytes to {args['output_path']}\n"
+                  "Partial review; inputs and full design require independent verification.\n" + contents)
+    if name in ("review_excavation_support", "review_frontage_trees"):
+      from engineering.civil.geotechnical.excavation_support import review_excavation_support
+      from engineering.civil.site_layout.frontage_trees import review_frontage_trees
+
+      if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
+        raise InputError("output_path must differ from input_path")
+      raw = await self.session.read_file(args["input_path"])
+      check = review_excavation_support if name == "review_excavation_support" else review_frontage_trees
+      report = check(yaml.safe_load(raw.decode("utf-8")))
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(f"Wrote {size} bytes to {args['output_path']}\n"
+                  "Partial review; supplied evidence and full design require independent verification.\n" + contents)
+    if name == "review_excavation_uplift":
+      from engineering.civil.geotechnical.excavation_uplift import review_excavation_uplift
+
+      if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
+        raise InputError("output_path must differ from input_path")
+      raw = await self.session.read_file(args["input_path"])
+      report = review_excavation_uplift(yaml.safe_load(raw.decode("utf-8")))
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(f"Wrote {size} bytes to {args['output_path']}\n"
+                  "Partial plug-uplift screen; not an excavation authorization.\n" + contents)
     if name == "generate_frame_schedule":
       from engineering.civil.construction_planning.frame_schedule_generator import SOURCE_KEYS, generate_frame_schedule
       from engineering.common.validation import check_keys, mapping, text

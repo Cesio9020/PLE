@@ -1,5 +1,5 @@
 name: ple-baseline
-model_api: openai/gpt-4.1
+model_api: google-cloud/gemini-3.1-pro-preview
 install: >-
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt

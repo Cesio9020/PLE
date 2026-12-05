@@ -13,14 +13,32 @@ competition entry layout:
 
 The harness is intentionally a general-purpose baseline. It does not contain
 task-specific answers. Optional engineering checks cover limited steel-beam,
-flexible- and semi-rigid diaphragm, pier-spring, wind-load, settlement, fill-compaction, interval-load, equipment-list and limited cable
+flexible- and semi-rigid diaphragm, pier-spring, wind-load, settlement, fill-compaction, interval-load, equipment-list, Screen D/prior-memo, power/data dependency and operation-specific readiness reviews, and limited cable
 calculations and candidate comparisons, including bounded joint
 interior-raceway and shared-thermal selection, a partial cable-pulling screen,
 and partial device-takeoff
 aggregation and assembly pricing. Their limitations
 are part of their documented scope.
+Civil tools also include a partial confined-water uplift screen for a
+caller-supplied excavation plug; it does not verify groundwater control,
+shoring, or excavation safety.
 Structural tools also provide partial panel-connection batch reports and review
-workbooks using supplied diaphragm reactions; they are not complete designs.
+workbooks using supplied diaphragm reactions, and one-story seismic weight
+and force-term calculations from supplied coefficients. A jointed precast
+wall segment tool provides partial elastic unit responses, and an envelope
+screen compares supplied model results with supplied capacities. These are
+not complete designs.
+An IFC roof-cell review conservatively flags opening contacts and partial
+perimeter cells. A project-specific single-face snow-drift screen is also
+available, together with a rectangular roof-cell drift envelope for supplied
+obstructions and parapets. None performs deck design.
+The NORDECK B-36 candidate screen compares selected uniform-load gravity and
+uplift checks and accepts separately sourced diaphragm shear demands; it does
+not generate a lateral model or establish a complete design.
+A separate rectangular pure-shear panel model supports explicit framing,
+springs and area or edge loading, with an optional opening-geometry conflict
+screen and independent framing nodes inside disabled panels. It requires
+independently reviewed inputs and does not establish a complete design.
 The civil tools also include a rectangular site IFC4 generator, partial
 phased site reviews, an IFC-to-layout comparison, and partial
 source-backed frame programme and temporary-works reviews, plus a candidate
@@ -44,8 +62,11 @@ plant systems, size equipment, or determine project compliance.
 - `tests/structural/`, `tests/civil/`, `tests/electrical/` and
   `tests/mechanical/` contain calculation and harness-tool tests.
 - `engineering/common/` contains shared validation and federal economic
-  factor utilities, cross-discipline source-claim and package reviews, and a
-  partial IFC schema and bounding-box candidate screen.
+  factor utilities, a source-referenced Word draft tool, cross-discipline
+  source-claim and package reviews, and a
+  partial IFC schema and bounding-box candidate screen. Drawing-review tools
+  reconcile selected PDF annotations and trace caller-reviewed view references;
+  neither establishes drawing-reference completeness or comment validity.
 - `harness_tools/` contains common and discipline-specific tool schemas and
   dispatch; register new tool names in its ordered registry.
 - The PLE benchmark/toolkit checkout is separate from this submission folder.
@@ -63,7 +84,9 @@ common task folders for an exact filename match and reports candidates to the
 agent. Before accepting a final answer, it also searches for output filenames
 explicitly introduced by an output verb and “named”, “called”, or “as” in a
 simple task instruction. Identified `.docx` files are also checked for a
-readable Word package and basic required XML parts. If an identified file is
+readable Word package and basic required XML parts. When that wording gives an
+explicit `.docx` path, it checks that exact location instead of accepting a
+same-named file elsewhere. If an identified file is
 missing or invalid, the agent has up to two chances to correct it; unresolved
 checks and time-limit summaries are marked unverified. These bounded checks
 also recognize certain directly requested, quoted `output/*.zip` paths and
@@ -81,6 +104,9 @@ subject to the protocol's 10 MB limit. All these checks
 remain structural, not engineering verification. Filename-only checks do not
 confirm the required location. These checks do not cover every way a task can
 specify a deliverable.
+For requested external actions, the agent is instructed to inspect service
+responses and report failures, but completion checks do not independently
+verify that an OpenProject work package was created.
 For a deeper, explicitly configured file-and-format review, the agent can
 invoke `review_submission_package`; see `engineering/common/README.md`.
 It can also be used manually for other tasks; it does not establish engineering
