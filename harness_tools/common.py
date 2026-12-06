@@ -50,7 +50,8 @@ TOOLS = [
     ),
     tool(
         "check_ifc_geometry_candidates",
-        "Validate an IFC4 model with EXPRESS rules and screen selected products for "
+        "Validate an IFC4 model with EXPRESS rules and screen products selected by GlobalId "
+        "or IFC class (optionally ObjectType) for "
         "overlapping world-coordinate bounding boxes and optionally run IFC geometry-engine "
         "intersection screening. Omitted products and task-specific rules are not checked. "
         "See engineering/common/README.md.",

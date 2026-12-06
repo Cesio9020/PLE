@@ -16,17 +16,23 @@ from engineering.common.validation import InputError, check_keys, mapping, numbe
 def check_ifc_geometry_candidates(data: object, source: bytes) -> dict[str, Any]:
     """Return possible clashes between caller-selected products, not solid intersections."""
     data = mapping(data, "input")
-    keys = {"ifc_path", "product_ids", "overlap_tolerance_mm", "evidence"}
-    check_keys(data, keys, keys | {"solid_intersections"}, "input")
+    keys = {"ifc_path", "overlap_tolerance_mm", "evidence"}
+    check_keys(data, keys, keys | {"product_ids", "ifc_class", "object_type", "solid_intersections"}, "input")
+    if ("product_ids" in data) == ("ifc_class" in data):
+        raise InputError("provide exactly one of product_ids or ifc_class")
+    if "object_type" in data and "ifc_class" not in data:
+        raise InputError("object_type requires ifc_class")
     solid_intersections = data.get("solid_intersections", False)
     if not isinstance(solid_intersections, bool):
         raise InputError("solid_intersections must be a boolean")
     path = text(data["ifc_path"], "ifc_path")
     evidence = text(data["evidence"], "evidence")
     tolerance = number(data["overlap_tolerance_mm"], "overlap_tolerance_mm", allow_zero=True) / 1000
-    ids = [text(value, "product_ids item") for value in sequence(data["product_ids"], "product_ids")]
-    if not 2 <= len(ids) <= 300 or len(ids) != len(set(ids)):
-        raise InputError("product_ids must contain 2 to 300 distinct IFC GlobalIds")
+    ids = None
+    if "product_ids" in data:
+        ids = [text(value, "product_ids item") for value in sequence(data["product_ids"], "product_ids")]
+        if not 2 <= len(ids) <= 300 or len(ids) != len(set(ids)):
+            raise InputError("product_ids must contain 2 to 300 distinct IFC GlobalIds")
     if len(source) > 25_000_000:
         raise InputError("IFC exceeds the 25 MB local review limit")
     try:
@@ -41,6 +47,22 @@ def check_ifc_geometry_candidates(data: object, source: bytes) -> dict[str, Any]
         raise InputError(f"IFC parsing failed: {exc}") from exc
     if model is None or model.schema != "IFC4":
         raise InputError("IFC must be a readable IFC4 model")
+    if ids is None:
+        ifc_class = text(data["ifc_class"], "ifc_class")
+        object_type = text(data["object_type"], "object_type") if "object_type" in data else None
+        try:
+            selected = model.by_type(ifc_class)
+        except RuntimeError as exc:
+            raise InputError(f"unknown IFC class: {ifc_class}") from exc
+        if any(not item.is_a("IfcProduct") for item in selected):
+            raise InputError("ifc_class must select IFC products")
+        if object_type is not None:
+            selected = [item for item in selected if item.ObjectType == object_type]
+        if not 2 <= len(selected) <= 300:
+            raise InputError("ifc_class selection must contain 2 to 300 products")
+        ids = [item.GlobalId for item in selected]
+        if any(not isinstance(identifier, str) or not identifier for identifier in ids) or len(set(ids)) != len(ids):
+            raise InputError("selected products must have distinct nonempty IFC GlobalIds")
     logger = ifcopenshell.validate.json_logger()
     ifcopenshell.validate.validate(model, logger, express_rules=True)
     settings = ifcopenshell.geom.settings()

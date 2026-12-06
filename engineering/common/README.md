@@ -120,6 +120,14 @@ selected product bounds in metres and pairs whose box overlap exceeds the
 specified tolerance on all three axes. Products without valid geometry are
 errors. IfcOpenShell's EXPRESS validator requires `pytest` at runtime.
 
+Alternatively, replace `product_ids` with `ifc_class: IfcFurniture` and,
+optionally, `object_type: Rack` to select matching products, including
+subtypes, by their exact IFC `ObjectType`. The selection must contain 2–300
+products with distinct nonempty GlobalIds; it is not truncated. Use the bounds
+and overlaps to check actual dimensions and spacing against independently
+verified drawing data. Raw IFC placement coordinates are in project units;
+some authoring APIs instead accept placement matrices in metres.
+
 An overlapping box pair is only a **candidate**, not proof of solid
 intersection. If the optional `solid_intersections` is true, the report also
 contains intersections returned by IfcOpenShell's geometry engine using the

@@ -27,6 +27,53 @@ def fixture(x_min):
 
 
 class IFCGeometryCandidatesTests(unittest.TestCase):
+    def test_class_selection_exposes_scaled_placement_overlap(self):
+        layout = example()
+        for building in layout["buildings"]:
+            building["height_m"] = 2
+            building["footprint"] = {"x_min": 0, "y_min": 0, "x_max": 0.6, "y_max": 1}
+        layout["buildings"][1]["footprint"]["x_min"] = 0.0006
+        layout["buildings"][1]["footprint"]["x_max"] = 0.6006
+        model = ifcopenshell.file.from_string(create_site_ifc(layout))
+        for building in model.by_type("IfcBuilding"):
+            building.ObjectType = "Rack"
+        data = {"ifc_path": "model.ifc", "ifc_class": "IfcBuilding", "object_type": "Rack",
+                "overlap_tolerance_mm": 2, "evidence": "synthetic 600 mm adjacent racks"}
+        report = check_ifc_geometry_candidates(data, model.to_string().encode())
+        self.assertEqual(len(report["products"]), 2)
+        self.assertAlmostEqual(report["candidate_pairs"][0]["bounds_overlap_mm"][0], 599.4)
+
+        layout["buildings"][1]["footprint"]["x_min"] = 0.6
+        layout["buildings"][1]["footprint"]["x_max"] = 1.2
+        model = ifcopenshell.file.from_string(create_site_ifc(layout))
+        for building in model.by_type("IfcBuilding"):
+            building.ObjectType = "Rack"
+        self.assertEqual(check_ifc_geometry_candidates(data, model.to_string().encode())["candidate_pairs"], [])
+
+    def test_class_selection_rejects_ambiguous_or_empty_selection(self):
+        data, source = fixture(49)
+        data["ifc_class"] = "IfcBuilding"
+        with self.assertRaisesRegex(InputError, "exactly one"):
+            check_ifc_geometry_candidates(data, source)
+        del data["product_ids"]
+        data["object_type"] = "not present"
+        with self.assertRaisesRegex(InputError, "2 to 300 products"):
+            check_ifc_geometry_candidates(data, source)
+        del data["object_type"]
+        data["ifc_class"] = "IfcNotARealClass"
+        with self.assertRaisesRegex(InputError, "unknown IFC class"):
+            check_ifc_geometry_candidates(data, source)
+
+    def test_class_selection_does_not_truncate_large_models(self):
+        data, source = fixture(49)
+        model = ifcopenshell.file.from_string(source.decode())
+        for _ in range(301):
+            model.create_entity("IfcFurniture", GlobalId=ifcopenshell.guid.new(), ObjectType="Rack")
+        del data["product_ids"]
+        data.update(ifc_class="IfcFurniture", object_type="Rack")
+        with self.assertRaisesRegex(InputError, "2 to 300 products"):
+            check_ifc_geometry_candidates(data, model.to_string().encode())
+
     def test_overlap_threshold_and_real_world_coordinates(self):
         data, source = fixture(49.997)
         report = check_ifc_geometry_candidates(data, source)
@@ -76,6 +123,8 @@ class IFCGeometryCandidatesTests(unittest.TestCase):
 
     def test_harness_dispatch_and_input_protection(self):
         data, source = fixture(49)
+        del data["product_ids"]
+        data["ifc_class"] = "IfcBuilding"
         data["solid_intersections"] = True
 
         class FakeSession:

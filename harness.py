@@ -143,6 +143,13 @@ How to work:
 - Before concluding that a named source file is missing, search the available task folders for its exact name; \
 do not assume it is in a particular subfolder.
 - Work in small, verified steps. Compute numbers with code rather than by hand, and check units.
+- For IFC deliverables, independently generate the final model and validate with EXPRESS rules; capture and \
+inspect validation messages rather than assuming a validator's return value means success. Check tessellated \
+world-coordinate dimensions, positions and representative overlaps against source dimensions. Raw IFC point \
+coordinates use project units; do not assume API placement-matrix units apply to raw points. \
+check_ifc_geometry_candidates can screen up to 300 selected products by class or GlobalId and optionally run \
+solid intersection screening; review its scope and limitations in engineering/common/README.md. \
+Schema validity and an empty partial clash screen do not establish completeness, connectivity or compliance.
 - For a prismatic, simply supported steel beam under downward full-span constant UDLs and interior point loads, use \
 check_steel_beam only when the task fits its documented scope. Create its YAML input from verified project evidence \
 first; never infer missing section properties, strengths, load factors, or deflection limits. Its report is partial \
