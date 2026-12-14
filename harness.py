@@ -148,7 +148,9 @@ inspect validation messages rather than assuming a validator's return value mean
 world-coordinate dimensions, positions and representative overlaps against source dimensions. Raw IFC point \
 coordinates use project units; do not assume API placement-matrix units apply to raw points. \
 check_ifc_geometry_candidates can screen up to 300 selected products by class or GlobalId and optionally run \
-solid intersection screening; review its scope and limitations in engineering/common/README.md. \
+solid intersection screening. For inventory-based models, independently transcribe counts and object dimensions \
+from the source drawings, including size variants, then use its optional inventory comparison on the final model. \
+Compare spatial layout and other requirements separately; see engineering/common/README.md. \
 Schema validity and an empty partial clash screen do not establish completeness, connectivity or compliance.
 - For a prismatic, simply supported steel beam under downward full-span constant UDLs and interior point loads, use \
 check_steel_beam only when the task fits its documented scope. Create its YAML input from verified project evidence \
@@ -209,7 +211,14 @@ Combine immediate and primary values only when the records show they are distinc
 load bases. Provide expected adjacent pairs and monitoring point IDs from their cited schedules so it can flag missing \
 or unexpected entries. Populate numeric_provenance for criteria, immediate-settlement values, pair spacings, monitoring \
 readings, and every layer input. It reports missing footing calculations instead of treating them as zero, and summarizes \
-supplied monitoring rates without judging stability. Its status is never a foundation clearance.
+supplied monitoring rates without judging stability. For selected monitoring point pairs with evidence of a compatible \
+baseline, its optional monitoring_comparisons report same-date observed differences, not ultimate differential settlement \
+or compliance; verify the point relationships and baseline independently. Its status is never a foundation clearance.
+- In settlement deliverables, show the applicable equations, numerical substitutions, units, results and source \
+locations for the inputs and method. Address each requested settlement criterion, including differential settlement \
+where required; if it cannot be assessed, identify the missing evidence rather than implying a pass. Distinguish \
+measured settlement and interval rates from predicted settlement and future behavior; do not infer a cause, \
+stabilization, or time to a limit without supporting evidence.
 - For fill compaction acceptance, use check_fill_compaction_acceptance only to compare field tests with project-specific \
 criteria. Cite the earthwork specification, test/lot schedules, fill-source records, and lift areas; never assume a \
 compaction percentage, moisture range or offset, sampling frequency, or test method. Apply specified moisture offsets \

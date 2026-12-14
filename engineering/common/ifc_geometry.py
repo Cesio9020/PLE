@@ -13,11 +13,86 @@ import ifcopenshell.validate
 from engineering.common.validation import InputError, check_keys, mapping, number, sequence, text
 
 
+def _inventory_expectation(value: object) -> dict[str, Any]:
+    inventory = mapping(value, "inventory")
+    check_keys(inventory, {"expected_count"}, {"expected_count", "size_tolerance_mm", "sizes"}, "inventory")
+
+    def count(value: object, label: str) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 300:
+            raise InputError(f"{label} must be an integer from 0 to 300")
+        return value
+
+    expected_count = count(inventory["expected_count"], "inventory.expected_count")
+    if "sizes" not in inventory:
+        if "size_tolerance_mm" in inventory:
+            raise InputError("inventory.size_tolerance_mm requires sizes")
+        return {"expected_count": expected_count, "sizes": None, "size_tolerance_mm": None}
+    if "size_tolerance_mm" not in inventory:
+        raise InputError("inventory.size_tolerance_mm is required with sizes")
+    tolerance = number(inventory["size_tolerance_mm"], "inventory.size_tolerance_mm", allow_zero=True)
+    entries = sequence(inventory["sizes"], "inventory.sizes")
+    if not 1 <= len(entries) <= 300:
+        raise InputError("inventory.sizes must contain 1 to 300 entries")
+    sizes = []
+    names = set()
+    for raw in entries:
+        entry = mapping(raw, "inventory.sizes item")
+        check_keys(entry, {"name", "dimensions_mm", "count"}, {"name", "dimensions_mm", "count"},
+                   "inventory.sizes item")
+        name = text(entry["name"], "inventory.sizes name")
+        if name in names:
+            raise InputError("inventory.sizes names must be distinct")
+        names.add(name)
+        dimensions = sequence(entry["dimensions_mm"], "inventory.sizes dimensions_mm")
+        if len(dimensions) != 3:
+            raise InputError("inventory.sizes dimensions_mm must contain width, depth and height")
+        dims = [number(value, "inventory.sizes dimension") for value in dimensions]
+        sizes.append({"name": name, "dimensions_mm": dims, "expected_count": count(entry["count"], "size count")})
+    if sum(item["expected_count"] for item in sizes) != expected_count:
+        raise InputError("inventory size counts must sum to inventory.expected_count")
+    return {"expected_count": expected_count, "sizes": sizes, "size_tolerance_mm": tolerance}
+
+
+def _review_inventory(expectation: dict[str, Any], products: list[dict[str, Any]]) -> dict[str, Any]:
+    sizes = expectation["sizes"]
+    result: dict[str, Any] = {
+        "expected_count": expectation["expected_count"], "observed_count": len(products),
+        "count_matches": len(products) == expectation["expected_count"],
+        "size_tolerance_mm": expectation["size_tolerance_mm"],
+        "sizes": None, "unmatched_ids": [], "ambiguous_ids": [],
+    }
+    if sizes is None:
+        return result
+    counts = {size["name"]: 0 for size in sizes}
+    for product in products:
+        dimensions = [(hi - lo) * 1000 for lo, hi in zip(product["bounds_min_m"], product["bounds_max_m"])]
+        if not all(math.isfinite(value) for value in dimensions):
+            raise InputError(f"IFC geometry has invalid bounds: {product['id']}")
+        observed = sorted(dimensions[:2]) + dimensions[2:]
+        matches = []
+        for size in sizes:
+            expected = sorted(size["dimensions_mm"][:2]) + size["dimensions_mm"][2:]
+            if all(abs(a - b) <= expectation["size_tolerance_mm"] for a, b in zip(observed, expected)):
+                matches.append(size["name"])
+        if len(matches) == 1:
+            counts[matches[0]] += 1
+        elif not matches:
+            result["unmatched_ids"].append(product["id"])
+        else:
+            result["ambiguous_ids"].append(product["id"])
+    result["sizes"] = [
+        {**size, "observed_count": counts[size["name"]],
+         "count_matches": counts[size["name"]] == size["expected_count"]}
+        for size in sizes
+    ]
+    return result
+
+
 def check_ifc_geometry_candidates(data: object, source: bytes) -> dict[str, Any]:
     """Return possible clashes between caller-selected products, not solid intersections."""
     data = mapping(data, "input")
     keys = {"ifc_path", "overlap_tolerance_mm", "evidence"}
-    check_keys(data, keys, keys | {"product_ids", "ifc_class", "object_type", "solid_intersections"}, "input")
+    check_keys(data, keys, keys | {"product_ids", "ifc_class", "object_type", "solid_intersections", "inventory"}, "input")
     if ("product_ids" in data) == ("ifc_class" in data):
         raise InputError("provide exactly one of product_ids or ifc_class")
     if "object_type" in data and "ifc_class" not in data:
@@ -25,6 +100,7 @@ def check_ifc_geometry_candidates(data: object, source: bytes) -> dict[str, Any]
     solid_intersections = data.get("solid_intersections", False)
     if not isinstance(solid_intersections, bool):
         raise InputError("solid_intersections must be a boolean")
+    inventory = _inventory_expectation(data["inventory"]) if "inventory" in data else None
     path = text(data["ifc_path"], "ifc_path")
     evidence = text(data["evidence"], "evidence")
     tolerance = number(data["overlap_tolerance_mm"], "overlap_tolerance_mm", allow_zero=True) / 1000
@@ -58,8 +134,9 @@ def check_ifc_geometry_candidates(data: object, source: bytes) -> dict[str, Any]
             raise InputError("ifc_class must select IFC products")
         if object_type is not None:
             selected = [item for item in selected if item.ObjectType == object_type]
-        if not 2 <= len(selected) <= 300:
-            raise InputError("ifc_class selection must contain 2 to 300 products")
+        minimum = 0 if inventory is not None else 2
+        if not minimum <= len(selected) <= 300:
+            raise InputError(f"ifc_class selection must contain {minimum} to 300 products")
         ids = [item.GlobalId for item in selected]
         if any(not isinstance(identifier, str) or not identifier for identifier in ids) or len(set(ids)) != len(ids):
             raise InputError("selected products must have distinct nonempty IFC GlobalIds")
@@ -102,17 +179,19 @@ def check_ifc_geometry_candidates(data: object, source: bytes) -> dict[str, Any]
                                    "bounds_overlap_mm": [value * 1000 for value in overlap]})
     intersections = None
     if solid_intersections:
-        tree = ifcopenshell.geom.tree()
+        intersections = []
         try:
-            for shape in shapes:
-                tree.add_element(shape)
-            clashes = tree.clash_intersection_many(entities, entities, tolerance, True)
-            intersections = [{
-                "first": ifcopenshell.entity_instance(clash.a).GlobalId,
-                "second": ifcopenshell.entity_instance(clash.b).GlobalId,
-                "reported_penetration_mm": clash.distance * 1000,
-                "clash_type": clash.clash_type,
-            } for clash in clashes]
+            if len(shapes) >= 2:
+                tree = ifcopenshell.geom.tree()
+                for shape in shapes:
+                    tree.add_element(shape)
+                clashes = tree.clash_intersection_many(entities, entities, tolerance, True)
+                intersections = [{
+                    "first": ifcopenshell.entity_instance(clash.a).GlobalId,
+                    "second": ifcopenshell.entity_instance(clash.b).GlobalId,
+                    "reported_penetration_mm": clash.distance * 1000,
+                    "clash_type": clash.clash_type,
+                } for clash in clashes]
         except RuntimeError as exc:
             raise InputError(f"IFC intersection screening failed: {exc}") from exc
         if any(not math.isfinite(hit["reported_penetration_mm"]) for hit in intersections):
@@ -123,6 +202,7 @@ def check_ifc_geometry_candidates(data: object, source: bytes) -> dict[str, Any]
         "schema_issue_count": len(logger.statements),
         "schema_issues": [str(issue["message"]) for issue in logger.statements],
         "products": products, "candidate_pairs": candidates, "solid_intersections": intersections,
+        "inventory": _review_inventory(inventory, products) if inventory is not None else None,
         "limitations": (
             "Uses tessellated world-coordinate axis-aligned bounding boxes of only the selected "
             "products. Overlapping boxes are possible clashes, not proof of solid intersection; "
@@ -130,6 +210,7 @@ def check_ifc_geometry_candidates(data: object, source: bytes) -> dict[str, Any]
             "Optional intersections are reported by IfcOpenShell's geometry engine with the supplied "
             "tolerance, not an independent proof of exact solid geometry or task-specific clash rules. "
             "IFC schema validation does not establish the task-specific modelling contract, correct geometry, connectivity, "
-            "code compliance, or completeness of the selected products."
+            "code compliance, or completeness of the selected products. Inventory compares only caller-supplied counts "
+            "and world-axis bounding dimensions; rotated or non-box geometry can produce misleading dimensions."
         ),
     }

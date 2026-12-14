@@ -1,5 +1,6 @@
 """Tests for multi-footing settlement comparisons and monitoring summaries."""
 
+import copy
 import unittest
 
 from engineering.civil.geotechnical.geotechnical_checks import (
@@ -138,6 +139,72 @@ def sample_review() -> dict[str, object]:
 
 
 class FootingSettlementReviewTests(unittest.TestCase):
+    def test_selected_monitoring_points_are_compared_on_requested_date(self) -> None:
+        data = sample_review()
+        points = data["monitoring_points"]
+        required_ids = data["required_monitoring_point_ids"]
+        assert isinstance(points, list) and isinstance(required_ids, list)
+        point = copy.deepcopy(points[0])
+        point["id"] = "MP-2"
+        point["footing_id"] = "F2"
+        point["readings"][1]["cumulative_downward_settlement_mm"] = 3.5
+        point["readings"][1]["numeric_provenance"][
+            "cumulative_downward_settlement_mm"
+        ] = numeric_source(3.5, "mm")
+        points.append(point)
+        required_ids.append("MP-2")
+        data["monitoring_comparisons"] = [{
+            "point_a": "MP-1",
+            "point_b": "MP-2",
+            "date": "2025-01-11",
+            "pair_evidence": "monitoring schedule, sheet 1",
+            "common_baseline_evidence": "monitoring log, notes",
+        }]
+
+        report = calculate_footing_settlement_review(data)
+        comparison = report["monitoring"]["comparisons"][0]
+        self.assertEqual(report["status"], "partial")
+        self.assertEqual(comparison["status"], "summarized")
+        self.assertAlmostEqual(comparison["difference_mm"], 1.5)
+        self.assertNotIn("differential_vs_limit", comparison)
+
+    def test_missing_same_date_reading_is_not_treated_as_zero(self) -> None:
+        data = sample_review()
+        points = data["monitoring_points"]
+        required_ids = data["required_monitoring_point_ids"]
+        assert isinstance(points, list) and isinstance(required_ids, list)
+        point = copy.deepcopy(points[0])
+        point["id"] = "MP-2"
+        point["footing_id"] = "F2"
+        point["readings"][1]["date"] = "2025-01-12"
+        points.append(point)
+        required_ids.append("MP-2")
+        data["monitoring_comparisons"] = [{
+            "point_a": "MP-1",
+            "point_b": "MP-2",
+            "date": "2025-01-11",
+            "pair_evidence": "monitoring schedule, sheet 1",
+            "common_baseline_evidence": "monitoring log, notes",
+        }]
+
+        report = calculate_footing_settlement_review(data)
+        comparison = report["monitoring"]["comparisons"][0]
+        self.assertEqual(report["status"], "incomplete")
+        self.assertEqual(comparison["status"], "not_assessed_missing_readings")
+        self.assertIsNone(comparison["difference_mm"])
+        self.assertEqual(comparison["missing_point_ids"], ["MP-2"])
+
+    def test_monitoring_comparisons_require_common_baseline_evidence(self) -> None:
+        data = sample_review()
+        data["monitoring_comparisons"] = [{
+            "point_a": "MP-1",
+            "point_b": "MP-2",
+            "date": "2025-01-11",
+            "pair_evidence": "monitoring schedule, sheet 1",
+        }]
+        with self.assertRaisesRegex(InputError, "common_baseline_evidence"):
+            calculate_footing_settlement_review(data)
+
     def test_compares_supplied_footings_and_summarizes_rates(self) -> None:
         report = calculate_footing_settlement_review(sample_review())
 

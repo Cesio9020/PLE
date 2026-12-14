@@ -273,12 +273,29 @@ compatible footing and load bases; the helper cannot verify that assumption.
 Numeric provenance is required for the criteria, immediate-settlement values,
 pair spacings, monitoring readings, and layer inputs.
 
+Optionally, provide `monitoring_comparisons` entries with `point_a`,
+`point_b`, `date` (`YYYY-MM-DD`), `pair_evidence`, and
+`common_baseline_evidence`. The points must be in the required monitoring
+schedule, and the helper compares only readings on the specified date; missing
+readings are reported rather than assumed. It reports the absolute observed
+difference, not a limit check or prediction. The cited point relationship and
+compatible baseline must be verified independently. Quote the date in YAML,
+for example `date: "2025-01-11"`.
+
 Neither helper derives footing stress distribution or adjacency, checks the
 completeness of the source schedules or source records, assesses secondary
 compression or remaining settlement, or establishes foundation adequacy. The
 multi-footing helper only checks list completeness against the expected lists
 it receives. Even with complete inputs, the review result is `partial`, not a
 design approval or compliance clearance.
+
+For settlement deliverables, show the applicable equations, numerical
+substitutions, units, results, and source locations for inputs and methods.
+Address each requested criterion, including differential settlement where
+required; identify missing evidence when a criterion cannot be assessed.
+Distinguish measured settlement and interval rates from predicted settlement
+and future behavior. Do not infer a cause, stabilization, or time to a limit
+without supporting evidence.
 
 ## Fill compaction acceptance
 

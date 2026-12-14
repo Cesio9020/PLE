@@ -487,6 +487,7 @@ def calculate_footing_settlement_review(data: object) -> dict[str, Any]:
     optional = {
         "angular_distortion_limit",
         "angular_distortion_limit_evidence",
+        "monitoring_comparisons",
     }
     _check_keys(values, required, required | optional, "input")
 
@@ -955,6 +956,72 @@ def calculate_footing_settlement_review(data: object) -> dict[str, Any]:
             f"required monitoring point {point_id} is not supplied"
         )
 
+    raw_comparisons = _sequence(
+        values.get("monitoring_comparisons", []), "monitoring_comparisons"
+    )
+    if len(raw_comparisons) > 500:
+        raise InputError("monitoring_comparisons may contain at most 500 entries")
+    points_by_id = {point["id"]: point for point in monitoring_results}
+    seen_comparisons: set[tuple[frozenset[str], str]] = set()
+    monitoring_comparisons: list[dict[str, Any]] = []
+    for index, raw in enumerate(raw_comparisons):
+        label = f"monitoring_comparisons[{index}]"
+        comparison = _mapping(raw, label)
+        keys = {"point_a", "point_b", "date", "pair_evidence", "common_baseline_evidence"}
+        _check_keys(comparison, keys, keys, label)
+        point_a = _text(comparison["point_a"], f"{label}.point_a")
+        point_b = _text(comparison["point_b"], f"{label}.point_b")
+        if point_a == point_b or not {point_a, point_b} <= required_monitor_id_set:
+            raise InputError(f"{label} must reference two distinct required monitoring points")
+        date_text = _text(comparison["date"], f"{label}.date")
+        try:
+            comparison_date = date.fromisoformat(date_text)
+        except ValueError as exc:
+            raise InputError(f"{label}.date must use YYYY-MM-DD format") from exc
+        if comparison_date.isoformat() != date_text:
+            raise InputError(f"{label}.date must use YYYY-MM-DD format")
+        pair_key = (frozenset((point_a, point_b)), date_text)
+        if pair_key in seen_comparisons:
+            raise InputError(f"{label} duplicates a monitoring comparison")
+        seen_comparisons.add(pair_key)
+        pair_evidence = _text(comparison["pair_evidence"], f"{label}.pair_evidence")
+        baseline_evidence = _text(
+            comparison["common_baseline_evidence"], f"{label}.common_baseline_evidence"
+        )
+        selected_readings = []
+        for point_id in (point_a, point_b):
+            point = points_by_id.get(point_id)
+            selected_readings.append(
+                next((reading for reading in point["readings"] if reading["date"] == date_text), None)
+                if point is not None else None
+            )
+        reading_a, reading_b = selected_readings
+        missing_points = [
+            point_id for point_id, reading in zip((point_a, point_b), selected_readings)
+            if reading is None
+        ]
+        if missing_points:
+            missing_inputs.append(
+                f"{point_a}-{point_b}: missing monitoring readings for {date_text}: "
+                + ", ".join(missing_points)
+            )
+        monitoring_comparisons.append({
+            "point_a": point_a,
+            "point_b": point_b,
+            "date": date_text,
+            "pair_evidence": pair_evidence,
+            "common_baseline_evidence": baseline_evidence,
+            "reading_a": reading_a,
+            "reading_b": reading_b,
+            "difference_mm": (
+                abs(reading_a["cumulative_downward_settlement_mm"]
+                    - reading_b["cumulative_downward_settlement_mm"])
+                if reading_a is not None and reading_b is not None else None
+            ),
+            "missing_point_ids": missing_points,
+            "status": "not_assessed_missing_readings" if missing_points else "summarized",
+        })
+
     missing_inputs = list(dict.fromkeys(missing_inputs))
     return {
         "assessment": (
@@ -1020,10 +1087,13 @@ def calculate_footing_settlement_review(data: object) -> dict[str, Any]:
                 "summarized" if raw_monitoring else "not_provided"
             ),
             "points": monitoring_results,
+            "comparisons": monitoring_comparisons,
             "interpretation": (
                 "Rates summarize only supplied readings. No stability "
-                "judgment is made because no stabilization criterion is "
-                "applied."
+                "judgment is made because no stabilization criterion is applied. "
+                "Selected same-date differences are observations since the supplied "
+                "baseline, not predicted ultimate settlement or compliance checks. "
+                "The cited point relationship and common baseline are not verified."
             ),
         },
         "missing_inputs": missing_inputs,

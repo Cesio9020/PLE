@@ -209,7 +209,12 @@ TOOLS = [
         "Pairs require footing_a, footing_b, spacing_m, and evidence. "
         "Monitoring points require id, footing_id, evidence, and dated "
         "readings with date in YYYY-MM-DD format and positive-downward "
-        "cumulative_downward_settlement_mm. Missing calculations are reported "
+        "cumulative_downward_settlement_mm. Optional monitoring_comparisons "
+        "select point_a, point_b, date, pair_evidence, and "
+        "common_baseline_evidence; they report same-date observed differences "
+        "only, not ultimate differential settlement or compliance. Cite and "
+        "verify the point relationship and compatible baseline independently. "
+        "Missing readings are not treated as zero. Missing calculations are reported "
         "as incomplete, never zero. Monitoring rates are not a stability "
         "judgment; this tool never clears the foundation.",
         ["input_path", "output_path"],

@@ -53,7 +53,8 @@ TOOLS = [
         "Validate an IFC4 model with EXPRESS rules and screen products selected by GlobalId "
         "or IFC class (optionally ObjectType) for "
         "overlapping world-coordinate bounding boxes and optionally run IFC geometry-engine "
-        "intersection screening. Omitted products and task-specific rules are not checked. "
+        "intersection screening. Optionally compare counts and bounding dimensions to a caller-supplied "
+        "inventory. Omitted products and task-specific rules are not checked. "
         "See engineering/common/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to IFC geometry review YAML."},
@@ -161,10 +162,22 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
       report = check_ifc_geometry_candidates(data, source)
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)
+      inventory = report["inventory"]
+      inventory_summary = ""
+      if inventory is not None:
+        inventory_summary = (
+            f" Inventory: {inventory['observed_count']} observed / {inventory['expected_count']} expected;"
+            f" {len(inventory['unmatched_ids'])} unmatched and {len(inventory['ambiguous_ids'])} ambiguous sizes."
+        )
+        if inventory["sizes"] is not None:
+          inventory_summary += " Sizes: " + "; ".join(
+              f"{item['name']} {item['observed_count']}/{item['expected_count']}"
+              for item in inventory["sizes"]
+          ) + "."
       return clip(
           f"Wrote {size} bytes to {args['output_path']}\n"
           f"Checker status: partial; {len(report['candidate_pairs'])} bounding-box candidates; "
-          f"{report['schema_issue_count']} schema issues.\n{contents}"
+          f"{report['schema_issue_count']} schema issues.{inventory_summary}\n{contents}"
       )
     if name == "review_source_claims":
       from engineering.common.source_claims import review_source_claims

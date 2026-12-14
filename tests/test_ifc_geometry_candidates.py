@@ -27,6 +27,75 @@ def fixture(x_min):
 
 
 class IFCGeometryCandidatesTests(unittest.TestCase):
+    def test_inventory_detects_wrong_distribution_with_correct_total(self):
+        layout = example()
+        layout["buildings"][0]["footprint"] = {"x_min": 0, "y_min": 0, "x_max": 0.6, "y_max": 1.2}
+        layout["buildings"][0]["height_m"] = 2
+        model = ifcopenshell.file.from_string(create_site_ifc(layout))
+        shape = model.by_type("IfcBuilding")[0].Representation
+        for _ in range(128):
+            model.create_entity("IfcFurniture", GlobalId=ifcopenshell.guid.new(), ObjectType="Rack",
+                                PredefinedType="USERDEFINED", Representation=shape)
+        data = {"ifc_path": "model.ifc", "ifc_class": "IfcFurniture", "object_type": "Rack",
+                "overlap_tolerance_mm": 2, "evidence": "synthetic cabinet schedule",
+                "inventory": {"expected_count": 128, "size_tolerance_mm": 1, "sizes": [
+                    {"name": "standard", "dimensions_mm": [600, 1200, 2000], "count": 119},
+                    {"name": "wide", "dimensions_mm": [800, 1200, 2000], "count": 9},
+                ]}}
+        report = check_ifc_geometry_candidates(data, model.to_string().encode())["inventory"]
+        self.assertTrue(report["count_matches"])
+        self.assertEqual([item["observed_count"] for item in report["sizes"]], [128, 0])
+        self.assertTrue(all(not item["count_matches"] for item in report["sizes"]))
+
+    def test_inventory_detects_missing_count_and_size_variant(self):
+        layout = example()
+        for building in layout["buildings"]:
+            building["height_m"] = 2
+            building["footprint"] = {"x_min": 0, "y_min": 0, "x_max": 0.6, "y_max": 1.2}
+        source = create_site_ifc(layout).encode()
+        data = {"ifc_path": "model.ifc", "ifc_class": "IfcBuilding",
+                "overlap_tolerance_mm": 2, "evidence": "synthetic schedule",
+                "inventory": {"expected_count": 3, "size_tolerance_mm": 1, "sizes": [
+                    {"name": "standard", "dimensions_mm": [1200, 600, 2000], "count": 2},
+                    {"name": "wide", "dimensions_mm": [800, 1200, 2000], "count": 1},
+                ]}}
+        report = check_ifc_geometry_candidates(data, source)["inventory"]
+        self.assertFalse(report["count_matches"])
+        self.assertEqual(report["observed_count"], 2)
+        self.assertEqual([item["observed_count"] for item in report["sizes"]], [2, 0])
+        self.assertTrue(report["sizes"][0]["count_matches"])
+        self.assertFalse(report["sizes"][1]["count_matches"])
+
+    def test_inventory_reports_missing_and_ambiguous_products(self):
+        data, source = fixture(49)
+        del data["product_ids"]
+        data.update(ifc_class="IfcFurniture", inventory={"expected_count": 2}, solid_intersections=True)
+        report = check_ifc_geometry_candidates(data, source)
+        self.assertEqual(report["inventory"]["observed_count"], 0)
+        self.assertFalse(report["inventory"]["count_matches"])
+        self.assertEqual(report["solid_intersections"], [])
+
+        data["ifc_class"] = "IfcBuilding"
+        data["inventory"] = {"expected_count": 2, "size_tolerance_mm": 1, "sizes": [
+            {"name": "a", "dimensions_mm": [60000, 75000, 9000], "count": 1},
+            {"name": "b", "dimensions_mm": [75000, 60000, 9000], "count": 1},
+        ]}
+        report = check_ifc_geometry_candidates(data, source)["inventory"]
+        self.assertEqual(len(report["ambiguous_ids"]), 1)
+        self.assertEqual(len(report["unmatched_ids"]), 1)
+        self.assertEqual([item["observed_count"] for item in report["sizes"]], [0, 0])
+
+    def test_inventory_rejects_inconsistent_input(self):
+        data, source = fixture(49)
+        data["inventory"] = {"expected_count": 2, "size_tolerance_mm": 1, "sizes": [
+            {"name": "standard", "dimensions_mm": [600, 1200, 2000], "count": 1},
+        ]}
+        with self.assertRaisesRegex(InputError, "must sum"):
+            check_ifc_geometry_candidates(data, source)
+        data["inventory"] = {"expected_count": True}
+        with self.assertRaisesRegex(InputError, "integer"):
+            check_ifc_geometry_candidates(data, source)
+
     def test_class_selection_exposes_scaled_placement_overlap(self):
         layout = example()
         for building in layout["buildings"]:
@@ -126,6 +195,7 @@ class IFCGeometryCandidatesTests(unittest.TestCase):
         del data["product_ids"]
         data["ifc_class"] = "IfcBuilding"
         data["solid_intersections"] = True
+        data["inventory"] = {"expected_count": 3}
 
         class FakeSession:
             workdir = "/work"
@@ -147,6 +217,7 @@ class IFCGeometryCandidatesTests(unittest.TestCase):
         result = asyncio.run(Agent(session).run_tool(
             "check_ifc_geometry_candidates", {"input_path": "input.yaml", "output_path": "out.json"}))
         self.assertIn("1 bounding-box candidates", result)
+        self.assertIn("2 observed / 3 expected", result)
         report = json.loads(session.writes["out.json"])
         self.assertEqual(len(report["candidate_pairs"]), 1)
         self.assertEqual(len(report["solid_intersections"]), 1)

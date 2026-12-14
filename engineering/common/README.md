@@ -128,6 +128,36 @@ and overlaps to check actual dimensions and spacing against independently
 verified drawing data. Raw IFC placement coordinates are in project units;
 some authoring APIs instead accept placement matrices in metres.
 
+For an inventory review, add caller-transcribed counts and, optionally,
+bounding dimensions. This synthetic example expects three products of one size
+and one of another:
+
+```yaml
+ifc_path: /path/to/model.ifc
+ifc_class: IfcFurniture
+object_type: Rack
+overlap_tolerance_mm: 2
+evidence: "Example drawing schedule, revision A"
+inventory:
+  expected_count: 4
+  size_tolerance_mm: 1
+  sizes:
+    - {name: standard, dimensions_mm: [600, 1200, 2000], count: 3}
+    - {name: wide, dimensions_mm: [800, 1200, 2000], count: 1}
+```
+
+For class selection with an inventory, zero or one matching products are
+accepted so missing inventory is reported, not silently skipped; the 300-product
+limit still applies. `sizes` is optional, but when supplied its counts must sum
+to `expected_count` and `size_tolerance_mm` is required. Each selected product
+is compared using its world-axis bounding-box dimensions: width and depth may
+swap, while height is vertical. The report lists each size's observed count
+and products with no match or multiple matches. Arbitrarily rotated or
+non-rectangular shapes can have different bounding dimensions than their
+nominal dimensions. The tool does not read drawings, verify the supplied
+inventory, distinguish misplaced objects, confirm facing or check property
+sets; even matching counts and sizes are not proof of correct reconstruction.
+
 An overlapping box pair is only a **candidate**, not proof of solid
 intersection. If the optional `solid_intersections` is true, the report also
 contains intersections returned by IfcOpenShell's geometry engine using the

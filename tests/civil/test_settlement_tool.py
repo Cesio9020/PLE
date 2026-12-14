@@ -1,13 +1,14 @@
 """Tests for calling the settlement calculator through the harness."""
 
 import asyncio
+import copy
 import json
 import unittest
 
 import yaml
 
 from harness import Agent
-from .test_footing_settlement_review import sample_review
+from .test_footing_settlement_review import numeric_source, sample_review
 from .test_geotechnical_checks import sample_input
 
 
@@ -93,6 +94,36 @@ class SettlementToolTests(unittest.TestCase):
 
         self.assertIn("error:", result)
         self.assertNotIn("report.json", session.writes)
+
+    def test_footing_review_reports_selected_monitoring_difference(self) -> None:
+        session = FakeSession()
+        data = sample_review()
+        points = data["monitoring_points"]
+        required_ids = data["required_monitoring_point_ids"]
+        assert isinstance(points, list) and isinstance(required_ids, list)
+        point = copy.deepcopy(points[0])
+        point["id"] = "MP-2"
+        point["footing_id"] = "F2"
+        point["readings"][1]["cumulative_downward_settlement_mm"] = 3.5
+        point["readings"][1]["numeric_provenance"][
+            "cumulative_downward_settlement_mm"
+        ] = numeric_source(3.5, "mm")
+        points.append(point)
+        required_ids.append("MP-2")
+        data["monitoring_comparisons"] = [{
+            "point_a": "MP-1", "point_b": "MP-2", "date": "2025-01-11",
+            "pair_evidence": "monitoring schedule, sheet 1",
+            "common_baseline_evidence": "monitoring log, notes",
+        }]
+        session.files["footings.yaml"] = yaml.safe_dump(data).encode()
+        asyncio.run(Agent(session).run_tool(
+            "check_footing_settlement_review",
+            {"input_path": "footings.yaml", "output_path": "footing-report.json"},
+        ))
+        report = json.loads(session.writes["footing-report.json"])
+        self.assertAlmostEqual(
+            report["monitoring"]["comparisons"][0]["difference_mm"], 1.5
+        )
 
     def test_repeated_provenance_errors_give_schema_and_evidence_guidance(self) -> None:
         session = FakeSession()
