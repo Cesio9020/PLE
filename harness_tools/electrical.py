@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import posixpath
+import shlex
 from typing import Any, Callable
 
 import yaml
@@ -93,7 +94,7 @@ TOOLS = [
         "governing rule, or approve interconnection. See engineering/electrical/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to interval-review YAML."},
-        output_path={"type": "string", "description": "Path for JSON report."},
+        output_path={"type": "string", "description": "JSON report path; must be a different file from the YAML and data source."},
     ),
     tool(
         "review_feeder_capacity",
@@ -507,6 +508,28 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
       path = data.get("csv_path", data.get("xlsx_path"))
       if not isinstance(path, str) or not path.strip():
         raise ValueError("source path must be a non-empty string")
+      script = (
+          "import os, sys\n"
+          "try:\n"
+          "    output = os.stat(sys.argv[1])\n"
+          "except FileNotFoundError:\n"
+          "    print('distinct')\n"
+          "else:\n"
+          "    print('same' if any(os.path.samestat(output, os.stat(p)) "
+          "for p in sys.argv[2:]) else 'distinct')\n"
+      )
+      paths = (args["output_path"], args["input_path"], path)
+      command = "python3 -c " + shlex.quote(script) + " " + " ".join(
+          shlex.quote(self.path(p)) for p in paths
+      )
+      check = await self.session.exec(command, 20)
+      if check.get("exit_code") != 0 or check.get("timed_out") or check.get("truncated"):
+        raise InputError(f"could not check output_path against inputs: {check.get('output', '')}")
+      identity = check.get("output", "").strip()
+      if identity == "same":
+        raise InputError("output_path must differ from the configuration and source paths")
+      if identity != "distinct":
+        raise InputError(f"unexpected output-path check result: {identity!r}")
       source_raw = await self.session.read_file(path)
       if "xlsx_path" in data:
         report = check_interval_load_workbook(data, source_raw)

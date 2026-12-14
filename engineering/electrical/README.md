@@ -581,8 +581,12 @@ The tool only supports a regular local clock; it does not resolve
 daylight-saving gaps, repeated hours or time zones. Do not use it as a final
 check on data with ambiguous or discontinuous local timestamps.
 
-Pass YAML as `input_path` and a JSON destination as `output_path`:
+Pass YAML as `input_path` and a JSON destination as `output_path`. The
+destination must not be the same file as the configuration or source, including
+through symbolic or hard links. The check runs before writing and does not
+protect against concurrent filesystem changes between check and write.
 
+Example configuration:
 ```yaml
 csv_path: "/filesystem/readings.csv"
 source_evidence: "meter workbook, sheet and cells"

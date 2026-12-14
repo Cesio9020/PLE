@@ -81,7 +81,11 @@ imports must use the new module paths.
 
 When a file read reports that a path does not exist, the harness searches
 common task folders for an exact filename match and reports candidates to the
-agent. Before accepting a final answer, it also searches for output filenames
+agent. Text reads report invalid UTF-8 rather than silently replacing bytes;
+the agent must determine the correct encoding before using such content.
+File writes and edits reject non-boolean `append` and `replace_all` values
+before modifying a file.
+Before accepting a final answer, it also searches for output filenames
 explicitly introduced by an output verb and “named”, “called”, or “as” in a
 simple task instruction. Identified `.docx` files are also checked for a
 readable Word package and basic required XML parts. When that wording gives an
@@ -89,7 +93,10 @@ explicit `.docx` path, it checks that exact location instead of accepting a
 same-named file elsewhere. If an identified file is
 missing or invalid, the agent has up to two chances to correct it; unresolved
 checks and time-limit summaries are marked unverified. These bounded checks
-also recognize certain directly requested, quoted `output/*.zip` paths and
+also check that explicitly named non-Word output paths introduced with
+`named`, `called`, or `as` contain a nonempty regular file at that exact
+location; they do not validate its format or contents.
+The checks also recognize certain directly requested, quoted `output/*.zip` paths and
 check the exact path for a nonempty readable ZIP with valid member CRCs.
 Archives over 10,000 entries or 512 MiB uncompressed are unverified, as are
 checks that time out. For the specifically recognized Building A2 wind

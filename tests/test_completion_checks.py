@@ -54,6 +54,12 @@ class LocalSession:
         except FileNotFoundError as exc:
             raise taskbridge.TaskError("no such file or directory") from exc
 
+    async def write_file(self, path, data, append=False):
+        contents = data.encode() if isinstance(data, str) else data
+        with open(path, "ab" if append else "wb") as target:
+            target.write(contents)
+        return Path(path).stat().st_size
+
     async def exec(self, command, timeout):
         process = await asyncio.create_subprocess_shell(
             command, cwd=self.workdir,
@@ -116,6 +122,36 @@ class CompletionTests(unittest.TestCase):
             ["output/result.docx"],
         )
         self.assertEqual(named_deliverables("Read /filesystem/source.docx."), [])
+
+    def test_extracts_explicit_non_word_output_paths(self):
+        instruction = (
+            "Read /filesystem/input/report.pdf. "
+            "Save the final report as /filesystem/output/report.pdf. "
+            "Write the spreadsheet as output/results.xlsx."
+        )
+        self.assertEqual(
+            named_deliverables(instruction),
+            ["/filesystem/output/report.pdf", "output/results.xlsx"],
+        )
+        self.assertEqual(named_deliverables("Read output/results.xlsx."), [])
+
+    def test_explicit_non_word_output_requires_nonempty_file_at_exact_path(self):
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root, "output", "results.xlsx")
+            output.parent.mkdir()
+            Path(root, "results.xlsx").write_bytes(b"elsewhere")
+            session = LocalSession(root, "Save the spreadsheet as output/results.xlsx.")
+            response = asyncio.run(ReplyAgent(session).run())
+            self.assertIn("not found at required path", response)
+            output.symlink_to(Path(root, "results.xlsx"))
+            response = asyncio.run(ReplyAgent(session).run())
+            self.assertIn("not a symlink or directory", response)
+            output.unlink()
+            output.touch()
+            response = asyncio.run(ReplyAgent(session).run())
+            self.assertIn("empty", response)
+            output.write_bytes(b"nonempty")
+            self.assertEqual(asyncio.run(ReplyAgent(session).run()), "The result is ready.")
 
     def test_word_output_must_be_at_explicit_path(self):
         with tempfile.TemporaryDirectory() as root:
@@ -188,6 +224,68 @@ class CompletionTests(unittest.TestCase):
             response = asyncio.run(Agent(session).read_file("wrong/input.docx"))
             self.assertIn("no such file", response)
             self.assertIn(str(source), response)
+
+    def test_read_file_reports_invalid_utf8_without_silent_replacement(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root, "measurements.txt")
+            session = LocalSession(root, "Review measurements.")
+            path.write_bytes(b"temperature: 20\xb0C")
+            response = asyncio.run(Agent(session).read_file("measurements.txt"))
+            self.assertIn("not valid UTF-8", response)
+            self.assertIn("encoding", response)
+            self.assertNotIn("\ufffd", response)
+            path.write_text("temperature: 20\u00b0C", encoding="utf-8")
+            self.assertEqual(
+                asyncio.run(Agent(session).read_file("measurements.txt")),
+                "temperature: 20\u00b0C",
+            )
+
+    def test_write_file_rejects_non_boolean_append_before_modifying_file(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root, "report.txt")
+            session = LocalSession(root, "A task")
+            for value in ("false", None, 1):
+                with self.subTest(value=value):
+                    path.write_text("original")
+                    result = asyncio.run(Agent(session).run_tool(
+                        "write_file",
+                        {"path": "report.txt", "content": "new", "append": value},
+                    ))
+                    self.assertIn("append must be a boolean", result)
+                    self.assertEqual(path.read_text(), "original")
+            agent = Agent(session)
+            asyncio.run(agent.run_tool(
+                "write_file", {"path": "report.txt", "content": "new", "append": False}
+            ))
+            asyncio.run(agent.run_tool(
+                "write_file", {"path": "report.txt", "content": "!", "append": True}
+            ))
+            self.assertEqual(path.read_text(), "new!")
+
+    def test_edit_file_rejects_non_boolean_replace_all_before_modifying_file(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root, "report.txt")
+            session = LocalSession(root, "A task")
+            for value in ("false", None, 1):
+                with self.subTest(value=value):
+                    path.write_text("old old")
+                    result = asyncio.run(Agent(session).run_tool(
+                        "edit_file",
+                        {"path": "report.txt", "old_text": "old", "new_text": "new",
+                         "replace_all": value},
+                    ))
+                    self.assertIn("replace_all must be a boolean", result)
+                    self.assertEqual(path.read_text(), "old old")
+            agent = Agent(session)
+            result = asyncio.run(agent.run_tool(
+                "edit_file", {"path": "report.txt", "old_text": "old", "new_text": "new"}
+            ))
+            self.assertIn("occurs 2 times", result)
+            asyncio.run(agent.run_tool(
+                "edit_file",
+                {"path": "report.txt", "old_text": "old", "new_text": "new", "replace_all": True},
+            ))
+            self.assertEqual(path.read_text(), "new new")
 
     def test_missing_output_retries_and_accepts_created_file(self):
         with tempfile.TemporaryDirectory() as root:
@@ -305,6 +403,18 @@ class CompletionTests(unittest.TestCase):
             response = asyncio.run(ReplyAgent(session).run())
             self.assertIn("file search failed: permission denied", response)
             self.assertNotIn("not found", response)
+
+    def test_explicit_file_check_failure_is_reported(self):
+        class FailingCheck(LocalSession):
+            async def exec(self, command, timeout):
+                return {"exit_code": 1, "output": "permission denied", "timed_out": False}
+
+        with tempfile.TemporaryDirectory() as root:
+            session = FailingCheck(root, "Save the report as output/report.pdf.")
+            response = asyncio.run(ReplyAgent(session).run())
+            self.assertIn("file verification failed", response)
+            self.assertIn("permission denied", response)
+            self.assertIn("Unverified agent summary", response)
 
     def test_non_missing_read_error_is_not_treated_as_missing(self):
         class Denied(LocalSession):

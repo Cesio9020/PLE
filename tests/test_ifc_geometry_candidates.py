@@ -27,6 +27,91 @@ def fixture(x_min):
 
 
 class IFCGeometryCandidatesTests(unittest.TestCase):
+    def test_six_expected_rows_detect_four_populated_rows(self):
+        layout = example()
+        layout["buildings"][0]["footprint"] = {"x_min": 0, "y_min": 0, "x_max": 0.6, "y_max": 1.2}
+        layout["buildings"][0]["height_m"] = 2
+        model = ifcopenshell.file.from_string(create_site_ifc(layout))
+        shape = model.by_type("IfcBuilding")[0].Representation
+        for offset in (0.0, 0.0, 3.0, 6.0, 9.0, 9.0):
+            point = model.create_entity("IfcCartesianPoint", Coordinates=(0.0, offset, 0.0))
+            axis = model.create_entity("IfcAxis2Placement3D", Location=point)
+            placement = model.create_entity("IfcLocalPlacement", RelativePlacement=axis)
+            model.create_entity("IfcFurniture", GlobalId=ifcopenshell.guid.new(), ObjectType="Rack",
+                                PredefinedType="USERDEFINED", Representation=shape, ObjectPlacement=placement)
+        data = {
+            "ifc_path": "model.ifc", "ifc_class": "IfcFurniture", "object_type": "Rack",
+            "overlap_tolerance_mm": 2, "evidence": "synthetic six-row layout",
+            "inventory": {"expected_count": 6, "rows": [
+                {"name": str(index + 1), "bounds_min_mm": [0, index * 3000],
+                 "bounds_max_mm": [600, index * 3000 + 1200], "count": 1}
+                for index in range(6)
+            ]},
+        }
+        inventory = check_ifc_geometry_candidates(data, model.to_string().encode())["inventory"]
+        self.assertTrue(inventory["count_matches"])
+        self.assertEqual([row["observed_count"] for row in inventory["rows"]["regions"]], [2, 1, 1, 2, 0, 0])
+        self.assertFalse(inventory["rows"]["matches"])
+
+    def test_inventory_row_counts_detect_wrong_distribution_with_correct_total(self):
+        data, source = fixture(49)
+        data["inventory"] = {
+            "expected_count": 2,
+            "rows": [
+                {"name": "A", "bounds_min_mm": [0, -1000], "bounds_max_mm": [100000, 50000], "count": 1},
+                {"name": "B", "bounds_min_mm": [0, 60000], "bounds_max_mm": [100000, 80000], "count": 1},
+            ],
+        }
+        inventory = check_ifc_geometry_candidates(data, source)["inventory"]
+        self.assertTrue(inventory["count_matches"])
+        self.assertEqual([row["observed_count"] for row in inventory["rows"]["regions"]], [2, 0])
+        self.assertFalse(inventory["rows"]["matches"])
+        self.assertEqual(inventory["rows"]["outside_ids"], [])
+        self.assertEqual(inventory["rows"]["ambiguous_ids"], [])
+        data["inventory"]["rows"][0]["bounds_min_mm"][1] = 30000
+        data["inventory"]["rows"][1]["bounds_min_mm"][1] = -1000
+        data["inventory"]["rows"][1]["bounds_max_mm"][1] = 10000
+        inventory = check_ifc_geometry_candidates(data, source)["inventory"]
+        self.assertTrue(inventory["rows"]["matches"])
+        self.assertEqual([row["observed_count"] for row in inventory["rows"]["regions"]], [1, 1])
+
+    def test_inventory_row_screen_reports_ambiguous_and_outside_centres(self):
+        data, source = fixture(49)
+        data["inventory"] = {
+            "expected_count": 2,
+            "rows": [
+                {"name": "A", "bounds_min_mm": [20000, 37500], "bounds_max_mm": [21000, 40000], "count": 1},
+                {"name": "B", "bounds_min_mm": [19000, 37000], "bounds_max_mm": [20000, 38000], "count": 1},
+            ],
+        }
+        rows = check_ifc_geometry_candidates(data, source)["inventory"]["rows"]
+        self.assertFalse(rows["matches"])
+        self.assertEqual(rows["ambiguous_ids"], [data["product_ids"][0]])
+        self.assertEqual(rows["outside_ids"], [data["product_ids"][1]])
+        self.assertEqual([row["observed_count"] for row in rows["regions"]], [0, 0])
+
+    def test_inventory_row_screen_rejects_bad_regions(self):
+        data, source = fixture(49)
+        region = {"name": "A", "bounds_min_mm": [-1, 0], "bounds_max_mm": [1, 2], "count": 2}
+        data["inventory"] = {"expected_count": 2, "rows": [region]}
+        region["bounds_min_mm"] = [True, 0]
+        with self.assertRaisesRegex(InputError, "finite number"):
+            check_ifc_geometry_candidates(data, source)
+        region["bounds_min_mm"] = [float("nan"), 0]
+        with self.assertRaisesRegex(InputError, "finite number"):
+            check_ifc_geometry_candidates(data, source)
+        region["bounds_min_mm"] = [1, 0]
+        with self.assertRaisesRegex(InputError, "minimum.*less than"):
+            check_ifc_geometry_candidates(data, source)
+        region["bounds_min_mm"] = [-1, 0]
+        region["count"] = 1
+        with self.assertRaisesRegex(InputError, "row counts must sum"):
+            check_ifc_geometry_candidates(data, source)
+        region["count"] = 1
+        data["inventory"]["rows"].append(dict(region))
+        with self.assertRaisesRegex(InputError, "names must be distinct"):
+            check_ifc_geometry_candidates(data, source)
+
     def test_inventory_detects_wrong_distribution_with_correct_total(self):
         layout = example()
         layout["buildings"][0]["footprint"] = {"x_min": 0, "y_min": 0, "x_max": 0.6, "y_max": 1.2}
@@ -58,6 +143,9 @@ class IFCGeometryCandidatesTests(unittest.TestCase):
                 "inventory": {"expected_count": 3, "size_tolerance_mm": 1, "sizes": [
                     {"name": "standard", "dimensions_mm": [1200, 600, 2000], "count": 2},
                     {"name": "wide", "dimensions_mm": [800, 1200, 2000], "count": 1},
+                ], "rows": [
+                    {"name": "A", "bounds_min_mm": [-1, -1], "bounds_max_mm": [1000, 2000], "count": 2},
+                    {"name": "B", "bounds_min_mm": [2000, -1], "bounds_max_mm": [3000, 2000], "count": 1},
                 ]}}
         report = check_ifc_geometry_candidates(data, source)["inventory"]
         self.assertFalse(report["count_matches"])
@@ -65,14 +153,21 @@ class IFCGeometryCandidatesTests(unittest.TestCase):
         self.assertEqual([item["observed_count"] for item in report["sizes"]], [2, 0])
         self.assertTrue(report["sizes"][0]["count_matches"])
         self.assertFalse(report["sizes"][1]["count_matches"])
+        self.assertEqual([row["observed_count"] for row in report["rows"]["regions"]], [2, 0])
 
     def test_inventory_reports_missing_and_ambiguous_products(self):
         data, source = fixture(49)
         del data["product_ids"]
-        data.update(ifc_class="IfcFurniture", inventory={"expected_count": 2}, solid_intersections=True)
+        data.update(ifc_class="IfcFurniture", inventory={
+            "expected_count": 2,
+            "rows": [{"name": "A", "bounds_min_mm": [0, 0],
+                      "bounds_max_mm": [1000, 1000], "count": 2}],
+        }, solid_intersections=True)
         report = check_ifc_geometry_candidates(data, source)
         self.assertEqual(report["inventory"]["observed_count"], 0)
         self.assertFalse(report["inventory"]["count_matches"])
+        self.assertFalse(report["inventory"]["rows"]["matches"])
+        self.assertEqual(report["inventory"]["rows"]["regions"][0]["observed_count"], 0)
         self.assertEqual(report["solid_intersections"], [])
 
         data["ifc_class"] = "IfcBuilding"
@@ -195,7 +290,10 @@ class IFCGeometryCandidatesTests(unittest.TestCase):
         del data["product_ids"]
         data["ifc_class"] = "IfcBuilding"
         data["solid_intersections"] = True
-        data["inventory"] = {"expected_count": 3}
+        data["inventory"] = {"expected_count": 3, "rows": [
+            {"name": "A", "bounds_min_mm": [0, 0], "bounds_max_mm": [100000, 50000], "count": 2},
+            {"name": "B", "bounds_min_mm": [0, 60000], "bounds_max_mm": [100000, 80000], "count": 1},
+        ]}
 
         class FakeSession:
             workdir = "/work"
@@ -218,6 +316,7 @@ class IFCGeometryCandidatesTests(unittest.TestCase):
             "check_ifc_geometry_candidates", {"input_path": "input.yaml", "output_path": "out.json"}))
         self.assertIn("1 bounding-box candidates", result)
         self.assertIn("2 observed / 3 expected", result)
+        self.assertIn("Rows: A 2/2; B 0/1", result)
         report = json.loads(session.writes["out.json"])
         self.assertEqual(len(report["candidate_pairs"]), 1)
         self.assertEqual(len(report["solid_intersections"]), 1)

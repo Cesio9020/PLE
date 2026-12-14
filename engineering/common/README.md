@@ -155,8 +155,29 @@ swap, while height is vertical. The report lists each size's observed count
 and products with no match or multiple matches. Arbitrarily rotated or
 non-rectangular shapes can have different bounding dimensions than their
 nominal dimensions. The tool does not read drawings, verify the supplied
-inventory, distinguish misplaced objects, confirm facing or check property
-sets; even matching counts and sizes are not proof of correct reconstruction.
+inventory, confirm facing or check property sets; even matching counts and
+sizes are not proof of correct reconstruction.
+
+Optionally add `rows` under `inventory` to compare counts within
+caller-defined rectangular plan regions, in world-coordinate millimetres:
+
+```yaml
+inventory:
+  expected_count: 4
+  rows:
+    - {name: A, bounds_min_mm: [0, 0], bounds_max_mm: [5000, 1200], count: 2}
+    - {name: B, bounds_min_mm: [0, 3000], bounds_max_mm: [5000, 4200], count: 2}
+```
+
+This is a synthetic example, not a drawing transcription. Regions are inclusive
+at their boundaries and their expected counts must sum to `expected_count`.
+Each product is assigned by the x/y centre of its world-axis bounding box,
+ignoring elevation. Centres in overlapping regions are reported as ambiguous
+and not counted; centres outside all regions are also reported. `matches` is
+false if either list is nonempty or a region count differs. Sizes can be
+specified alongside rows, but size counts are not broken down by row.
+The screen does not establish exact placement, row alignment, equipment
+orientation, drawing interpretation or inventory completeness.
 
 An overlapping box pair is only a **candidate**, not proof of solid
 intersection. If the optional `solid_intersections` is true, the report also

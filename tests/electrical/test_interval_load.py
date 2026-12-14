@@ -4,6 +4,9 @@ import asyncio
 from datetime import datetime, timedelta
 import io
 import json
+import os
+from pathlib import Path
+import tempfile
 import unittest
 
 from openpyxl import Workbook
@@ -121,6 +124,7 @@ class IntervalLoadTests(unittest.TestCase):
     def test_harness_dispatch_writes_report(self):
         class FakeSession:
             def __init__(self):
+                self.workdir = "/filesystem"
                 self.files = {
                     "config.yaml": yaml.safe_dump(sample_config()).encode(),
                     "readings.csv": sample_csv().encode(),
@@ -129,6 +133,9 @@ class IntervalLoadTests(unittest.TestCase):
 
             async def log(self, _text):
                 pass
+
+            async def exec(self, _command, _timeout):
+                return {"exit_code": 0, "output": "distinct\n", "timed_out": False}
 
             async def read_file(self, path):
                 return self.files[path]
@@ -144,6 +151,95 @@ class IntervalLoadTests(unittest.TestCase):
         ))
         self.assertIn("Comparison: pass", result)
         self.assertEqual(json.loads(session.writes["report.json"])["minimum_load_kw"], 800)
+
+    def test_harness_rejects_output_aliases_of_configuration_and_source(self):
+        class FileSession:
+            def __init__(self, workdir):
+                self.workdir = workdir
+                self.writes = []
+                self.fail_check = False
+
+            async def log(self, _text):
+                pass
+
+            async def read_file(self, path):
+                return Path(path).read_bytes()
+
+            async def write_file(self, path, data):
+                self.writes.append(path)
+                content = data.encode() if isinstance(data, str) else data
+                Path(path).write_bytes(content)
+                return len(content)
+
+            async def exec(self, command, timeout):
+                if self.fail_check:
+                    return {"exit_code": 1, "output": "permission denied", "timed_out": False}
+                process = await asyncio.create_subprocess_shell(
+                    command, cwd=self.workdir, stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                stdout, stderr = await asyncio.wait_for(process.communicate(), timeout)
+                return {"exit_code": process.returncode,
+                        "output": (stdout + stderr).decode(), "timed_out": False}
+
+        for extension in ("csv", "xlsx"):
+            with self.subTest(source_type=extension), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "sub").mkdir()
+                source = root / f"meter $readings.{extension}"
+                original_source = sample_csv().encode() if extension == "csv" else sample_workbook()
+                source.write_bytes(original_source)
+                config = sample_config() if extension == "csv" else sample_workbook_config()
+                config[f"{extension}_path"] = str(source)
+                config_path = root / "config.yaml"
+                original_config = yaml.safe_dump(config).encode()
+                config_path.write_bytes(original_config)
+                symbolic = root / "symbolic"
+                symbolic.symlink_to(source)
+                hardlink = root / "hardlink"
+                os.link(source, hardlink)
+                config_link = root / "config-link"
+                config_link.symlink_to(config_path)
+                session = FileSession(str(root))
+                for output in (config_path, root / "sub" / ".." / "config.yaml",
+                               config_link, source, symbolic, hardlink):
+                    with self.subTest(output=output):
+                        result = asyncio.run(Agent(session).run_tool(
+                            "check_interval_load",
+                            {"input_path": str(config_path), "output_path": str(output)},
+                        ))
+                        self.assertIn("output_path must differ", result)
+                        self.assertEqual(session.writes, [])
+                        self.assertEqual(config_path.read_bytes(), original_config)
+                        self.assertEqual(source.read_bytes(), original_source)
+
+                report_path = root / "report.json"
+                report_path.write_text("old report")
+                session.fail_check = True
+                result = asyncio.run(Agent(session).run_tool(
+                    "check_interval_load",
+                    {"input_path": str(config_path), "output_path": str(report_path)},
+                ))
+                self.assertIn("could not check output_path against inputs: permission denied", result)
+                self.assertEqual(session.writes, [])
+                self.assertEqual(report_path.read_text(), "old report")
+
+                session.fail_check = False
+                result = asyncio.run(Agent(session).run_tool(
+                    "check_interval_load",
+                    {"input_path": str(config_path), "output_path": str(report_path)},
+                ))
+                self.assertIn("Comparison: pass", result)
+                self.assertEqual(json.loads(report_path.read_text())["minimum_load_kw"], 800)
+                self.assertEqual(config_path.read_bytes(), original_config)
+                self.assertEqual(source.read_bytes(), original_source)
+                new_report = root / "new report.json"
+                result = asyncio.run(Agent(session).run_tool(
+                    "check_interval_load",
+                    {"input_path": str(config_path), "output_path": str(new_report)},
+                ))
+                self.assertIn("Comparison: pass", result)
+                self.assertEqual(json.loads(new_report.read_text())["minimum_load_kw"], 800)
 
     def test_workbook_matches_csv_and_reports_cells(self):
         report = check_interval_load_workbook(sample_workbook_config(), sample_workbook())
@@ -184,6 +280,7 @@ class IntervalLoadTests(unittest.TestCase):
     def test_workbook_harness_dispatch(self):
         class FakeSession:
             def __init__(self):
+                self.workdir = "/filesystem"
                 self.files = {
                     "config.yaml": yaml.safe_dump(sample_workbook_config()).encode(),
                     "readings.xlsx": sample_workbook(),
@@ -192,6 +289,9 @@ class IntervalLoadTests(unittest.TestCase):
 
             async def log(self, _text):
                 pass
+
+            async def exec(self, _command, _timeout):
+                return {"exit_code": 0, "output": "distinct\n", "timed_out": False}
 
             async def read_file(self, path):
                 return self.files[path]

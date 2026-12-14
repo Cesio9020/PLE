@@ -58,6 +58,18 @@ def number(
     return numeric_value
 
 
+def signed_number(value: object, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise InputError(f"{label} must be a finite number")
+    try:
+        result = float(value)
+    except OverflowError as exc:
+        raise InputError(f"{label} must be a finite number") from exc
+    if not math.isfinite(result):
+        raise InputError(f"{label} must be a finite number")
+    return result
+
+
 def text(value: object, label: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise InputError(f"{label} must be a non-empty string")

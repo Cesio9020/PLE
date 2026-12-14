@@ -150,6 +150,7 @@ coordinates use project units; do not assume API placement-matrix units apply to
 check_ifc_geometry_candidates can screen up to 300 selected products by class or GlobalId and optionally run \
 solid intersection screening. For inventory-based models, independently transcribe counts and object dimensions \
 from the source drawings, including size variants, then use its optional inventory comparison on the final model. \
+For rows, optionally compare counts in caller-supplied plan regions; this is not a layout verification. \
 Compare spatial layout and other requirements separately; see engineering/common/README.md. \
 Schema validity and an empty partial clash screen do not establish completeness, connectivity or compliance.
 - For a prismatic, simply supported steel beam under downward full-span constant UDLs and interior point loads, use \
@@ -489,16 +490,16 @@ def named_deliverables(instruction: str) -> list[str]:
       r"[`\"']",
       re.I,
   )
-  docx_path = re.compile(
+  output_path = re.compile(
       r"\b(?:return|submit|deliver|save|create|write|provide|produce)\b"
       r"[^.\n]{0,180}?\b(?:named|called|as)\s+[`\"']?"
-      r"((?:/(?:[\w.-]+/)*|(?:[\w.-]+/)+)[\w][\w.-]*\.docx)"
+      r"((?:/(?:[\w.-]+/)*|(?:[\w.-]+/)+)[\w][\w.-]*\.[A-Za-z0-9]{1,8})"
       r"(?=$|[\s`\"',;.!?)])",
       re.I,
   )
   found = [(match.start(), match.group(1)) for match in pattern.finditer(instruction)]
   found += [(match.start(), match.group(1)) for match in archive_path.finditer(instruction)]
-  found += [(match.start(), match.group(1)) for match in docx_path.finditer(instruction)]
+  found += [(match.start(), match.group(1)) for match in output_path.finditer(instruction)]
   names = list(dict.fromkeys(value for _, value in sorted(found)))
   return [
       name for name in names
@@ -571,6 +572,25 @@ for path in json.loads(sys.argv[1]):
     except (OSError, ValueError, KeyError, zipfile.BadZipFile, ElementTree.ParseError) as exc:
         results[path] = str(exc)
 print(json.dumps(results))
+"""
+
+OUTPUT_FILE_CHECK_SCRIPT = """\
+import json, os, stat, sys
+
+try:
+    info = os.lstat(sys.argv[1])
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("output must be a regular file, not a symlink or directory")
+    if info.st_size == 0:
+        raise ValueError("output file is empty")
+    result = {"status": "ok", "detail": ""}
+except FileNotFoundError:
+    result = {"status": "missing", "detail": "not found at required path"}
+except ValueError as exc:
+    result = {"status": "invalid", "detail": str(exc)}
+except OSError as exc:
+    result = {"status": "unverified", "detail": str(exc)}
+print(json.dumps(result))
 """
 
 ZIP_OUTPUT_CHECK_SCRIPT = """\
@@ -1957,9 +1977,25 @@ class Agent:
     }
 
   async def deliverable_issues(self, names: list[str]) -> list[str]:
-    """Check named files and explicitly located Word and ZIP outputs."""
+    """Check named files and explicitly located outputs."""
     issues = []
     for name in names:
+      if "/" in name and not name.lower().endswith((".docx", ".zip")):
+        path = self.path(name)
+        command = "python3 -c " + shlex.quote(OUTPUT_FILE_CHECK_SCRIPT) + " " + shlex.quote(path)
+        try:
+          result = await self.session.exec(command, 20)
+          if result.get("exit_code") != 0 or result.get("timed_out"):
+            raise ValueError(f"check failed: {clip(str(result.get('output') or 'no output'), 1000)}")
+          check = json.loads(result.get("output") or "")
+          if (not isinstance(check, dict) or check.get("status") not in {"ok", "missing", "invalid", "unverified"}
+              or not isinstance(check.get("detail"), str)):
+            raise ValueError("unexpected check response")
+          if check["status"] != "ok":
+            issues.append(f"{name}: {check['detail']}")
+        except (taskbridge.TaskError, TypeError, ValueError) as exc:
+          issues.append(f"{name}: file verification failed: {exc}")
+        continue
       if "/" in name and name.lower().endswith(".zip"):
         path = name if name.startswith("/") else posixpath.join(self.session.workdir, name)
         command = "python3 -c " + shlex.quote(ZIP_OUTPUT_CHECK_SCRIPT) + " " + shlex.quote(path)
@@ -2071,7 +2107,13 @@ class Agent:
           f"{path} is a binary file ({len(data)} bytes); inspect it with bash"
           " (python3, unzip -l, ...)"
       )
-    return data.decode("utf-8", "replace") or "(empty file)"
+    try:
+      return data.decode("utf-8") or "(empty file)"
+    except UnicodeDecodeError as exc:
+      return (
+          f"error: {path} is not valid UTF-8 at byte {exc.start}; inspect it"
+          " with bash and determine the correct encoding before reading it."
+      )
 
   async def write_file(
       self, path: str, content: str, append: bool = False
@@ -2086,8 +2128,10 @@ class Agent:
     Returns:
       Confirmation string with the resulting file size in bytes.
     """
+    if not isinstance(append, bool):
+      raise InputError("append must be a boolean")
     size = await self.session.write_file(
-        self.path(path), content, append=bool(append)
+        self.path(path), content, append=append
     )
     return f"{path} now holds {size} bytes"
 
@@ -2106,6 +2150,8 @@ class Agent:
       Confirmation string or an error message if `old_text` is missing or
       ambiguous.
     """
+    if not isinstance(replace_all, bool):
+      raise InputError("replace_all must be a boolean")
     text = (await self.session.read_file(self.path(path))).decode("utf-8")
     count = text.count(old_text) if old_text else 0
     if count == 0:

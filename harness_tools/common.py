@@ -53,8 +53,8 @@ TOOLS = [
         "Validate an IFC4 model with EXPRESS rules and screen products selected by GlobalId "
         "or IFC class (optionally ObjectType) for "
         "overlapping world-coordinate bounding boxes and optionally run IFC geometry-engine "
-        "intersection screening. Optionally compare counts and bounding dimensions to a caller-supplied "
-        "inventory. Omitted products and task-specific rules are not checked. "
+        "intersection screening. Optionally compare counts, bounding dimensions and plan-region row counts "
+        "to a caller-supplied inventory. Omitted products and task-specific rules are not checked. "
         "See engineering/common/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to IFC geometry review YAML."},
@@ -174,6 +174,12 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
               f"{item['name']} {item['observed_count']}/{item['expected_count']}"
               for item in inventory["sizes"]
           ) + "."
+        if inventory["rows"] is not None:
+          rows = inventory["rows"]
+          inventory_summary += " Rows: " + "; ".join(
+              f"{item['name']} {item['observed_count']}/{item['expected_count']}"
+              for item in rows["regions"]
+          ) + f"; {len(rows['outside_ids'])} outside and {len(rows['ambiguous_ids'])} ambiguous."
       return clip(
           f"Wrote {size} bytes to {args['output_path']}\n"
           f"Checker status: partial; {len(report['candidate_pairs'])} bounding-box candidates; "

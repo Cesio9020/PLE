@@ -10,12 +10,12 @@ import ifcopenshell
 import ifcopenshell.geom
 import ifcopenshell.validate
 
-from engineering.common.validation import InputError, check_keys, mapping, number, sequence, text
+from engineering.common.validation import InputError, check_keys, mapping, number, sequence, signed_number, text
 
 
 def _inventory_expectation(value: object) -> dict[str, Any]:
     inventory = mapping(value, "inventory")
-    check_keys(inventory, {"expected_count"}, {"expected_count", "size_tolerance_mm", "sizes"}, "inventory")
+    check_keys(inventory, {"expected_count"}, {"expected_count", "size_tolerance_mm", "sizes", "rows"}, "inventory")
 
     def count(value: object, label: str) -> int:
         if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 300:
@@ -23,10 +23,37 @@ def _inventory_expectation(value: object) -> dict[str, Any]:
         return value
 
     expected_count = count(inventory["expected_count"], "inventory.expected_count")
+    rows = None
+    if "rows" in inventory:
+        entries = sequence(inventory["rows"], "inventory.rows")
+        if not 1 <= len(entries) <= 300:
+            raise InputError("inventory.rows must contain 1 to 300 entries")
+        rows = []
+        names = set()
+        for raw in entries:
+            entry = mapping(raw, "inventory.rows item")
+            fields = {"name", "bounds_min_mm", "bounds_max_mm", "count"}
+            check_keys(entry, fields, fields, "inventory.rows item")
+            name = text(entry["name"], "inventory.rows name")
+            if name in names:
+                raise InputError("inventory.rows names must be distinct")
+            names.add(name)
+            bounds = []
+            for key in ("bounds_min_mm", "bounds_max_mm"):
+                values = sequence(entry[key], f"inventory.rows {key}")
+                if len(values) != 2:
+                    raise InputError(f"inventory.rows {key} must contain x and y")
+                bounds.append([signed_number(value, f"inventory.rows {key}") for value in values])
+            if any(lo >= hi for lo, hi in zip(*bounds)):
+                raise InputError("inventory.rows minimum bounds must be less than maximum bounds")
+            rows.append({"name": name, "bounds_min_mm": bounds[0], "bounds_max_mm": bounds[1],
+                         "expected_count": count(entry["count"], "row count")})
+        if sum(row["expected_count"] for row in rows) != expected_count:
+            raise InputError("inventory row counts must sum to inventory.expected_count")
     if "sizes" not in inventory:
         if "size_tolerance_mm" in inventory:
             raise InputError("inventory.size_tolerance_mm requires sizes")
-        return {"expected_count": expected_count, "sizes": None, "size_tolerance_mm": None}
+        return {"expected_count": expected_count, "sizes": None, "size_tolerance_mm": None, "rows": rows}
     if "size_tolerance_mm" not in inventory:
         raise InputError("inventory.size_tolerance_mm is required with sizes")
     tolerance = number(inventory["size_tolerance_mm"], "inventory.size_tolerance_mm", allow_zero=True)
@@ -50,7 +77,7 @@ def _inventory_expectation(value: object) -> dict[str, Any]:
         sizes.append({"name": name, "dimensions_mm": dims, "expected_count": count(entry["count"], "size count")})
     if sum(item["expected_count"] for item in sizes) != expected_count:
         raise InputError("inventory size counts must sum to inventory.expected_count")
-    return {"expected_count": expected_count, "sizes": sizes, "size_tolerance_mm": tolerance}
+    return {"expected_count": expected_count, "sizes": sizes, "size_tolerance_mm": tolerance, "rows": rows}
 
 
 def _review_inventory(expectation: dict[str, Any], products: list[dict[str, Any]]) -> dict[str, Any]:
@@ -59,32 +86,57 @@ def _review_inventory(expectation: dict[str, Any], products: list[dict[str, Any]
         "expected_count": expectation["expected_count"], "observed_count": len(products),
         "count_matches": len(products) == expectation["expected_count"],
         "size_tolerance_mm": expectation["size_tolerance_mm"],
-        "sizes": None, "unmatched_ids": [], "ambiguous_ids": [],
+        "sizes": None, "unmatched_ids": [], "ambiguous_ids": [], "rows": None,
     }
-    if sizes is None:
-        return result
-    counts = {size["name"]: 0 for size in sizes}
-    for product in products:
-        dimensions = [(hi - lo) * 1000 for lo, hi in zip(product["bounds_min_m"], product["bounds_max_m"])]
-        if not all(math.isfinite(value) for value in dimensions):
-            raise InputError(f"IFC geometry has invalid bounds: {product['id']}")
-        observed = sorted(dimensions[:2]) + dimensions[2:]
-        matches = []
-        for size in sizes:
-            expected = sorted(size["dimensions_mm"][:2]) + size["dimensions_mm"][2:]
-            if all(abs(a - b) <= expectation["size_tolerance_mm"] for a, b in zip(observed, expected)):
-                matches.append(size["name"])
-        if len(matches) == 1:
-            counts[matches[0]] += 1
-        elif not matches:
-            result["unmatched_ids"].append(product["id"])
-        else:
-            result["ambiguous_ids"].append(product["id"])
-    result["sizes"] = [
-        {**size, "observed_count": counts[size["name"]],
-         "count_matches": counts[size["name"]] == size["expected_count"]}
-        for size in sizes
-    ]
+    if sizes is not None:
+        counts = {size["name"]: 0 for size in sizes}
+        for product in products:
+            dimensions = [(hi - lo) * 1000 for lo, hi in zip(product["bounds_min_m"], product["bounds_max_m"])]
+            if not all(math.isfinite(value) for value in dimensions):
+                raise InputError(f"IFC geometry has invalid bounds: {product['id']}")
+            observed = sorted(dimensions[:2]) + dimensions[2:]
+            matches = []
+            for size in sizes:
+                expected = sorted(size["dimensions_mm"][:2]) + size["dimensions_mm"][2:]
+                if all(abs(a - b) <= expectation["size_tolerance_mm"] for a, b in zip(observed, expected)):
+                    matches.append(size["name"])
+            if len(matches) == 1:
+                counts[matches[0]] += 1
+            elif not matches:
+                result["unmatched_ids"].append(product["id"])
+            else:
+                result["ambiguous_ids"].append(product["id"])
+        result["sizes"] = [
+            {**size, "observed_count": counts[size["name"]],
+             "count_matches": counts[size["name"]] == size["expected_count"]}
+            for size in sizes
+        ]
+    if expectation["rows"] is not None:
+        counts = {row["name"]: 0 for row in expectation["rows"]}
+        outside_ids, ambiguous_ids = [], []
+        for product in products:
+            centre = [lo / 2 + hi / 2 for lo, hi in
+                      zip(product["bounds_min_m"][:2], product["bounds_max_m"][:2])]
+            matches = [
+                row["name"] for row in expectation["rows"]
+                if all(lo / 1000 <= coord <= hi / 1000
+                       for lo, coord, hi in zip(row["bounds_min_mm"], centre, row["bounds_max_mm"]))
+            ]
+            if len(matches) == 1:
+                counts[matches[0]] += 1
+            elif not matches:
+                outside_ids.append(product["id"])
+            else:
+                ambiguous_ids.append(product["id"])
+        regions = [
+            {**row, "observed_count": counts[row["name"]],
+             "count_matches": counts[row["name"]] == row["expected_count"]}
+            for row in expectation["rows"]
+        ]
+        result["rows"] = {
+            "regions": regions, "outside_ids": outside_ids, "ambiguous_ids": ambiguous_ids,
+            "matches": not outside_ids and not ambiguous_ids and all(row["count_matches"] for row in regions),
+        }
     return result
 
 
@@ -211,6 +263,8 @@ def check_ifc_geometry_candidates(data: object, source: bytes) -> dict[str, Any]
             "tolerance, not an independent proof of exact solid geometry or task-specific clash rules. "
             "IFC schema validation does not establish the task-specific modelling contract, correct geometry, connectivity, "
             "code compliance, or completeness of the selected products. Inventory compares only caller-supplied counts "
-            "and world-axis bounding dimensions; rotated or non-box geometry can produce misleading dimensions."
+            "and world-axis bounding dimensions; rotated or non-box geometry can produce misleading dimensions. "
+            "Row screening uses bounding-box centres and caller-supplied plan regions; it does not verify "
+            "actual row geometry, positions, orientation, evidence or equipment type."
         ),
     }

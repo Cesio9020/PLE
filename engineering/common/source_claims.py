@@ -2,22 +2,9 @@
 
 from __future__ import annotations
 
-import math
 from typing import Any
 
-from engineering.common.validation import InputError, check_keys, mapping, sequence, text
-
-
-def _signed_number(value: object, label: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise InputError(f"{label} must be a finite number")
-    try:
-        result = float(value)
-    except OverflowError as exc:
-        raise InputError(f"{label} must be a finite number") from exc
-    if not math.isfinite(result):
-        raise InputError(f"{label} must be a finite number")
-    return result
+from engineering.common.validation import InputError, check_keys, mapping, sequence, signed_number, text
 
 
 def review_source_claims(data: object) -> dict[str, Any]:
@@ -40,7 +27,7 @@ def review_source_claims(data: object) -> dict[str, Any]:
         if parameter not in claims:
             raise InputError(f"{label}.parameter is not listed in required_parameters")
         claims[parameter].append({
-            "value": _signed_number(item["value"], f"{label}.value"),
+            "value": signed_number(item["value"], f"{label}.value"),
             **{key: text(item[key], f"{label}.{key}")
                for key in ("unit", "source_file", "locator", "revision")},
         })
