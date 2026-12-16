@@ -82,6 +82,53 @@ class SettlementToolTests(unittest.TestCase):
             "mm",
         )
 
+    def test_footing_review_tool_preserves_negative_source_reading(self) -> None:
+        session = FakeSession()
+        data = sample_review()
+        points = data["monitoring_points"]
+        assert isinstance(points, list)
+        reading = points[0]["readings"][1]
+        reading["reported_sign_convention"] = "negative_downward"
+        reading["sign_convention_evidence"] = "monitoring header"
+        reading["numeric_provenance"]["cumulative_downward_settlement_mm"][
+            "reported_value"
+        ] = -2.0
+        reading["numeric_provenance"]["cumulative_downward_settlement_mm"][
+            "conversion"
+        ] = "reverse sign"
+        session.files["footings.yaml"] = yaml.safe_dump(data).encode()
+        result = asyncio.run(Agent(session).run_tool(
+            "check_footing_settlement_review",
+            {"input_path": "footings.yaml", "output_path": "footing-report.json"},
+        ))
+        self.assertIn("Checker status: partial", result)
+        report = json.loads(session.writes["footing-report.json"])
+        latest = report["monitoring"]["points"][0]["latest_reading"]
+        self.assertEqual(latest["numeric_provenance"][
+            "cumulative_downward_settlement_mm"
+        ]["reported_value"], -2.0)
+        self.assertEqual(latest["sign_convention_evidence"], "monitoring header")
+
+    def test_footing_review_tool_reports_scopes_and_mapping_mismatch(self) -> None:
+        session = FakeSession()
+        data = sample_review()
+        data["footings"][0]["stress_scope"] = {
+            "kind": "point", "location": "grid centre", "evidence": "stress sheet",
+            "load_basis": "design service", "load_basis_evidence": "load sheet",
+        }
+        data["required_monitoring_mappings"] = [{
+            "point_id": "MP-1", "footing_id": "F2", "evidence": "monitor schedule",
+        }]
+        session.files["footings.yaml"] = yaml.safe_dump(data).encode()
+        result = asyncio.run(Agent(session).run_tool(
+            "check_footing_settlement_review",
+            {"input_path": "footings.yaml", "output_path": "footing-report.json"},
+        ))
+        self.assertIn("Checker status: incomplete", result)
+        report = json.loads(session.writes["footing-report.json"])
+        self.assertIsNone(report["footings"][0]["primary_consolidation_settlement_mm"])
+        self.assertEqual(report["monitoring"]["points"][0]["mapping_review"]["status"], "mismatch")
+
     def test_invalid_yaml_does_not_write_report(self) -> None:
         session = FakeSession()
         session.files["invalid.yaml"] = b"layers: ["

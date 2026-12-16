@@ -209,6 +209,102 @@ not a verified project requirement. The count calculation does not establish exa
 plant spacing, eligible frontage, species, utilities, irrigation demand or
 authority approval. It does not read or authenticate source documents.
 
+## Footing stress and staged consolidation
+
+`review_footing_stress` calculates vertical stresses at caller-selected
+locations by superposing uniformly loaded, axis-aligned rectangular
+footings on a common base. The model assumes a homogeneous, isotropic,
+linear-elastic half-space. Coordinates, dimensions and depths are in feet;
+net bearing pressures and resulting stresses are in psf. The calculation
+integrates the Boussinesq point-load solution over each rectangle (see
+[Newmark, University of Illinois, 1935](https://vulcanhammer.net/wp-content/uploads/2022/05/newmark-1935-circ24.pdf)).
+The caller must substantiate the geometry, common bearing elevation, net
+pressure distribution, load basis and method applicability; no source is
+opened or verified. Other footings and loads not in the supplied schedule are
+not included. It is not a foundation design or approval.
+
+```yaml
+basis_evidence: "synthetic uniform-pressure half-space assumption"
+footing_schedule_evidence: "synthetic plan"
+load_basis: "design service net"
+load_basis_evidence: "synthetic load schedule"
+required_footing_ids: ["F1", "F2"]
+footings:
+  - id: "F1"
+    center_x_ft: 0
+    center_y_ft: 0
+    width_ft: 10
+    length_ft: 8
+    net_pressure_psf: 3000
+    evidence: "synthetic dimensions and pressure"
+  - id: "F2"
+    center_x_ft: 20
+    center_y_ft: 0
+    width_ft: 8
+    length_ft: 10
+    net_pressure_psf: 2500
+    evidence: "synthetic dimensions and pressure"
+points:
+  - id: "beneath F1"
+    x_ft: 0
+    y_ft: 0
+    depth_below_base_ft: 12
+    evidence: "synthetic point and depth"
+```
+
+The report lists each supplied footing's contribution and, only when every
+declared footing is present, their total. Missing footings do not become zero.
+Overlapping rectangles, unsupported numerical ranges and zero depth are
+rejected. The declared schedule may itself omit important loads; a calculated
+total does not prove completeness.
+
+`review_staged_consolidation` is a conditional one-dimensional linear
+time-response model. It assumes instantaneous positive stress increments,
+uniform initial excess pore pressure, constant compressibility and `cv`, and
+unchanged single- or double-drainage boundaries across all stages. It linearly
+superposes caller-supplied **ultimate primary settlement increments**, not
+raw stress increments. The positive stage stress increases must represent a
+uniform initial excess pore-pressure increase through the layer. The helper
+requires the settlement-to-stress ratios of all supplied stages to agree
+within 0.1%, consistent with its constant-compressibility assumption, but does
+not independently derive or verify those values. An independently justified linear model and dated,
+quantified stages are required; do not apply this superposition as a general
+solution for nonlinear or stress-dependent consolidation. The caller must
+verify that each increment corresponds to its stress, loading history and
+footing. For the 1-D assumptions and drainage path, see
+[University of the West of England, Consolidation](https://environment.uwe.ac.uk/geocal/SoilMech/consol/soilcons.htm).
+
+```yaml
+model_evidence: "synthetic constant linear model"
+layer_thickness_m: 2
+coefficient_of_consolidation_m2_per_day: 0.00848
+soil_evidence: "synthetic soil values"
+drainage: double
+drainage_evidence: "synthetic boundary"
+history_basis: design_scenario
+history_evidence: "synthetic schedule"
+history_complete: true
+required_stage_ids: ["S1"]
+stages:
+  - id: "S1"
+    date: "2025-01-01"
+    stress_increase_kpa: 10
+    stress_evidence: "synthetic stress increment"
+    ultimate_primary_increment_mm: 10
+    increment_evidence: "synthetic linear settlement increment"
+assessment_dates: ["2025-04-11"]
+```
+
+`history_basis` is `actual`, `design_scenario`, or `unknown`. A complete
+history cannot have an unknown basis; when the history is declared incomplete
+or a declared stage is missing, the output settlement is null. A complete
+declaration is not independently checked. The model uses `Hdr = H` for
+single drainage and `H/2` for double drainage, with `Tv = cv * elapsed_days /
+Hdr²`. Use consistent units: `1 cm²/s = 8.64 m²/day`. It does not derive staged
+loads, infer time-to-limit or stabilization, handle unloading, gradual loading,
+variable properties, secondary compression, or align predictions with an
+observed monitoring baseline.
+
 `geotechnical/geotechnical_checks.py` estimates 1-D primary consolidation settlement by
 both a single-case calculator and a multi-footing review helper. The user/model
 must provide evidence-backed soil parameters, per-layer stress increases,
@@ -243,7 +339,8 @@ numeric_provenance:
 ```
 
 For values already in the calculation units, set `reported_value` and
-`used_value` to the same value and `conversion` to `"none"`.
+`used_value` to the same value and `conversion` to `"none"`, except for a
+documented monitoring sign conversion described below.
 
 Each layer must state a `compression_method` and cite why that method applies:
 
@@ -272,6 +369,39 @@ Combining immediate and primary components assumes they are distinct and use
 compatible footing and load bases; the helper cannot verify that assumption.
 Numeric provenance is required for the criteria, immediate-settlement values,
 pair spacings, monitoring readings, and layer inputs.
+
+For each footing, optionally declare `stress_scope` with `kind`, `evidence`,
+`load_basis`, and `load_basis_evidence`. With `kind: footing`, include the
+matching `footing_id`; with `kind: point`, include a `location`. A value scoped
+to a separate point is not used to calculate that footing's primary or total
+settlement. An omitted scope preserves legacy behavior and is **unchecked**;
+the helper does not establish that the cited scope applies, that neighboring
+footing effects are included, or that stress and immediate settlement use the
+same load basis. Distinguish design service loads from actual construction loads.
+
+Optionally supply `required_monitoring_mappings` as entries with `point_id`,
+`footing_id`, and `evidence` from the mapping schedule. The tool flags missing
+or mismatched mappings against the supplied monitoring points. It compares
+caller declarations; it does not open or authenticate the source schedule.
+
+Optionally describe `staged_load_history` with `availability`
+(`qualitative_only`, `dated_quantitative`, or `unknown`) and `evidence`.
+This is a caller declaration, not a verification of load records. The review
+does not accept load increments or calculate staged/time-dependent settlement,
+even when quantitative records exist; it explicitly reports that limitation.
+
+For a source using negative values for downward movement, keep the original
+signed value in the reading's `numeric_provenance`, set
+`reported_sign_convention: negative_downward`, and cite the source's sign
+convention in `sign_convention_evidence`. Describe both sign reversal and any
+unit conversion in `conversion`; `cumulative_downward_settlement_mm` and
+`used_value` remain nonnegative millimetres. For example, a source value of
+-0.61 in is used as 15.494 mm, with conversion `-1 * in * 25.4 mm/in`.
+Both sign fields are optional together for existing positive-downward inputs.
+They may also explicitly specify `positive_downward` with its evidence. A
+positive source value under `negative_downward` represents upward movement and
+is rejected, not converted to downward settlement. The tool does not verify
+the cited sign convention or interpret uplift.
 
 Optionally, provide `monitoring_comparisons` entries with `point_a`,
 `point_b`, `date` (`YYYY-MM-DD`), `pair_evidence`, and

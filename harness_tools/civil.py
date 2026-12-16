@@ -20,6 +20,26 @@ from engineering.civil.site_layout.site_ifc import create_site_ifc
 
 TOOLS = [
     tool(
+        "review_footing_stress",
+        "Superpose caller-supplied uniform net pressures on axis-aligned rectangular footings "
+        "at selected points below a common base using a homogeneous elastic Boussinesq model. "
+        "Missing scheduled footings make totals inconclusive; other loads and source applicability "
+        "are not verified. See engineering/civil/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to footing stress YAML."},
+        output_path={"type": "string", "description": "Path for partial stress report JSON."},
+    ),
+    tool(
+        "review_staged_consolidation",
+        "Estimate conditional linear 1-D consolidation at requested dates from explicit "
+        "dated stress and ultimate-settlement increments, constant cv and drainage assumptions. "
+        "An incomplete or unknown history yields no estimate. It does not derive actual "
+        "construction loads or validate nonlinear behavior. See engineering/civil/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to staged consolidation YAML."},
+        output_path={"type": "string", "description": "Path for partial time review JSON."},
+    ),
+    tool(
         "review_layered_settlement",
         "Screen caller-supplied rectangular footing loads and layered elastic moduli using a 2:1 stress "
         "distribution, and compare selected adjacent settlements. Not a complete foundation design. "
@@ -204,12 +224,28 @@ TOOLS = [
         "evidence; layers and immediate_settlement_mm with its evidence are "
         "needed to compute its total. Combine immediate and primary values "
         "only when they are distinct components on compatible footing and "
-        "load bases. Each layer uses the same explicit "
+        "load bases. Optionally add each footing's stress_scope with kind "
+        "'footing' and matching footing_id, or kind 'point' and location, "
+        "plus evidence, load_basis and load_basis_evidence. A stress scoped to "
+        "a separate point is not applied to that footing; an omitted scope is "
+        "unchecked. Scope and load-basis evidence are not independently verified. "
+        "Each layer uses the same explicit "
         "compression_method and evidence fields as check_clay_settlement. "
         "Pairs require footing_a, footing_b, spacing_m, and evidence. "
         "Monitoring points require id, footing_id, evidence, and dated "
         "readings with date in YYYY-MM-DD format and positive-downward "
-        "cumulative_downward_settlement_mm. Optional monitoring_comparisons "
+        "cumulative_downward_settlement_mm. For a negative-downward source, "
+        "each reading must provide reported_sign_convention: negative_downward "
+        "and sign_convention_evidence, preserve the signed source value in "
+        "numeric_provenance and describe the sign and unit conversion. "
+        "Positive source values under that convention are rejected as uplift. "
+        "Optional required_monitoring_mappings entries contain point_id, "
+        "footing_id and evidence; mismatches and missing entries are flagged. "
+        "Optionally provide staged_load_history with availability "
+        "'qualitative_only', 'dated_quantitative' or 'unknown' and evidence. "
+        "The tool records this declaration but does not calculate staged or "
+        "time-dependent settlement. "
+        "Optional monitoring_comparisons "
         "select point_a, point_b, date, pair_evidence, and "
         "common_baseline_evidence; they report same-date observed differences "
         "only, not ultimate differential settlement or compliance. Cite and "
@@ -269,7 +305,9 @@ TOOLS = [
 ]
 
 async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..., str]) -> str:
-    if name in ("review_layered_settlement", "review_estimate", "review_spillway"):
+    if name in ("review_footing_stress", "review_staged_consolidation", "review_layered_settlement", "review_estimate", "review_spillway"):
+      from engineering.civil.geotechnical.footing_stress import review_footing_stress
+      from engineering.civil.geotechnical.staged_consolidation import review_staged_consolidation
       from engineering.civil.geotechnical.layered_settlement import review_layered_settlement
       from engineering.civil.estimate_review import review_estimate
       from engineering.civil.spillway_review import review_spillway
@@ -277,12 +315,15 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
       if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
         raise InputError("output_path must differ from input_path")
       raw = await self.session.read_file(args["input_path"])
-      checks = {"review_layered_settlement": review_layered_settlement,
+      checks = {"review_footing_stress": review_footing_stress,
+                "review_staged_consolidation": review_staged_consolidation,
+                "review_layered_settlement": review_layered_settlement,
                 "review_estimate": review_estimate, "review_spillway": review_spillway}
       report = checks[name](yaml.safe_load(raw.decode("utf-8")))
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)
       return clip(f"Wrote {size} bytes to {args['output_path']}\n"
+                  f"Checker status: {report['status']}\n"
                   "Partial review; inputs and full design require independent verification.\n" + contents)
     if name in ("review_excavation_support", "review_frontage_trees"):
       from engineering.civil.geotechnical.excavation_support import review_excavation_support

@@ -139,6 +139,182 @@ def sample_review() -> dict[str, object]:
 
 
 class FootingSettlementReviewTests(unittest.TestCase):
+    def test_stress_at_another_point_is_not_used_as_footing_stress(self) -> None:
+        data = sample_review()
+        footing = data["footings"][0]
+        footing["stress_scope"] = {
+            "kind": "point",
+            "location": "interior grid centre",
+            "evidence": "calculation sheet 2",
+            "load_basis": "design service",
+            "load_basis_evidence": "calculation sheet 2",
+        }
+        report = calculate_footing_settlement_review(data)
+        first = report["footings"][0]
+        self.assertEqual(report["status"], "incomplete")
+        self.assertIsNone(first["primary_consolidation_settlement_mm"])
+        self.assertIsNone(first["predicted_immediate_plus_primary_mm"])
+        self.assertEqual(first["immediate_settlement_mm"], 5.0)
+        self.assertEqual(first["stress_scope"]["location"], "interior grid centre")
+        self.assertTrue(any("stress" in item for item in first["missing_inputs"]))
+        self.assertEqual(
+            report["adjacent_pairs"][0]["differential_vs_limit"],
+            "not_assessed_missing_footing_inputs",
+        )
+
+    def test_scoped_footing_stress_requires_matching_footing(self) -> None:
+        data = sample_review()
+        footing = data["footings"][0]
+        footing["stress_scope"] = {
+            "kind": "footing",
+            "footing_id": "F2",
+            "evidence": "calculation sheet 2",
+            "load_basis": "design service",
+            "load_basis_evidence": "calculation sheet 2",
+        }
+        with self.assertRaisesRegex(InputError, "must match"):
+            calculate_footing_settlement_review(data)
+        footing["stress_scope"]["footing_id"] = "F1"
+        report = calculate_footing_settlement_review(data)
+        self.assertIsNotNone(report["footings"][0]["primary_consolidation_settlement_mm"])
+        self.assertEqual(report["footings"][0]["stress_scope"]["load_basis"], "design service")
+        del footing["stress_scope"]["load_basis_evidence"]
+        with self.assertRaisesRegex(InputError, "load_basis_evidence"):
+            calculate_footing_settlement_review(data)
+
+    def test_monitoring_footing_mapping_is_checked_against_supplied_schedule(self) -> None:
+        data = sample_review()
+        data["required_monitoring_mappings"] = [{
+            "point_id": "MP-1", "footing_id": "F2",
+            "evidence": "monitoring schedule, sheet 1",
+        }]
+        report = calculate_footing_settlement_review(data)
+        mapping = report["monitoring"]["points"][0]["mapping_review"]
+        self.assertEqual(report["status"], "incomplete")
+        self.assertEqual(mapping["status"], "mismatch")
+        self.assertEqual(mapping["expected_footing_id"], "F2")
+        self.assertEqual(mapping["evidence"], "monitoring schedule, sheet 1")
+        data["required_monitoring_mappings"][0]["footing_id"] = "F1"
+        report = calculate_footing_settlement_review(data)
+        self.assertEqual(report["status"], "partial")
+        self.assertEqual(
+            report["monitoring"]["points"][0]["mapping_review"]["status"],
+            "matches_supplied_mapping",
+        )
+
+    def test_missing_expected_mapping_is_not_inferred(self) -> None:
+        data = sample_review()
+        data["required_monitoring_mappings"] = []
+        report = calculate_footing_settlement_review(data)
+        self.assertEqual(report["status"], "incomplete")
+        self.assertEqual(report["monitoring"]["points"][0]["mapping_review"]["status"],
+                         "not_assessed_missing_expected_mapping")
+
+    def test_staged_load_history_is_recorded_but_not_used_for_prediction(self) -> None:
+        data = sample_review()
+        data["staged_load_history"] = {
+            "availability": "qualitative_only",
+            "evidence": "construction timeline, notes",
+        }
+        staged = calculate_footing_settlement_review(data)["staged_loading"]
+        self.assertEqual(staged["status"], "not_assessed")
+        self.assertEqual(staged["source_description"]["availability"], "qualitative_only")
+        self.assertIn("Dated quantitative load increments", staged["missing_or_unverified"])
+        data["staged_load_history"]["availability"] = "dated_quantitative"
+        self.assertEqual(
+            calculate_footing_settlement_review(data)["staged_loading"]["status"],
+            "not_assessed",
+        )
+
+    def test_monitoring_mapping_rejects_duplicate_and_unknown_ids(self) -> None:
+        data = sample_review()
+        mapping = {"point_id": "MP-1", "footing_id": "F1", "evidence": "schedule"}
+        data["required_monitoring_mappings"] = [mapping, dict(mapping)]
+        with self.assertRaisesRegex(InputError, "duplicates"):
+            calculate_footing_settlement_review(data)
+        data["required_monitoring_mappings"] = [{**mapping, "footing_id": "F3"}]
+        with self.assertRaisesRegex(InputError, "required_footing_ids"):
+            calculate_footing_settlement_review(data)
+
+    def test_negative_downward_monitoring_preserves_source_sign(self) -> None:
+        data = sample_review()
+        points = data["monitoring_points"]
+        assert isinstance(points, list)
+        readings = points[0]["readings"]
+        readings[0].update(
+            date="2026-06-12",
+            cumulative_downward_settlement_mm=13.716,
+            reported_sign_convention="negative_downward",
+            sign_convention_evidence="synthetic monitoring log header",
+            numeric_provenance={"cumulative_downward_settlement_mm": {
+                "source_file": "monitoring.xlsx", "locator": "readings, row 1",
+                "reported_value": -0.54, "reported_unit": "in",
+                "used_value": 13.716, "used_unit": "mm",
+                "conversion": "negative downward inches multiplied by -25.4",
+            }},
+        )
+        readings[1].update(
+            date="2026-06-26",
+            cumulative_downward_settlement_mm=15.494,
+            reported_sign_convention="negative_downward",
+            sign_convention_evidence="synthetic monitoring log header",
+            numeric_provenance={"cumulative_downward_settlement_mm": {
+                "source_file": "monitoring.xlsx", "locator": "readings, row 2",
+                "reported_value": -0.61, "reported_unit": "in",
+                "used_value": 15.494, "used_unit": "mm",
+                "conversion": "negative downward inches multiplied by -25.4",
+            }},
+        )
+        point = calculate_footing_settlement_review(data)["monitoring"]["points"][0]
+        self.assertAlmostEqual(point["interval_rates"][0]["rate_mm_per_day"], 0.127)
+        self.assertEqual(
+            point["latest_reading"]["numeric_provenance"]
+            ["cumulative_downward_settlement_mm"]["reported_value"], -0.61
+        )
+        self.assertEqual(
+            point["latest_reading"]["reported_sign_convention"], "negative_downward"
+        )
+        self.assertEqual(
+            point["latest_reading"]["sign_convention_evidence"],
+            "synthetic monitoring log header",
+        )
+
+    def test_monitoring_sign_conversion_requires_correct_evidence_and_direction(self) -> None:
+        data = sample_review()
+        points = data["monitoring_points"]
+        assert isinstance(points, list)
+        reading = points[0]["readings"][1]
+        reading["reported_sign_convention"] = "negative_downward"
+        with self.assertRaisesRegex(InputError, "sign_convention_evidence"):
+            calculate_footing_settlement_review(data)
+        reading["sign_convention_evidence"] = "monitoring header"
+        with self.assertRaisesRegex(InputError, "non-positive"):
+            calculate_footing_settlement_review(data)
+        reading["numeric_provenance"]["cumulative_downward_settlement_mm"]["reported_value"] = -2
+        with self.assertRaisesRegex(InputError, "conversion must describe"):
+            calculate_footing_settlement_review(data)
+        reading["numeric_provenance"]["cumulative_downward_settlement_mm"]["conversion"] = "reverse sign"
+        self.assertEqual(calculate_footing_settlement_review(data)["status"], "partial")
+        reading["numeric_provenance"]["cumulative_downward_settlement_mm"]["reported_value"] = -3
+        with self.assertRaisesRegex(InputError, "does not convert"):
+            calculate_footing_settlement_review(data)
+
+    def test_negative_downward_baseline_zero_preserves_sign_evidence(self) -> None:
+        data = sample_review()
+        points = data["monitoring_points"]
+        assert isinstance(points, list)
+        reading = points[0]["readings"][0]
+        reading["reported_sign_convention"] = "negative_downward"
+        reading["sign_convention_evidence"] = "monitoring header"
+        reading["numeric_provenance"]["cumulative_downward_settlement_mm"][
+            "conversion"
+        ] = "reverse sign"
+        point = calculate_footing_settlement_review(data)["monitoring"]["points"][0]
+        self.assertEqual(point["first_reading"]["cumulative_downward_settlement_mm"], 0)
+        self.assertEqual(
+            point["first_reading"]["reported_sign_convention"], "negative_downward"
+        )
+
     def test_selected_monitoring_points_are_compared_on_requested_date(self) -> None:
         data = sample_review()
         points = data["monitoring_points"]

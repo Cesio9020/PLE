@@ -15,6 +15,7 @@ from engineering.common.validation import (
     mapping as _mapping,
     number as _number,
     sequence as _sequence,
+    signed_number as _signed_number,
     text as _text,
 )
 
@@ -107,6 +108,7 @@ def _numeric_provenance(
     expected_unit: str,
     *,
     allow_zero: bool = False,
+    invert_reported_sign: bool = False,
 ) -> dict[str, Any]:
     data = _mapping(value, label)
     keys = {
@@ -121,9 +123,19 @@ def _numeric_provenance(
     _check_keys(data, keys, keys, label)
     source_file = _text(data["source_file"], f"{label}.source_file")
     locator = _text(data["locator"], f"{label}.locator")
-    reported_value = _number(
-        data["reported_value"], f"{label}.reported_value", allow_zero=allow_zero
-    )
+    if invert_reported_sign:
+        reported_value = _signed_number(
+            data["reported_value"], f"{label}.reported_value"
+        )
+        if reported_value > 0:
+            raise InputError(
+                f"{label}.reported_value must be non-positive for "
+                "negative-downward readings"
+            )
+    else:
+        reported_value = _number(
+            data["reported_value"], f"{label}.reported_value", allow_zero=allow_zero
+        )
     reported_unit = _text(data["reported_unit"], f"{label}.reported_unit")
     used_value = _number(
         data["used_value"], f"{label}.used_value", allow_zero=allow_zero
@@ -153,7 +165,7 @@ def _numeric_provenance(
         rel_tol=1e-12,
         abs_tol=1e-12,
     )
-    if unchanged_units:
+    if unchanged_units and not invert_reported_sign:
         if not math.isclose(
             reported_value, used_value, rel_tol=1e-9, abs_tol=1e-9
         ):
@@ -168,19 +180,25 @@ def _numeric_provenance(
     else:
         if conversion.lower() == "none":
             raise InputError(
-                f"{label}.conversion must describe the unit conversion"
+                f"{label}.conversion must describe the unit or sign conversion"
             )
         converted_value = (
-            reported_value
+            (-reported_value if invert_reported_sign else reported_value)
             * reported_factor
             / CANONICAL_UNIT_FACTORS[expected_unit]
         )
         if not math.isfinite(converted_value) or not math.isclose(
-            converted_value, used_value, rel_tol=1e-3, abs_tol=1e-6
+            converted_value,
+            used_value,
+            rel_tol=1e-9 if unchanged_units else 1e-3,
+            abs_tol=1e-9 if unchanged_units else 1e-6,
         ):
             raise InputError(
                 f"{label}.reported_value does not convert to used_value "
-                f"within 0.1% in {expected_unit}"
+                + (
+                    f"in {expected_unit}" if unchanged_units
+                    else f"within 0.1% in {expected_unit}"
+                )
             )
 
     return {
@@ -201,6 +219,7 @@ def _numeric_provenance_map(
     expected_units: Mapping[str, str],
     *,
     allow_zero_fields: frozenset[str] = frozenset(),
+    invert_reported_sign_fields: frozenset[str] = frozenset(),
 ) -> dict[str, dict[str, Any]]:
     data = _mapping(value, label)
     fields = set(expected_values)
@@ -212,6 +231,7 @@ def _numeric_provenance_map(
             expected_values[field],
             expected_units[field],
             allow_zero=field in allow_zero_fields,
+            invert_reported_sign=field in invert_reported_sign_fields,
         )
         for field in expected_values
     }
@@ -488,6 +508,8 @@ def calculate_footing_settlement_review(data: object) -> dict[str, Any]:
         "angular_distortion_limit",
         "angular_distortion_limit_evidence",
         "monitoring_comparisons",
+        "required_monitoring_mappings",
+        "staged_load_history",
     }
     _check_keys(values, required, required | optional, "input")
 
@@ -548,6 +570,41 @@ def calculate_footing_settlement_review(data: object) -> dict[str, Any]:
     if len(set(required_monitor_ids)) != len(required_monitor_ids):
         raise InputError("required_monitoring_point_ids contains duplicate IDs")
     required_monitor_id_set = set(required_monitor_ids)
+    expected_mappings: dict[str, dict[str, str]] | None = None
+    if "required_monitoring_mappings" in values:
+        expected_mappings = {}
+        for index, raw in enumerate(_sequence(
+            values["required_monitoring_mappings"], "required_monitoring_mappings"
+        )):
+            label = f"required_monitoring_mappings[{index}]"
+            item = _mapping(raw, label)
+            keys = {"point_id", "footing_id", "evidence"}
+            _check_keys(item, keys, keys, label)
+            point_id = _text(item["point_id"], f"{label}.point_id")
+            footing_id = _text(item["footing_id"], f"{label}.footing_id")
+            if point_id not in required_monitor_id_set:
+                raise InputError(f"{label}.point_id is not in required_monitoring_point_ids")
+            if footing_id not in required_id_set:
+                raise InputError(f"{label}.footing_id is not in required_footing_ids")
+            if point_id in expected_mappings:
+                raise InputError(f"{label} duplicates a monitoring point mapping")
+            expected_mappings[point_id] = {
+                "footing_id": footing_id,
+                "evidence": _text(item["evidence"], f"{label}.evidence"),
+            }
+
+    staged_load_history: dict[str, str] | None = None
+    if "staged_load_history" in values:
+        history = _mapping(values["staged_load_history"], "staged_load_history")
+        history_keys = {"availability", "evidence"}
+        _check_keys(history, history_keys, history_keys, "staged_load_history")
+        availability = _text(history["availability"], "staged_load_history.availability")
+        if availability not in {"qualitative_only", "dated_quantitative", "unknown"}:
+            raise InputError("staged_load_history.availability is unsupported")
+        staged_load_history = {
+            "availability": availability,
+            "evidence": _text(history["evidence"], "staged_load_history.evidence"),
+        }
 
     total_limit = _number(
         values["total_settlement_limit_mm"], "total_settlement_limit_mm"
@@ -600,6 +657,7 @@ def calculate_footing_settlement_review(data: object) -> dict[str, Any]:
 
     raw_footings = _sequence(values["footings"], "footings")
     footing_inputs: dict[str, Mapping[str, object]] = {}
+    footing_scopes: dict[str, dict[str, str]] = {}
     allowed_footing_keys = {
         "id",
         "evidence",
@@ -607,6 +665,7 @@ def calculate_footing_settlement_review(data: object) -> dict[str, Any]:
         "immediate_settlement_mm",
         "immediate_settlement_evidence",
         "numeric_provenance",
+        "stress_scope",
     }
     for index, raw in enumerate(raw_footings):
         label = f"footings[{index}]"
@@ -625,9 +684,37 @@ def calculate_footing_settlement_review(data: object) -> dict[str, Any]:
         if footing_id in footing_inputs:
             raise InputError(f"duplicate footing input for {footing_id!r}")
         _text(footing["evidence"], f"{label}.evidence")
+        if "stress_scope" in footing:
+            scope_label = f"{label}.stress_scope"
+            scope = _mapping(footing["stress_scope"], scope_label)
+            common = {"kind", "evidence", "load_basis", "load_basis_evidence"}
+            _check_keys(scope, common, common | {"footing_id", "location"}, scope_label)
+            kind = _text(scope["kind"], f"{scope_label}.kind")
+            if kind not in {"footing", "point"}:
+                raise InputError(f"{scope_label}.kind must be 'footing' or 'point'")
+            specific = "footing_id" if kind == "footing" else "location"
+            _check_keys(scope, common | {specific}, common | {specific}, scope_label)
+            scope_value = _text(scope[specific], f"{scope_label}.{specific}")
+            if kind == "footing" and scope_value != footing_id:
+                raise InputError(f"{scope_label}.footing_id must match {footing_id!r}")
+            footing_scopes[footing_id] = {
+                "kind": kind,
+                specific: scope_value,
+                "evidence": _text(scope["evidence"], f"{scope_label}.evidence"),
+                "load_basis": _text(scope["load_basis"], f"{scope_label}.load_basis"),
+                "load_basis_evidence": _text(
+                    scope["load_basis_evidence"], f"{scope_label}.load_basis_evidence"
+                ),
+            }
         footing_inputs[footing_id] = footing
 
     missing_inputs: list[str] = []
+    if expected_mappings is not None:
+        for point_id in required_monitor_ids:
+            if point_id not in expected_mappings:
+                missing_inputs.append(
+                    f"{point_id}: expected monitoring-to-footing mapping is not supplied"
+                )
     footing_results: dict[str, dict[str, Any]] = {}
     for footing_id in required_ids:
         footing = footing_inputs.get(footing_id)
@@ -651,7 +738,7 @@ def calculate_footing_settlement_review(data: object) -> dict[str, Any]:
                 if not layers:
                     missing.append("verified clay-layer inputs and stress increases")
                 else:
-                    primary_report = calculate_primary_consolidation(
+                    candidate_report = calculate_primary_consolidation(
                         {
                             "settlement_limit_mm": total_limit,
                             "settlement_limit_evidence": total_limit_evidence,
@@ -663,9 +750,15 @@ def calculate_footing_settlement_review(data: object) -> dict[str, Any]:
                             "layers": layers,
                         }
                     )
-                    primary_mm = primary_report[
-                        "primary_consolidation_settlement_mm"
-                    ]
+                    if footing_scopes.get(footing_id, {}).get("kind") == "point":
+                        missing.append(
+                            "stress increase is scoped to a separate point, not verified for this footing"
+                        )
+                    else:
+                        primary_report = candidate_report
+                        primary_mm = primary_report[
+                            "primary_consolidation_settlement_mm"
+                        ]
 
             if (
                 "immediate_settlement_mm" not in footing
@@ -708,6 +801,7 @@ def calculate_footing_settlement_review(data: object) -> dict[str, Any]:
             "evidence": evidence or None,
             "immediate_settlement_mm": immediate_mm,
             "immediate_settlement_evidence": immediate_evidence,
+            "stress_scope": footing_scopes.get(footing_id),
             "numeric_provenance": immediate_provenance,
             "primary_consolidation_settlement_mm": primary_mm,
             "predicted_immediate_plus_primary_mm": predicted_total_mm,
@@ -844,8 +938,31 @@ def calculate_footing_settlement_review(data: object) -> dict[str, Any]:
                 f"{label}.footing_id is not in required_footing_ids"
             )
         point_evidence = _text(point["evidence"], f"{label}.evidence")
+        mapping_review: dict[str, str | None] | None = None
+        if expected_mappings is not None:
+            expected = expected_mappings.get(point_id)
+            if expected is None:
+                mapping_review = {
+                    "status": "not_assessed_missing_expected_mapping",
+                    "expected_footing_id": None,
+                    "evidence": None,
+                }
+            else:
+                matches = footing_id == expected["footing_id"]
+                mapping_review = {
+                    "status": "matches_supplied_mapping" if matches else "mismatch",
+                    "expected_footing_id": expected["footing_id"],
+                    "evidence": expected["evidence"],
+                }
+                if not matches:
+                    missing_inputs.append(
+                        f"{point_id}: supplied footing {footing_id} differs from "
+                        f"expected footing {expected['footing_id']}"
+                    )
         raw_readings = _sequence(point["readings"], f"{label}.readings")
-        readings: list[tuple[date, float, dict[str, dict[str, Any]]]] = []
+        readings: list[
+            tuple[date, float, dict[str, dict[str, Any]], dict[str, str]]
+        ] = []
         for reading_index, raw_reading in enumerate(raw_readings):
             reading_label = f"{label}.readings[{reading_index}]"
             reading = _mapping(raw_reading, reading_label)
@@ -854,7 +971,31 @@ def calculate_footing_settlement_review(data: object) -> dict[str, Any]:
                 "cumulative_downward_settlement_mm",
                 "numeric_provenance",
             }
-            _check_keys(reading, reading_keys, reading_keys, reading_label)
+            sign_keys = {"reported_sign_convention", "sign_convention_evidence"}
+            _check_keys(reading, reading_keys, reading_keys | sign_keys, reading_label)
+            supplied_sign_keys = sign_keys & reading.keys()
+            if supplied_sign_keys and supplied_sign_keys != sign_keys:
+                raise InputError(
+                    f"{reading_label} requires reported_sign_convention and "
+                    "sign_convention_evidence"
+                )
+            sign_info: dict[str, str] = {}
+            if supplied_sign_keys:
+                convention = _text(
+                    reading["reported_sign_convention"],
+                    f"{reading_label}.reported_sign_convention",
+                )
+                if convention not in {"positive_downward", "negative_downward"}:
+                    raise InputError(
+                        f"{reading_label}.reported_sign_convention is unsupported"
+                    )
+                sign_info = {
+                    "reported_sign_convention": convention,
+                    "sign_convention_evidence": _text(
+                        reading["sign_convention_evidence"],
+                        f"{reading_label}.sign_convention_evidence",
+                    ),
+                }
             date_text = _text(reading["date"], f"{reading_label}.date")
             try:
                 reading_date = date.fromisoformat(date_text)
@@ -879,17 +1020,22 @@ def calculate_footing_settlement_review(data: object) -> dict[str, Any]:
                 allow_zero_fields=frozenset(
                     {"cumulative_downward_settlement_mm"}
                 ),
+                invert_reported_sign_fields=(
+                    frozenset({"cumulative_downward_settlement_mm"})
+                    if sign_info.get("reported_sign_convention") == "negative_downward"
+                    else frozenset()
+                ),
             )
             if readings and reading_date <= readings[-1][0]:
                 raise InputError(
                     f"{label}.readings must be in strictly increasing date order"
                 )
             readings.append(
-                (reading_date, settlement_mm, reading_provenance)
+                (reading_date, settlement_mm, reading_provenance, sign_info)
             )
 
         intervals = []
-        for (start_date, start_mm, _), (end_date, end_mm, _) in zip(
+        for (start_date, start_mm, _, _), (end_date, end_mm, _, _) in zip(
             readings, readings[1:]
         ):
             elapsed_days = (end_date - start_date).days
@@ -912,6 +1058,7 @@ def calculate_footing_settlement_review(data: object) -> dict[str, Any]:
                 "id": point_id,
                 "footing_id": footing_id,
                 "evidence": point_evidence,
+                "mapping_review": mapping_review,
                 "status": (
                     "summarized"
                     if len(readings) >= 2
@@ -922,14 +1069,16 @@ def calculate_footing_settlement_review(data: object) -> dict[str, Any]:
                         "date": reading_date.isoformat(),
                         "cumulative_downward_settlement_mm": settlement_mm,
                         "numeric_provenance": provenance,
+                        **sign_info,
                     }
-                    for reading_date, settlement_mm, provenance in readings
+                    for reading_date, settlement_mm, provenance, sign_info in readings
                 ],
                 "first_reading": (
                     {
                         "date": readings[0][0].isoformat(),
                         "cumulative_downward_settlement_mm": readings[0][1],
                         "numeric_provenance": readings[0][2],
+                        **readings[0][3],
                     }
                     if readings
                     else None
@@ -939,6 +1088,7 @@ def calculate_footing_settlement_review(data: object) -> dict[str, Any]:
                         "date": readings[-1][0].isoformat(),
                         "cumulative_downward_settlement_mm": readings[-1][1],
                         "numeric_provenance": readings[-1][2],
+                        **readings[-1][3],
                     }
                     if readings
                     else None
@@ -1096,10 +1246,22 @@ def calculate_footing_settlement_review(data: object) -> dict[str, Any]:
                 "The cited point relationship and common baseline are not verified."
             ),
         },
+        "staged_loading": {
+            "source_description": staged_load_history,
+            "status": "not_assessed",
+            "missing_or_unverified": (
+                "Dated quantitative load increments have not been supplied to this tool."
+            ),
+            "interpretation": (
+                "Availability and cited evidence are caller declarations, not independently "
+                "verified. This tool does not calculate staged or time-dependent settlement."
+            ),
+        },
         "missing_inputs": missing_inputs,
         "not_assessed": [
             "Secondary compression",
             "Consolidation time and remaining settlement",
+            "Dated staged loads and time-dependent settlement",
             "Foundation-induced stress distribution",
             "Completeness or independent verification of cited source records",
             "Overall foundation adequacy",

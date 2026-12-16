@@ -197,6 +197,12 @@ counts and a sourced ratio, not actual tree placement, irrigation or code compli
 - review_layered_settlement screens rectangular footings using supplied 2:1 layered elastic inputs; it is not \
 a complete foundation design. review_estimate reconciles caller-transcribed quantities and prices, not missing \
 plan items. review_spillway screens supplied freeboard and weir arithmetic, not routed floods or downstream safety.
+- review_footing_stress superposes explicitly supplied net footing pressures at selected points using a homogeneous \
+elastic half-space. Verify geometry, common base elevation, load basis and omitted loads; different drawing revisions \
+can conflict. Missing declared footings make totals inconclusive, and calculated totals are not independently verified. \
+review_staged_consolidation is conditional on a complete cited history of dated stress and ultimate-settlement increments \
+and a justified constant-cv, linear 1-D model. Never invent actual loads or use its linear superposition as a general \
+nonlinear consolidation solution; incomplete histories produce no timing estimate.
 - For layered-clay settlement, use check_clay_settlement only for the 1-D primary consolidation component, and only \
 when the task fits its documented scope. Supply verified per-layer effective stress increases and cite their project \
 evidence in the YAML. Select and cite the compression method required by the project basis; never choose one silently. \
@@ -208,6 +214,12 @@ A result below a limit is not overall settlement compliance; the tool does not c
 settlement, secondary compression, or consolidation rate.
 - For multiple footing comparisons, use check_footing_settlement_review only when the footing schedule, immediate \
 settlements, per-footing stress increases, adjacent pairs and spacings, and criteria are supported by project evidence. \
+Supply each footing's stress_scope and load basis; a combined stress at another point is not automatically applicable \
+under every footing. Reconcile monitoring-to-footing mappings against their cited schedule and distinguish design \
+service loads from actual dated construction loads. A qualitative construction timeline is not a quantitative staged \
+load history; do not predict settlement timing from it. \
+Preserve signed monitoring source readings and cite their sign convention; negative-downward sources require explicit \
+sign reversal and any unit conversion, rather than rewriting the reported value. \
 Combine immediate and primary values only when the records show they are distinct components on compatible footing and \
 load bases. Provide expected adjacent pairs and monitoring point IDs from their cited schedules so it can flag missing \
 or unexpected entries. Populate numeric_provenance for criteria, immediate-settlement values, pair spacings, monitoring \
