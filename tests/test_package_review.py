@@ -47,6 +47,43 @@ def archive(files):
 
 
 class PackageReviewTests(unittest.TestCase):
+    def test_json_contract_detects_missing_or_wrong_type_fields(self):
+        config = {
+            "archive_path": "package.zip", "evidence": "synthetic owner JSON contract",
+            "files": [{"name": "plan.json", "format": "json", "required_fields": {
+                "pads_improved": "array", "rig_assignments": "object",
+                "modulus_tests": "object", "pads": "object", "rigs_mobilised": "integer",
+            }}],
+        }
+        wrong = {"improved_pads": {}, "rigs_mobilised": True}
+        report = review_package(config, archive({"plan.json": json.dumps(wrong).encode()}))
+        self.assertEqual(report["comparison"], "issues_found")
+        for field in ("pads_improved", "rig_assignments", "modulus_tests", "pads"):
+            self.assertTrue(any(field in issue and "missing" in issue for issue in report["issues"]))
+        self.assertTrue(any("rigs_mobilised" in issue and "integer" in issue for issue in report["issues"]))
+        valid = {"pads_improved": ["P1"], "rig_assignments": {"R1": ["P1"]},
+                 "modulus_tests": {"P1": 1}, "pads": {"P1": {}}, "rigs_mobilised": 1}
+        report = review_package(config, archive({"plan.json": json.dumps(valid).encode()}))
+        self.assertEqual(report["comparison"], "structure_matches")
+
+    def test_json_contract_rejects_malformed_duplicate_and_nonfinite_data(self):
+        config = {"archive_path": "package.zip", "evidence": "synthetic contract",
+                  "files": [{"name": "data.json", "format": "json",
+                             "required_fields": {"value": "number"}}]}
+        for payload in (b'{"value":', b'{"value": 1, "value": 2}', b'{"value": NaN}', b'{"value": 1e999}',
+                        b'{"value": true}', b'["value"]', b'\xff'):
+            with self.subTest(payload=payload):
+                report = review_package(config, archive({"data.json": payload}))
+                self.assertEqual(report["comparison"], "issues_found")
+                self.assertTrue(report["issues"])
+
+    def test_json_contract_rejects_invalid_specs(self):
+        config = {"archive_path": "package.zip", "evidence": "synthetic contract",
+                  "files": [{"name": "data.json", "format": "json",
+                             "required_fields": {"value": "invalid"}}]}
+        with self.assertRaisesRegex(InputError, "unsupported JSON type"):
+            review_package(config, archive({"data.json": b'{"value": 1}'}))
+
     def test_valid_package_and_missing_or_extra_files(self):
         config, files = example()
         report = review_package(config, archive(files))
@@ -107,6 +144,9 @@ class PackageReviewTests(unittest.TestCase):
 
     def test_harness_dispatch_reports_issues_and_protects_archive(self):
         config, files = example()
+        config["files"].append({"name": "plan.json", "format": "json",
+                                "required_fields": {"rig_assignments": "object"}})
+        files["plan.json"] = b'{"improved_pads": {}}'
 
         class FakeSession:
             workdir = "/project"
@@ -129,7 +169,9 @@ class PackageReviewTests(unittest.TestCase):
         message = asyncio.run(Agent(session).run_tool(
             "review_submission_package", {"input_path": "input", "output_path": "report.json"}))
         self.assertIn("issues_found", message)
-        self.assertIn("plan.dxf", json.loads(session.writes["report.json"])["issues"][0])
+        issues = json.loads(session.writes["report.json"])["issues"]
+        self.assertTrue(any("plan.dxf" in issue for issue in issues))
+        self.assertTrue(any("rig_assignments" in issue and "missing" in issue for issue in issues))
         session.writes.clear()
         message = asyncio.run(Agent(session).run_tool(
             "review_submission_package", {"input_path": "input", "output_path": "/project/package.zip"}))

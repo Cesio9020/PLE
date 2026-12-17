@@ -855,6 +855,46 @@ equilibrium nor a small residual verifies physical applicability. The tool
 does not derive input properties or cases, provide detailed opening framing,
 evaluate capacities or classification, or establish compliance.
 
+## Selected roof-member force review
+
+`review_roof_member_forces` compares bar forces from a
+`solve_roof_shear_model` JSON report against supplied member and splice
+capacities. Invoke with `input_path` and `output_path`; the output cannot
+overwrite the YAML input or model report. Example values are synthetic:
+
+```yaml
+evidence: Cite the selection and design basis
+model_path: /filesystem/roof-model.json
+groups:
+  - id: selected-collector
+    bar_ids: [bottom, top]
+    force_mode: tension
+    member_capacity_kip: 100
+    splice_capacity_kip: 60
+    capacity_evidence: Cite applicable member and splice capacities
+    case_factors:
+      - {case_name: synthetic-x, factor: 2, evidence: Cite the selected case factor}
+```
+
+List each selected case and its positive factor explicitly, including cases
+whose factor is 1. Positive bar force is tension; `compression` compares
+negative forces by magnitude, and `absolute` compares both signs. The caller
+must choose capacities appropriate to the force direction, limit state,
+connections, and design basis. For `absolute`, both capacities must be valid
+for either sign; otherwise use separate tension and compression groups.
+Selected bars and cases must exist; missing or duplicate selections are errors.
+
+The report provides the maximum selected demand per case, its governing bars,
+and separate member and splice arithmetic comparisons. If a selected case has
+a load-path warning, unsupported loaded degrees of freedom, more than 2%
+regularization reaction, or a reported opening conflict, the comparison is
+inconclusive even if the arithmetic is below both limits. An opening status
+of `not_checked` means opening geometry was not screened. A numerical
+comparison is not model validation: independently check the source report,
+opening geometry and framing, model stability and sensitivity, selected members,
+load combinations, factors, capacities, and connections. This partial review
+does not determine code compliance.
+
 ## Single-face roof snow drift
 
 `calculate_roof_snow_drift` screens one explicitly selected face using the

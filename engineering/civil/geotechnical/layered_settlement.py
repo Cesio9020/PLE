@@ -16,6 +16,51 @@ class _LayerResult(TypedDict):
     integrated_settlement_in: float | None
 
 
+def _review_piers(value: object, label: str, width: float, length: float,
+                  load: float, depth: float) -> dict[str, Any]:
+    item = mapping(value, label)
+    fields = {"pier_count", "pier_diameter_in", "treatment_depth_ft", "stress_concentration_ratio",
+              "stiffness_pci", "minimum_area_ratio", "maximum_pier_stress_psf", "evidence"}
+    check_keys(item, fields, fields, label)
+    count = item["pier_count"]
+    if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= 100000:
+        raise InputError(f"{label}.pier_count must be an integer from 1 to 100000")
+    diameter = number(item["pier_diameter_in"], f"{label}.pier_diameter_in")
+    treatment = number(item["treatment_depth_ft"], f"{label}.treatment_depth_ft")
+    if treatment > depth:
+        raise InputError(f"{label}.treatment_depth_ft must not exceed the integration depth")
+    stress_ratio = number(item["stress_concentration_ratio"], f"{label}.stress_concentration_ratio")
+    stiffness = number(item["stiffness_pci"], f"{label}.stiffness_pci")
+    minimum_ratio = number(item["minimum_area_ratio"], f"{label}.minimum_area_ratio", allow_zero=True)
+    maximum_stress = number(item["maximum_pier_stress_psf"], f"{label}.maximum_pier_stress_psf")
+    evidence = text(item["evidence"], f"{label}.evidence")
+    if minimum_ratio > 1:
+        raise InputError(f"{label}.minimum_area_ratio must not exceed 1")
+    footing_area = width * length
+    pier_area = count * math.pi * (diameter / 24) * (diameter / 24)
+    if (not math.isfinite(footing_area) or footing_area <= 0 or
+            not math.isfinite(pier_area) or pier_area <= 0 or pier_area > footing_area):
+        raise InputError(f"{label}: pier and footing areas must be finite, positive and physically bounded")
+    ratio = pier_area / footing_area
+    divisor = ratio + (1 - ratio) / stress_ratio
+    if not math.isfinite(divisor) or divisor <= 0:
+        raise InputError(f"{label}: stress distribution must be finite")
+    stress = (load / footing_area) / divisor * 1000
+    upper = stress / 144 / stiffness
+    if not math.isfinite(stress) or not math.isfinite(upper):
+        raise InputError(f"{label}: pier stress and upper settlement must be finite")
+    return {
+        "evidence": evidence, "pier_count": count, "pier_diameter_in": diameter,
+        "treatment_depth_ft": treatment, "stress_concentration_ratio": stress_ratio,
+        "stiffness_pci": stiffness, "area_replacement_ratio": ratio,
+        "minimum_area_ratio": minimum_ratio, "maximum_pier_stress_psf": maximum_stress,
+        "top_of_pier_stress_psf": stress, "upper_zone_settlement_in": upper,
+        "lower_zone_settlement_in": None,
+        "area_comparison": "meets_supplied_minimum" if ratio >= minimum_ratio else "below_supplied_minimum",
+        "stress_comparison": "meets_supplied_maximum" if stress <= maximum_stress else "exceeds_supplied_maximum",
+    }
+
+
 def review_layered_settlement(data: object) -> dict[str, Any]:
     data = mapping(data, "input")
     keys = {"basis_evidence", "minimum_depth_ft", "width_depth_factor", "step_ft",
@@ -36,7 +81,7 @@ def review_layered_settlement(data: object) -> dict[str, Any]:
         label = f"footings[{i}]"
         item = mapping(raw, label)
         fields = {"id", "width_ft", "length_ft", "net_service_load_kip", "evidence", "layers"}
-        check_keys(item, fields, fields, label)
+        check_keys(item, fields, fields | {"improvement"}, label)
         ident = text(item["id"], f"{label}.id")
         if ident.casefold() in seen:
             raise InputError(f"{label}.id must be unique")
@@ -50,6 +95,8 @@ def review_layered_settlement(data: object) -> dict[str, Any]:
         depth = max(min_depth, factor * width)
         if not math.isfinite(depth) or depth / step > 10000:
             raise InputError(f"{label}: integration exceeds supported depth or step count")
+        improvement = (_review_piers(item["improvement"], f"{label}.improvement",
+                                     width, length, load, depth) if "improvement" in item else None)
         layers = sequence(item["layers"], f"{label}.layers")
         if len(layers) > 100:
             raise InputError(f"{label}.layers may contain at most 100 entries")
@@ -78,22 +125,33 @@ def review_layered_settlement(data: object) -> dict[str, Any]:
                 end = min((n + 1) * step, depth)
                 if end <= start:
                     raise InputError(f"{label}: integration step is too small")
-                mid = start + (end - start) / 2
-                while layer_index < len(layer_results) and mid >= layer_results[layer_index]["bottom_depth_ft"]:
-                    layer_index += 1
-                if layer_index == len(layer_results):
-                    raise InputError(f"{label}: integration midpoint is outside the profile")
-                selected = layer_results[layer_index]
-                area = (width + mid) * (length + mid)
-                if not math.isfinite(area) or area <= 0:
-                    raise InputError(f"{label}: loaded area must be finite and positive")
-                increment = load / area / selected["modulus_ksf"] * (end - start) * 12
-                if not math.isfinite(increment):
-                    raise InputError(f"{label}: settlement calculation must be finite")
-                settlement += increment
-                layer_totals[layer_index] += increment
+                if improvement is not None:
+                    start = max(start, improvement["treatment_depth_ft"])
+                    if start >= end:
+                        continue
+                while start < end:
+                    while (layer_index < len(layer_results) and
+                           start >= layer_results[layer_index]["bottom_depth_ft"]):
+                        layer_index += 1
+                    if layer_index == len(layer_results):
+                        raise InputError(f"{label}: integration interval is outside the profile")
+                    selected = layer_results[layer_index]
+                    segment_end = min(end, selected["bottom_depth_ft"])
+                    mid = start + (segment_end - start) / 2
+                    area = (width + mid) * (length + mid)
+                    if not math.isfinite(area) or area <= 0:
+                        raise InputError(f"{label}: loaded area must be finite and positive")
+                    increment = load / area / selected["modulus_ksf"] * (segment_end - start) * 12
+                    if not math.isfinite(increment):
+                        raise InputError(f"{label}: settlement calculation must be finite")
+                    settlement += increment
+                    layer_totals[layer_index] += increment
+                    start = segment_end
             for layer, total in zip(layer_results, layer_totals):
                 layer["integrated_settlement_in"] = total
+            if improvement is not None:
+                improvement["lower_zone_settlement_in"] = settlement
+                settlement += improvement["upper_zone_settlement_in"]
         else:
             for layer in layer_results:
                 layer["integrated_settlement_in"] = None
@@ -106,6 +164,8 @@ def review_layered_settlement(data: object) -> dict[str, Any]:
             "comparison": ("inconclusive_insufficient_profile" if not complete else
                            "meets_supplied_limit" if settlement <= limit else "exceeds_supplied_limit"),
         }
+        if improvement is not None:
+            results[ident]["improvement"] = improvement
     pairs = sequence(data["pairs"], "pairs")
     if len(pairs) > 500:
         raise InputError("pairs may contain at most 500 entries")
@@ -141,8 +201,10 @@ def review_layered_settlement(data: object) -> dict[str, Any]:
         "status": "partial", "basis_evidence": evidence, "minimum_depth_ft": min_depth,
         "width_depth_factor": factor, "step_ft": step, "settlement_limit_in": limit,
         "angular_distortion_limit": angular_limit, "footings": list(results.values()), "pairs": pair_results,
-        "limitations": "Elastic 2:1 stress spreading and midpoint integration only. Supplied net loads, "
-        "soil modulus, layer profiles, depths, adjacent pairs and applicability are not verified. "
-        "Does not check bearing capacity, groundwater, consolidation, pier treatment, structural design, "
-        "other movements, cost or completeness. Not a foundation design or approval.",
+        "limitations": "Elastic 2:1 stress spreading and midpoint integration only. Pier upper-zone settlement "
+        "uses the supplied stress ratio and stiffness; lower-zone integration stops at the supplied depth. "
+        "Pier area assumes all supplied piers lie wholly within the footprint without overlap. Supplied net loads, "
+        "soil modulus, layer profiles, pier geometry, criteria, adjacent pairs and applicability are not verified. "
+        "Does not check pier layout, spacing, treatment depth criteria, bearing capacity, groundwater, "
+        "consolidation, structural design, other movements, cost or completeness. Not a foundation design or approval.",
     }

@@ -750,7 +750,10 @@ def calculate_footing_settlement_review(data: object) -> dict[str, Any]:
                             "layers": layers,
                         }
                     )
-                    if footing_scopes.get(footing_id, {}).get("kind") == "point":
+                    scope = footing_scopes.get(footing_id)
+                    if scope is None:
+                        missing.append("stress scope is not supplied")
+                    elif scope["kind"] == "point":
                         missing.append(
                             "stress increase is scoped to a separate point, not verified for this footing"
                         )

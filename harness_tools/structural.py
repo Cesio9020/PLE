@@ -25,6 +25,15 @@ TOOLS = [
         output_path={"type": "string", "description": "Path for partial JSON response."},
     ),
     tool(
+        "review_roof_member_forces",
+        "Compare selected roof-model bar forces with caller-supplied member and splice capacities "
+        "using explicit per-case factors. Flags model load-path or opening warnings; "
+        "not a complete design. See engineering/structural/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to member-review YAML with model_path."},
+        output_path={"type": "string", "description": "Path for partial JSON report."},
+    ),
+    tool(
         "screen_roof_deck",
         "Compare NORDECK B-36 candidates under supplied uniform gravity and uplift, and optional "
         "candidate-specific shear demands. Partial only; see engineering/structural/README.md.",
@@ -303,6 +312,22 @@ TOOLS = [
 ]
 
 async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..., str]) -> str:
+    if name == "review_roof_member_forces":
+      from engineering.structural.diaphragms.roof_member_review import review_roof_member_forces
+
+      output = posixpath.normpath(self.path(args["output_path"]))
+      if output == posixpath.normpath(self.path(args["input_path"])):
+        raise InputError("output_path must differ from input_path")
+      raw = await self.session.read_file(args["input_path"])
+      data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
+      model_path = text(data.get("model_path"), "model_path")
+      if output == posixpath.normpath(self.path(model_path)):
+        raise InputError("output_path must differ from model_path")
+      model = json.loads((await self.session.read_file(model_path)).decode("utf-8"))
+      report = review_roof_member_forces(data, model)
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(f"Wrote {size} bytes to {args['output_path']}\nChecker status: partial\n{contents}")
     if name == "solve_roof_shear_model":
       from engineering.structural.diaphragms.roof_shear_model import solve_roof_shear_model
 

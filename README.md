@@ -79,6 +79,19 @@ discipline folders remain planned.
 Harness tool names are unchanged by the capability grouping. Direct Python
 imports must use the new module paths.
 
+`view_image` sends a PNG or JPEG from the task container to the configured
+multimodal model, either as an overview or a selected source-pixel crop
+`[left, top, right, bottom]`. The model can inspect at most four images per
+tool-call turn. Optional `zoom` 2 to 4 enlarges an explicitly selected crop;
+its output must fit within 1800 pixels per side. Resampling cannot recover
+missing detail. Images are otherwise resized to at most 1800 pixels per side, and source
+and prepared-image limits apply. The image is supplied on the next model turn
+and removed from subsequent context; it can be opened again when needed.
+The output includes the source SHA-256, source dimensions and crop bounds.
+Visual interpretation and source applicability still need independent
+verification; this is not an OCR or drawing-completeness guarantee. The model
+endpoint must support image input, and image processing may increase usage cost.
+
 When a file read reports that a path does not exist, the harness searches
 common task folders for an exact filename match and reports candidates to the
 agent. Text reads report invalid UTF-8 rather than silently replacing bytes;

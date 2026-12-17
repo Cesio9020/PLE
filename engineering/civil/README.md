@@ -33,14 +33,92 @@ footings:
     layers:
       - {bottom_depth_ft: 8, modulus_ksf: 200, evidence: "synthetic soil layer"}
       - {bottom_depth_ft: 20, modulus_ksf: 1000, evidence: "synthetic soil layer"}
+    improvement:  # Optional, caller-selected aggregate-pier assumptions and criteria
+      pier_count: 4
+      pier_diameter_in: 12
+      treatment_depth_ft: 8
+      stress_concentration_ratio: 10
+      stiffness_pci: 100
+      minimum_area_ratio: 0.2
+      maximum_pier_stress_psf: 18000
+      evidence: "synthetic pier assumptions and criteria"
 pairs: []
 ```
+
+For optional aggregate-pier treatment, the tool uses the FHWA GEC 13,
+chapter 5, section 4.2.3 two-zone approach. The footing's supplied net
+service load divided by its area is the assumed applied bearing pressure.
+The area ratio is total pier cross-sectional area divided by footing area.
+Equation 5-12 gives pier stress `qg = q * ns / (1 + Ra * (ns - 1))`;
+Eq. 5-13 gives upper-zone settlement `qg / kg`, or
+`qg_psf / 144 / stiffness_pci` inches. The lower zone uses the same
+2:1 elastic integration, beginning at treatment depth and ending at the
+specified integration depth; increments crossing treatment depth are split.
+All integration increments are also split at supplied soil-layer boundaries
+before applying each layer's modulus.
+The two components are summed and compared to the supplied settlement limit.
+Area and pier-stress comparisons use only the supplied criteria. Full soil
+profile coverage is still required; an incomplete profile is inconclusive.
+Select and substantiate all assumptions and criteria for the actual project.
 
 For adjacent footing reviews, supply `pairs` entries with `first`, `second`,
 `spacing_ft`, and `evidence`. The tool does not verify that all footings and
 adjacent pairs are supplied, nor account for overlapping pressure bulbs.
-It does not check bearing, groundwater, consolidation, pier improvement,
-reinforcement, wall stability, frost, costs or other design requirements.
+It assumes all piers lie wholly within the footing without overlap; it does not
+verify pier layout, spacing or treatment depth, bearing, groundwater,
+consolidation, reinforcement, wall stability, frost, costs or other design
+requirements. Settlement beyond the supplied integration depth is omitted.
+
+## Wall-footing stability
+
+`review_wall_footing_stability` screens three separately supplied load cases.
+Use nonnegative force and moment magnitudes in kip and kip-ft, and the footing
+width in ft in the direction of the moment. For sliding, supply the effective
+compressive normal force for that combination, the interface friction angle,
+and the available passive resistance and fraction that may be credited.
+For uplift, provide the unfactored dead load, footing and overlying soil
+weights separately, the factor applied to their sum, and the upward demand;
+do not include the resisting weights in the upward demand. For eccentricity,
+the net moment must include all relevant moments about the footing centroid,
+and the vertical force must be the corresponding net compression.
+
+```yaml
+basis_evidence: "synthetic combinations and criteria"
+width_ft: 12
+sliding:
+  normal_force_kip: 100
+  horizontal_force_kip: 50
+  friction_angle_deg: 45
+  available_passive_force_kip: 100
+  passive_fraction: 0.5
+  minimum_fs: 2
+  evidence: "synthetic sliding case"
+uplift:
+  dead_load_kip: 100
+  footing_weight_kip: 40
+  soil_weight_kip: 60
+  resistance_factor: 0.6
+  upward_force_kip: 40
+  minimum_fs: 2
+  evidence: "synthetic uplift case"
+eccentricity:
+  vertical_force_kip: 120
+  net_moment_kip_ft: 240
+  maximum_width_fraction: 0.1666666667
+  evidence: "synthetic service case"
+```
+
+The tool calculates sliding resistance as `N tan(delta) + fraction * passive`,
+uplift resistance as `factor * (dead + footing + soil)`, and eccentricity as
+`net moment / vertical force`. It compares each result with the supplied
+criterion. A zero sliding or uplift demand gives a null factor of safety,
+not an infinite number or a full design pass.
+
+Choose and substantiate all combinations, criteria, force directions and soil
+parameters from the governing project documents. This partial screen does not
+derive the loads, weights, moments or soil resistance; it does not check
+bearing, overturning equilibrium, settlement, concrete strength, reinforcement,
+drainage, seismic effects or other failure modes, and is not design approval.
 
 ## Estimate reconciliation
 
@@ -89,9 +167,19 @@ rate and calculates quantity times rate, rounded half-up to the supplied
 `extension_rounding` (`cent` or `dollar`). `actual`
 and `unmatched` retain the carried amount; only `unmatched` raises a schedule
 flag. An added item lacking a price or quantity makes subtotal and bond
-inconclusive. For no bond calculation set `bond: null`. Monetary results and
+inconclusive and sets `status` to `incomplete`. `unresolved_row_ids` lists
+those items; `known_amounts_subtotal` sums only rows with known amounts, or is
+null if none are known. This separate partial sum is not a complete subtotal or
+a bond basis, and does not treat excluded items as zero. For no bond calculation
+set `bond: null`. Monetary results and
 quantities are decimal strings; the caller must select and substantiate the
 bond multiplier, other-section total and rounding method (`up` or `nearest`).
+
+Inventory the drawings against the estimate and search the applicable price
+schedule, including other relevant sections, before identifying missing items
+or declaring a price unmatched. Evaluate depth charges and possible overlap
+with existing allowances separately; do not infer missing dimensions or source
+applicability. The tool does not verify the completeness of that inventory.
 
 ## Spillway freeboard and weir screen
 
@@ -109,12 +197,25 @@ weir_coefficient: 3
 required_freeboard_ft: 1
 routed_wsel_ft: null
 design_flow_cfs: null
+flow_basis: unknown
+flow_basis_evidence: "synthetic scenario without established discharge"
 ```
 
 Use null for an unknown routed water surface or design discharge. Verify
 coefficient applicability and datum. This does not assess tailwater,
 submergence, approach velocity, apron protection, downstream conveyance,
 adopted criteria or approvals. A stage/capacity comparison is not a design.
+The optional `flow_basis` and `flow_basis_evidence` must be supplied together.
+Use `spillway_discharge` only for an explicitly supported spillway discharge
+at the supplied stage, `basin_inflow` for incoming flow, or `unknown`. A
+missing basis is treated as unknown. Only `spillway_discharge` enables the
+flow-capacity comparison; the capacity itself remains conditional and
+calculated when a stage is provided. This intentionally changes legacy
+inputs: a flow without a declared basis no longer receives a capacity
+comparison. Do not equate inflow, controlled outlet release and emergency
+spillway flow or infer overtopping without routing. The positive-flow
+freeboard check assumes the supplied criterion applies at the spillway flow
+stage; verify the event and criterion independently.
 
 ## Excavation plug uplift
 
@@ -172,6 +273,17 @@ required_bond_factor_of_safety: 1.5
 driving_load_lb_per_ft: 19610
 unfactored_passive_load_lb_per_ft: 16211
 passive_factor_of_safety: 1.5
+undrained_strength_reference:
+  adopted_psf: 1400
+  reference_min_psf: 900
+  reference_max_psf: 1100
+  evidence: "synthetic comparable clay strength records"
+undrained_clay_toe_model:
+  shear_strength_psf: 1400
+  vertical_overburden_psf: 3106
+  driving_moment_ft_lb_per_ft: 237293
+  required_factor_of_safety: 1.5
+  evidence: "synthetic uniform undrained clay analysis"
 ```
 
 The assumed horizontal anchor reaction is the positive part of driving load
@@ -180,9 +292,27 @@ load uses the supplied spacing and angle below horizontal. Bond capacity uses
 the cylindrical hole perimeter, bond length and supplied bond stress. The tool
 also reports bond start/end elevations and depth below the assumed soil layer.
 If the toe extends below that layer, bond comparison is inconclusive because
-the supplied passive reaction may be inappropriate. This does not independently
-derive earth/water pressures or solve wall equilibrium, verify mobilization,
-soil, anchors, seepage, nearby structures or approve excavation.
+the supplied passive reaction may be inappropriate. The optional
+`undrained_strength_reference` compares an adopted strength with a
+caller-supplied range for the same soil and strength basis. A value outside
+that range makes the bond comparison inconclusive pending review; it does not
+by itself prove the adopted value invalid. The tool does not verify the range,
+its comparability, or how the strength relates to the supplied passive load.
+Omitting it preserves the prior conditional comparison.
+
+The optional `undrained_clay_toe_model` independently screens a specified
+uniform net clay pressure `4su - vertical_overburden` over the embedment in
+the assumed layer. It reports the clay contribution and moment about the
+anchor, divided by the caller-supplied driving moment about that same anchor.
+It is a sensitivity calculation, not a recalculation of the passive load used
+for the separate anchor/bond check. If the toe crosses the layer bottom, the
+reported clay contribution excludes the other stratum and the toe comparison
+is inconclusive. A nonpositive net pressure or no clay embedment is also
+inconclusive. A declared strength range is checked against the toe-model
+strength. Verify formula applicability, inputs, loading and the passive
+reaction used in each check; this is not a full wall equilibrium analysis.
+The tool does not verify mobilization, soil, anchors, seepage, nearby
+structures or approve excavation.
 
 ## Street frontage inventory
 
@@ -197,6 +327,7 @@ spacing_ft: 20
 rounding: aggregate
 inventory_complete: false
 inventory_evidence: "selected frontage only; full inventory not verified"
+comparison_scope: aggregate
 segments:
   - {id: "S1", length_ft: 100, trees: 3, evidence: "synthetic drawing"}
   - {id: "S2", length_ft: null, trees: null, evidence: "not yet reviewed"}
@@ -205,9 +336,31 @@ segments:
 Missing lengths or counts are `null`; an incomplete inventory prevents a
 definitive count comparison and `additional_trees` is null. The separately
 reported `conditional_count_shortfall` is arithmetic for the supplied data,
-not a verified project requirement. The count calculation does not establish exact
-plant spacing, eligible frontage, species, utilities, irrigation demand or
-authority approval. It does not read or authenticate source documents.
+not a verified project requirement.
+
+`comparison_scope` defaults to `aggregate`, which permits trees on one segment
+to offset a count shortfall on another. Where the source requires each
+segment to satisfy the ratio independently, select `per_segment` together
+with `rounding: per_segment`; the comparison and irrigation additions then
+sum each segment's shortfall without cross-segment offsets. The tool reports
+per-segment requirements and shortfalls whenever per-segment rounding is
+selected. Verify that the chosen segments correspond to the applicable rule.
+
+Optionally add:
+
+```yaml
+irrigation:
+  gallons_per_tree_year: 1500
+  baseline_gallons_per_year: 1000000  # null if unavailable
+  evidence: "supplied annual per-tree rate and baseline"
+```
+
+For a complete inventory, the tool estimates the annual addition and, if a
+baseline is provided, the revised total in US gallons and acre-feet. It assumes
+each added tree uses the supplied rate and the baseline excludes additions.
+Incomplete inventories leave these estimates null. The calculation does not
+establish actual planting, eligible frontage, species, utilities, water supply,
+seasonal demands or approval. It does not authenticate source documents.
 
 ## Footing stress and staged consolidation
 
@@ -370,12 +523,13 @@ compatible footing and load bases; the helper cannot verify that assumption.
 Numeric provenance is required for the criteria, immediate-settlement values,
 pair spacings, monitoring readings, and layer inputs.
 
-For each footing, optionally declare `stress_scope` with `kind`, `evidence`,
+For each footing with layer calculations, declare `stress_scope` with `kind`, `evidence`,
 `load_basis`, and `load_basis_evidence`. With `kind: footing`, include the
 matching `footing_id`; with `kind: point`, include a `location`. A value scoped
 to a separate point is not used to calculate that footing's primary or total
-settlement. An omitted scope preserves legacy behavior and is **unchecked**;
-the helper does not establish that the cited scope applies, that neighboring
+settlement. An omitted scope makes that footing's primary, combined and
+differential calculations incomplete; this intentionally changes legacy
+behavior, which accepted an unscoped stress. The helper does not establish that the cited scope applies, that neighboring
 footing effects are included, or that stress and immediate settlement use the
 same load basis. Distinguish design service loads from actual construction loads.
 
@@ -446,19 +600,30 @@ not convert density units.
 
 Relative compaction is calculated as field dry density divided by the lot's
 maximum dry density, times 100. A field test is not compared to that lot's
-density criterion when its reported material source or Proctor reference
-method differs from the lot reference, or when density units differ. Expected
+density criterion when its material source differs from the lot reference,
+when density units differ, or when its reported Proctor method differs without
+the explicit reassessment evidence described below. Expected
 test IDs, lot IDs, lift IDs, and each scheduled test's lot/lift/location are
 entered from cited schedules; missing, unexpected, or mismatched entries are
 reported and are not inferred. If no independent test schedule is available,
 an empty `required_tests` list reports coverage as not assessed rather than
 treating report entries as scheduled locations.
 
+When a field report used a different Proctor method, a test may include
+`reassessment_evidence` citing independent support for comparing its raw
+reading against the lot's selected reference. With matching material source
+and density units, the tool then reports that recalculation with
+`comparison_basis: reassessed_against_lot_reference`. The original method
+mismatch remains flagged and the overall review incomplete; the evidence is
+not authenticated. The moisture criterion is not assessed when the material
+source is missing or differs from the lot reference.
+
 The review checks only these recorded criteria. It does not assess test
 frequency if its criteria or lift areas are unavailable, lift thickness,
 required test-strip approval, acceptance of each lift before the next, subgrade
 preparation, proof-rolling, other construction hold points, authenticity of
-source records, or overall specification compliance. These prerequisites are
+source records, whether testing preceded completion of the work it represents,
+or overall specification compliance. These prerequisites are
 not treated as passed. Even complete results do not constitute formal material
 acceptance or engineering approval.
 

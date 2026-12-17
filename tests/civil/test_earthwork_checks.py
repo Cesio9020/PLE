@@ -284,6 +284,7 @@ class FillCompactionAcceptanceTests(unittest.TestCase):
     def test_material_source_mismatch_prevents_compaction_comparison(self) -> None:
         data = sample_review()
         data["tests"][0]["material_source"] = "Different Borrow Area"
+        data["tests"][0]["moisture_percent"] = 1.0
 
         report = calculate_fill_compaction_acceptance(data)
 
@@ -291,6 +292,10 @@ class FillCompactionAcceptanceTests(unittest.TestCase):
         self.assertEqual(
             report["tests"][0]["material_source_status"],
             "does_not_match_lot_reference",
+        )
+        self.assertEqual(
+            report["tests"][0]["moisture_status"],
+            "not_assessed_material_source_mismatch_or_missing",
         )
         self.assertEqual(report["tests"][0]["outcome"], "not_assessed")
 
@@ -379,6 +384,53 @@ class FillCompactionAcceptanceTests(unittest.TestCase):
             report["tests"][0]["proctor_method_status"],
             "does_not_match_lot_reference",
         )
+
+    def test_explicit_reassessment_uses_lot_reference_without_erasing_mismatch(self) -> None:
+        data = sample_review()
+        data["tests"][0]["reference_proctor_method"] = "ASTM D698"
+        data["tests"][0]["reassessment_evidence"] = (
+            "Raw field density and source verified against the lot's D1557 report"
+        )
+
+        report = calculate_fill_compaction_acceptance(data)
+        test = report["tests"][0]
+
+        self.assertAlmostEqual(test["relative_compaction_percent"], 95.0)
+        self.assertEqual(test["proctor_method_status"], "does_not_match_lot_reference")
+        self.assertEqual(test["comparison_basis"], "reassessed_against_lot_reference")
+        self.assertEqual(report["status"], "incomplete")
+        self.assertTrue(any("Proctor method does not match" in item for item in report["missing_inputs"]))
+
+    def test_reassessment_does_not_override_source_or_unit_mismatch(self) -> None:
+        for field, value in (("material_source", "Other source"), ("density_unit", "kg/m3")):
+            with self.subTest(field=field):
+                data = sample_review()
+                data["tests"][0]["reference_proctor_method"] = "ASTM D698"
+                data["tests"][0]["reassessment_evidence"] = "Verified raw field reading"
+                data["tests"][0][field] = value
+                report = calculate_fill_compaction_acceptance(data)
+                self.assertIsNone(report["tests"][0]["relative_compaction_percent"])
+
+    def test_passing_reassessment_does_not_clear_report_mismatch(self) -> None:
+        data = sample_review()
+        data["tests"][1]["field_dry_density"] = 115.0
+        data["tests"][1]["moisture_percent"] = 10.0
+        data["tests"][0]["reference_proctor_method"] = "ASTM D698"
+        data["tests"][0]["reassessment_evidence"] = "Verified source and raw density"
+
+        report = calculate_fill_compaction_acceptance(data)
+
+        self.assertEqual(report["tests"][0]["outcome"], "meets_recorded_criteria")
+        self.assertEqual(report["lots"][0]["outcome"], "not_assessed")
+        self.assertEqual(report["criteria_outcome"], "not_assessed")
+        self.assertEqual(report["status"], "incomplete")
+
+    def test_reassessment_requires_nonempty_evidence(self) -> None:
+        data = sample_review()
+        data["tests"][0]["reassessment_evidence"] = ""
+
+        with self.assertRaisesRegex(InputError, "reassessment_evidence"):
+            calculate_fill_compaction_acceptance(data)
 
     def test_density_unit_mismatch_prevents_ratio_calculation(self) -> None:
         data = sample_review()

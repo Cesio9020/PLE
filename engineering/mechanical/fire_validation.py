@@ -194,7 +194,15 @@ def compare_fire_validation(data: object) -> dict[str, Any]:
 def review_fire_assembly(data: object) -> dict[str, Any]:
     """Compare caller-transcribed test, model and certification attributes."""
     data = mapping(data, "input")
-    check_keys(data, {"assembly_id", "attributes"}, {"assembly_id", "attributes"}, "input")
+    check_keys(data, {"assembly_id", "attributes"},
+               {"assembly_id", "attributes", "required_attributes", "model_scope"}, "input")
+    required = None
+    if "required_attributes" in data:
+        required = [text(value, "required_attributes item")
+                    for value in sequence(data["required_attributes"], "required_attributes")]
+        if not 1 <= len(required) <= 100 or len({name.casefold() for name in required}) != len(required):
+            raise InputError("required_attributes must contain 1 to 100 distinct names")
+    model_scope = text(data["model_scope"], "model_scope") if "model_scope" in data else None
     raw_attributes = sequence(data["attributes"], "attributes")
     if not 1 <= len(raw_attributes) <= 100:
         raise InputError("attributes must contain 1 to 100 entries")
@@ -235,8 +243,14 @@ def review_fire_assembly(data: object) -> dict[str, Any]:
         else:
             comparison = "agree_unverified"
         results.append({"name": name, "comparison": comparison, **entries})
+    missing = [name for name in required if name.casefold() not in seen] if required is not None else []
     return {"status": "partial", "assembly_id": text(data["assembly_id"], "assembly_id"),
-            "attributes": results,
+            "model_scope": model_scope, "attributes": results,
+            "coverage": {"required_attributes": required, "missing_attributes": missing,
+                         "comparison": ("not_declared" if required is None else
+                                        "missing_required_attributes" if missing else
+                                        "required_attributes_present_unverified")},
             "limitations": "Compares only caller-transcribed attributes exactly; sources, applicability, "
-            "completeness, tolerances, units and categorical equivalence require independent review. "
+            "model scope, required-attribute completeness, tolerances, units and categorical equivalence "
+            "require independent review. Required attributes present does not mean evidence agrees. "
             "Agreement is not certification or proof of conformance."}

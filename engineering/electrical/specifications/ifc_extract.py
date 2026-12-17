@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from hashlib import sha256
 import math
 from typing import Any
@@ -130,11 +131,17 @@ def extract_electrical_ifc(data: object, source: bytes) -> dict:
                        "z_extent_ft": [z_min / _METRES_PER_FOOT, z_max / _METRES_PER_FOOT]})
 
     fixtures = []
-    for entity in model.by_type("IfcLightFixture"):
+    unresolved_fixtures = []
+    model_fixtures = model.by_type("IfcLightFixture")
+    fixture_ids = [entity.GlobalId for entity in model_fixtures]
+    if any(not isinstance(guid, str) or not guid.strip() for guid in fixture_ids) or len(set(fixture_ids)) != len(fixture_ids):
+        raise InputError("fixture GlobalIds must be present and unique")
+    for entity in model_fixtures:
         try:
             position, rotation = _placement(entity, scale)
         except (RuntimeError, ValueError) as exc:
             issues.append(f"IfcLightFixture {entity.GlobalId}: {exc}")
+            unresolved_fixtures.append({"guid": entity.GlobalId, "reasons": ["unsupported_placement"]})
             continue
         xyz = [value * _METRES_PER_FOOT for value in position]
         candidates = [guid for guid, footprint, low, high, _ in geometries
@@ -155,14 +162,33 @@ def extract_electrical_ifc(data: object, source: bytes) -> dict:
             issues.append(f"IfcLightFixture {entity.GlobalId}: {len(eligible)} eligible space candidates")
         psets = ifcopenshell.util.element.get_psets(entity)
         common = psets.get("Pset_LightFixtureTypeCommon", {})
+        raw_reference = common.get("Reference")
+        reference = raw_reference.strip() if isinstance(raw_reference, str) and raw_reference.strip() else None
         fixtures.append({"guid": entity.GlobalId, "name": entity.Name, "object_type": entity.ObjectType,
                          "tag": entity.Tag, "position_ft": position, "rotation": rotation,
                          "geometric_space_candidates": candidates,
                          "storey_guid": storey.GlobalId if storey else None,
                          "container_guid": containers[0].GlobalId if len(containers) == 1 else None,
                          "eligible_space_candidates": eligible,
+                         "reference": reference,
                          "photometric_file": common.get("PhotometricFile"),
                          "total_wattage": common.get("TotalWattage")})
+
+    inventory: dict[tuple[str, str], list[str]] = defaultdict(list)
+    for fixture in fixtures:
+        reasons = []
+        if fixture["reference"] is None:
+            reasons.append("missing_or_invalid_reference")
+        if len(fixture["eligible_space_candidates"]) != 1:
+            reasons.append("space_assignment_not_unique")
+        if reasons:
+            unresolved_fixtures.append({"guid": fixture["guid"], "reasons": reasons})
+        else:
+            inventory[(fixture["eligible_space_candidates"][0], fixture["reference"])].append(fixture["guid"])
+    fixture_inventory = [
+        {"space_guid": space, "reference": reference, "quantity": len(guids), "fixture_guids": guids}
+        for (space, reference), guids in sorted(inventory.items())
+    ]
 
     groups: dict[int, list[str]] = {}
     for relation in model.by_type("IfcRelAssignsToGroup"):
@@ -239,9 +265,13 @@ def extract_electrical_ifc(data: object, source: bytes) -> dict:
     return {"status": "partial", "source_path": path, "source_evidence": evidence,
             "sha256": sha256(source).hexdigest(), "project_length_unit_metres": scale,
             "spaces": spaces, "fixtures": fixtures, "raceway_segments": raceways, "routes": routes,
+            "fixture_inventory": fixture_inventory, "unresolved_fixtures": unresolved_fixtures,
+            "model_fixture_count": len(model_fixtures),
             "issues": issues,
             "limitations": "Space footprints are horizontal projections of tessellated solids; z extents are not "
             "verified ceiling heights. Fixture-space candidates are geometric and, when available, filtered "
             "by explicit storey relationships; they are not IFC room-containment assignments. "
+            "Fixture inventory groups only unique candidates and nonempty reference properties; it does not "
+            "verify room assignments, references, fixture scope or model completeness. "
             "Only explicit IfcPolyline axes are measured; grouping segments into individual routes, selecting "
             "feeders, validating diameters, openings, fixtures, model revision and design remain manual."}

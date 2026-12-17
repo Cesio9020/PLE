@@ -5,12 +5,38 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from hashlib import sha256
 from io import BytesIO
+import math
+import re
 from typing import Any
 
 from openpyxl import load_workbook
+from openpyxl.formula import Tokenizer
+from openpyxl.formula.tokenizer import TokenizerError
+from openpyxl.utils import get_column_letter
+from shapely.geometry import LineString, Point
 
 from engineering.common.validation import InputError, check_keys, mapping, text
 from engineering.electrical.cable_design.conveyance_workbook import HEADERS
+
+
+def _route_line(value: object) -> LineString | None:
+    if not isinstance(value, str):
+        return None
+    points = []
+    try:
+        for pair in value.split(";"):
+            coords = pair.split(",")
+            if len(coords) != 2:
+                return None
+            point = tuple(float(part.strip()) for part in coords)
+            if not all(math.isfinite(coord) and abs(coord) <= 1e7 for coord in point):
+                return None
+            points.append(point)
+    except ValueError:
+        return None
+    if not 2 <= len(points) <= 10000 or any(a == b for a, b in zip(points, points[1:])):
+        return None
+    return LineString(points)
 
 
 def review_conveyance_coverage(data: object, workbook_bytes: bytes) -> dict[str, Any]:
@@ -21,6 +47,9 @@ def review_conveyance_coverage(data: object, workbook_bytes: bytes) -> dict[str,
     evidence = text(data["evidence"], "evidence")
     workbook = load_workbook(BytesIO(workbook_bytes), read_only=True, data_only=False)
     records: dict[str, list[dict[str, Any]]] = {}
+    issues: list[str] = []
+    formula_cells: list[tuple[str, str]] = []
+    markup_values: dict[int, object] = {}
     try:
         for sheet_name, headers_string in HEADERS.items():
             headers = headers_string.split()
@@ -29,16 +58,55 @@ def review_conveyance_coverage(data: object, workbook_bytes: bytes) -> dict[str,
             sheet = workbook[sheet_name]
             if sheet.max_row is None or sheet.max_row > 200000:
                 raise InputError(f"{sheet_name} has unsupported row dimensions")
-            rows = sheet.iter_rows(min_row=1, max_col=len(headers), values_only=True)
-            if list(next(rows, ())) != headers:
+            rows = sheet.iter_rows(min_row=1, max_col=len(headers))
+            if [cell.value for cell in next(rows, ())] != headers:
                 raise InputError(f"{sheet_name} has unexpected headers")
-            records[sheet_name] = [
-                dict(zip(headers, values)) for values in rows if any(value is not None for value in values)
-            ]
+            records[sheet_name] = []
+            for row_number, cells in enumerate(rows, start=2):
+                values = [cell.value for cell in cells]
+                if not any(value is not None for value in values):
+                    continue
+                records[sheet_name].append(dict(zip(headers, values)))
+                if sheet_name == "Markups":
+                    markup_values[row_number] = values[1]
+                columns = range(10, 21) if sheet_name == "Alternatives" else (
+                    (6,) if sheet_name == "LaborRates" else ())
+                for index in columns:
+                    cell = cells[index]
+                    location = f"{sheet_name}!{get_column_letter(index + 1)}{row_number}"
+                    if cell.data_type != "f":
+                        issues.append(f"{location}: required live formula is missing")
+                    else:
+                        formula_cells.append((location, cell.value))
     finally:
         workbook.close()
 
-    issues: list[str] = []
+    markup_ref = re.compile(r"(?:\bMarkups|'Markups')!\$?B\$?([1-9]\d*)", re.IGNORECASE)
+    for location, formula in formula_cells:
+        try:
+            tokens = [token for token in Tokenizer(formula).items if token.type != "WHITE-SPACE"]
+        except TokenizerError as exc:
+            issues.append(f"{location}: formula could not be tokenized: {exc}")
+            continue
+        for index, token in enumerate(tokens):
+            if token.type != "OPERAND" or token.subtype != "RANGE":
+                continue
+            match = markup_ref.fullmatch(token.value)
+            if match is None:
+                continue
+            before = tokens[index - 1].value if index else ""
+            after = tokens[index + 1].value if index + 1 < len(tokens) else ""
+            if before not in {"*", "/"} and after not in {"*", "/"}:
+                continue
+            row_number = int(match.group(1))
+            value = markup_values.get(row_number)
+            if isinstance(value, str) and not value.startswith("="):
+                try:
+                    float(value)
+                except ValueError:
+                    issues.append(f"{location}: multiplication or division uses nonnumeric "
+                                  f"Markups!B{row_number}; review formula and any conditional branch")
+
     item_ids = [f"C{n:02}" for n in range(1, 8)]
     required_types = {item: ({"RMC", "EMT", "TRAY-EN", "TRAY-LD"} if item == "C05"
                              else {"CEDB", "UEDB", "DBC", "HDD", "OH"}) for item in item_ids}
@@ -50,6 +118,11 @@ def review_conveyance_coverage(data: object, workbook_bytes: bytes) -> dict[str,
         for row in records[name]:
             if row["item_id"] not in item_ids:
                 issues.append(f"{name}: unknown or missing item_id {row['item_id']!r}")
+
+    for row in records["Structures"]:
+        if row["kind"] == "MH" and row["protective_system"] not in {"slope", "box"}:
+            issues.append(f"{row['item_id']}: manhole {row['structure_id']!r} has no declared "
+                          "protective system for the issued 8 ft excavation basis (PCSFA-IEDS 4.12)")
 
     item_counts = Counter(row["item_id"] for row in records["Items"])
     alternatives = defaultdict(list)
@@ -72,9 +145,41 @@ def review_conveyance_coverage(data: object, workbook_bytes: bytes) -> dict[str,
         segment_rows = [row for row in records["Segments"] if row["item_id"] == item]
         if not segment_rows:
             issues.append(f"{item}: no recommended route segments")
+        route_parts: list[tuple[int, LineString]] = []
         for row in segment_rows:
             if not all(present(row[key]) for key in ("seg_no", "method", "route")):
                 issues.append(f"{item}: segment missing number, method or route")
+            ident = row["seg_no"]
+            if isinstance(ident, bool) or not isinstance(ident, (int, float)) or not math.isfinite(ident) \
+                    or ident < 1 or ident != int(ident):
+                issues.append(f"{item}: invalid segment number {ident!r}")
+                continue
+            line = _route_line(row["route"])
+            if line is None:
+                issues.append(f"{item}: segment {ident} has an invalid or unsupported route")
+                continue
+            route_parts.append((int(ident), line))
+        if len(route_parts) == len(segment_rows) and route_parts:
+            route_parts.sort(key=lambda part: part[0])
+            if len({ident for ident, _ in route_parts}) != len(route_parts):
+                issues.append(f"{item}: duplicate segment numbers prevent a reliable route sequence")
+            else:
+                for (first, left), (second, right) in zip(route_parts, route_parts[1:]):
+                    gap = Point(left.coords[-1]).distance(Point(right.coords[0]))
+                    if gap > 0.15:
+                        issues.append(f"{item}: segments {first} and {second} have a {gap:.2f} ft endpoint gap")
+            for structure in records["Structures"]:
+                if structure["item_id"] != item:
+                    continue
+                x, y = structure["x_ft"], structure["y_ft"]
+                if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)
+                       for v in (x, y)):
+                    issues.append(f"{item}: structure {structure['structure_id']!r} missing numeric coordinates")
+                    continue
+                distance = min(line.distance(Point(x, y)) for _, line in route_parts)
+                if distance > 0.15:
+                    issues.append(f"{item}: structure {structure['structure_id']!r} is {distance:.2f} ft "
+                                  "from the supplied plan route")
         pull_rows = [row for row in records["Pulls"] if row["item_id"] == item]
         if not pull_rows:
             issues.append(f"{item}: no cable pulls")
@@ -94,9 +199,19 @@ def review_conveyance_coverage(data: object, workbook_bytes: bytes) -> dict[str,
                 issues.append(f"{item}: pull {ident!r} is missing calculation results")
         if segment_rows and pull_rows and all(row["method"] != "OH" for row in segment_rows):
             neighbors: dict[object, set[object]] = defaultdict(set)
+            connections: set[frozenset[object]] = set()
+            pull_nodes: set[object] = set()
             for row in pull_rows:
                 left, right = row["from_id"], row["to_id"]
                 if left in known_structures | {"START", "END"} and right in known_structures | {"START", "END"}:
+                    pull_nodes.update((left, right))
+                    if left == right:
+                        issues.append(f"{item}: pull {row['pull_id']!r} has the same endpoint at both ends")
+                        continue
+                    connection = frozenset((left, right))
+                    if connection in connections:
+                        issues.append(f"{item}: duplicate pull connection between {left!r} and {right!r}")
+                    connections.add(connection)
                     neighbors[left].add(right)
                     neighbors[right].add(left)
             reached: set[object] = set()
@@ -108,8 +223,9 @@ def review_conveyance_coverage(data: object, workbook_bytes: bytes) -> dict[str,
                     pending.extend(neighbors[node] - reached)
             required_nodes = {row["structure_id"] for row in records["Structures"] if row["item_id"] == item
                               and row["kind"] in {"MH", "PULLBOX"} and present(row["structure_id"])}
-            if "END" not in reached or not required_nodes <= reached:
-                issues.append(f"{item}: pulls do not connect START, END and all listed manholes/pull boxes")
+            if "END" not in reached or not required_nodes <= reached or not pull_nodes <= reached:
+                issues.append(f"{item}: pulls do not connect START, END, all listed manholes/pull boxes "
+                              "and all pull endpoints")
             if any(len(neighbors[node]) != (1 if node in {"START", "END"} else 2) for node in reached):
                 issues.append(f"{item}: non-overhead pull connections do not form a simple chain")
         recommendations = []
@@ -143,6 +259,13 @@ def review_conveyance_coverage(data: object, workbook_bytes: bytes) -> dict[str,
             item_row = next(row for row in records["Items"] if row["item_id"] == item)
             if item_row["recommended_type"] != recommendations[0]:
                 issues.append(f"{item}: Items recommendation differs from Alternatives")
+            else:
+                alternative = alternatives[(item, recommendations[0])][0]
+                item_length, alt_length = item_row["route_length_ft"], alternative["length_ft"]
+                if all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+                       for v in (item_length, alt_length)) and abs(item_length - alt_length) > 0.1:
+                    issues.append(f"{item}: Items route length {item_length} ft differs from recommended "
+                                  f"alternative length {alt_length} ft; reconcile measurement bases")
         cited = False
         for row in register:
             applies = row["applies_to"]
@@ -164,5 +287,9 @@ def review_conveyance_coverage(data: object, workbook_bytes: bytes) -> dict[str,
             "evidence": evidence, "issues": issues,
             "limitations": "Checks selected row and reference presence only. It cannot determine whether routes, "
             "structures, pulls, sources, quantities, calculations or findings are complete or correct; it does not "
-            "evaluate formulas or prove pull ordering matches the physical route. Overhead pull chains are not checked. "
+            "evaluate formulas, verify all formula references or prove pull ordering matches the physical route. "
+            "The plan-geometry screen uses a 0.15 ft tolerance and does not check risers, bends or route validity. "
+            "The manhole protection presence check uses the issued 8 ft excavation basis, but does not check "
+            "slope suitability, shielding, soil or groundwater. "
+            "Only direct multiplication/division by text-valued Markups cells is screened. Overhead pull chains are not checked. "
             "This is not engineering approval."}

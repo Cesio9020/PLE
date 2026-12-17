@@ -82,6 +82,11 @@ def sample_review() -> dict[str, object]:
                 "numeric_provenance": {
                     "immediate_settlement_mm": numeric_source(5.0, "mm")
                 },
+                "stress_scope": {
+                    "kind": "footing", "footing_id": "F1",
+                    "evidence": "synthetic footing stress analysis",
+                    "load_basis": "design service", "load_basis_evidence": "synthetic load schedule",
+                },
                 "layers": [clay_layer("CL-1", 50.0)],
             },
             {
@@ -93,6 +98,11 @@ def sample_review() -> dict[str, object]:
                 ),
                 "numeric_provenance": {
                     "immediate_settlement_mm": numeric_source(6.0, "mm")
+                },
+                "stress_scope": {
+                    "kind": "footing", "footing_id": "F2",
+                    "evidence": "synthetic footing stress analysis",
+                    "load_basis": "design service", "load_basis_evidence": "synthetic load schedule",
                 },
                 "layers": [clay_layer("CL-1", 80.0)],
             },
@@ -139,6 +149,18 @@ def sample_review() -> dict[str, object]:
 
 
 class FootingSettlementReviewTests(unittest.TestCase):
+    def test_missing_stress_scope_does_not_produce_footing_results(self) -> None:
+        data = sample_review()
+        del data["footings"][0]["stress_scope"]
+        report = calculate_footing_settlement_review(data)
+        first = report["footings"][0]
+        self.assertEqual(report["status"], "incomplete")
+        self.assertIsNone(first["primary_consolidation_settlement_mm"])
+        self.assertIsNone(first["predicted_immediate_plus_primary_mm"])
+        self.assertIn("stress scope is not supplied", first["missing_inputs"])
+        self.assertEqual(report["adjacent_pairs"][0]["differential_vs_limit"],
+                         "not_assessed_missing_footing_inputs")
+
     def test_stress_at_another_point_is_not_used_as_footing_stress(self) -> None:
         data = sample_review()
         footing = data["footings"][0]

@@ -32,7 +32,8 @@ TOOLS = [
     ),
     tool(
         "review_submission_package",
-        "Review an explicitly supplied ZIP contract for required files, readable formats and workbook headers. "
+        "Review an explicitly supplied ZIP contract for required files, readable formats, workbook headers "
+        "and required top-level JSON field types. "
         "Does not check engineering content; see engineering/common/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to package review YAML."},
@@ -49,12 +50,30 @@ TOOLS = [
         output_path={"type": "string", "description": "Path for partial JSON review."},
     ),
     tool(
+        "review_numeric_records",
+        "Compare selected numeric fields in a JSON record collection against other fields or "
+        "explicit increments. Reports failed and missing values; does not verify units, "
+        "engineering assumptions or source completeness. See engineering/common/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to numeric-record review YAML."},
+        output_path={"type": "string", "description": "Path for partial JSON review."},
+    ),
+    tool(
+        "review_drawing_observations",
+        "Validate image hashes and pixel locations for model-transcribed observations and compare "
+        "explicitly matched entity/property/location values. All observations remain unverified; "
+        "it does not read drawing text or establish completeness. See engineering/common/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to drawing observations YAML."},
+        output_path={"type": "string", "description": "Path for partial JSON review."},
+    ),
+    tool(
         "check_ifc_geometry_candidates",
         "Validate an IFC4 model with EXPRESS rules and screen products selected by GlobalId "
         "or IFC class (optionally ObjectType) for "
         "overlapping world-coordinate bounding boxes and optionally run IFC geometry-engine "
-        "intersection screening. Optionally compare counts, bounding dimensions and plan-region row counts "
-        "to a caller-supplied inventory. Omitted products and task-specific rules are not checked. "
+        "intersection screening. Optionally compare counts, bounding dimensions, plan-region row counts "
+        "and sizes per row to a caller-supplied inventory. Omitted products and task-specific rules are not checked. "
         "See engineering/common/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to IFC geometry review YAML."},
@@ -80,6 +99,36 @@ TOOLS = [
 ]
 
 async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..., str]) -> str:
+    if name == "review_numeric_records":
+      from engineering.common.numeric_record_review import review_numeric_records
+      from engineering.common.validation import mapping, text
+
+      raw = await self.session.read_file(args["input_path"])
+      data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
+      source_path = text(data.get("source_path"), "source_path")
+      output = posixpath.normpath(self.path(args["output_path"]))
+      if output in {posixpath.normpath(self.path(path)) for path in (args["input_path"], source_path)}:
+        raise InputError("output_path must differ from the input and JSON source paths")
+      report = review_numeric_records(data, await self.session.read_file(source_path))
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(f"Wrote {size} bytes to {args['output_path']}\n"
+                  f"Partial review of {report['record_count']} records; summary: {report['summary']}\n" + contents)
+    if name == "review_drawing_observations":
+      from engineering.common.drawing_observations import drawing_source_paths, review_drawing_observations
+
+      raw = await self.session.read_file(args["input_path"])
+      data = yaml.safe_load(raw.decode("utf-8"))
+      paths = drawing_source_paths(data)
+      output = posixpath.normpath(self.path(args["output_path"]))
+      if output in {posixpath.normpath(self.path(path)) for path in [args["input_path"], *paths]}:
+        raise InputError("output_path must differ from the input and image paths")
+      sources = {path: await self.session.read_file(self.path(path)) for path in paths}
+      report = review_drawing_observations(data, sources)
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(f"Wrote {size} bytes to {args['output_path']}\n"
+                  "Checker status: partial; all observations and comparisons are unverified.\n" + contents)
     if name == "fill_review_template":
       from hashlib import sha256
       from engineering.common.template_document import fill_review_template
@@ -180,6 +229,9 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
               f"{item['name']} {item['observed_count']}/{item['expected_count']}"
               for item in rows["regions"]
           ) + f"; {len(rows['outside_ids'])} outside and {len(rows['ambiguous_ids'])} ambiguous."
+          size_rows = [item for item in rows["regions"] if "size_counts_match" in item]
+          if size_rows:
+            inventory_summary += f" Row-size mismatches: {sum(not item['size_counts_match'] for item in size_rows)}."
       return clip(
           f"Wrote {size} bytes to {args['output_path']}\n"
           f"Checker status: partial; {len(report['candidate_pairs'])} bounding-box candidates; "

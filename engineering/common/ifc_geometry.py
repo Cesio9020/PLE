@@ -33,7 +33,7 @@ def _inventory_expectation(value: object) -> dict[str, Any]:
         for raw in entries:
             entry = mapping(raw, "inventory.rows item")
             fields = {"name", "bounds_min_mm", "bounds_max_mm", "count"}
-            check_keys(entry, fields, fields, "inventory.rows item")
+            check_keys(entry, fields, fields | {"size_counts"}, "inventory.rows item")
             name = text(entry["name"], "inventory.rows name")
             if name in names:
                 raise InputError("inventory.rows names must be distinct")
@@ -48,11 +48,18 @@ def _inventory_expectation(value: object) -> dict[str, Any]:
                 raise InputError("inventory.rows minimum bounds must be less than maximum bounds")
             rows.append({"name": name, "bounds_min_mm": bounds[0], "bounds_max_mm": bounds[1],
                          "expected_count": count(entry["count"], "row count")})
+            if "size_counts" in entry:
+                row_sizes = mapping(entry["size_counts"], "inventory.rows size_counts")
+                rows[-1]["size_counts"] = {
+                    key: count(value, f"inventory.rows size_counts {key}") for key, value in row_sizes.items()
+                }
         if sum(row["expected_count"] for row in rows) != expected_count:
             raise InputError("inventory row counts must sum to inventory.expected_count")
     if "sizes" not in inventory:
         if "size_tolerance_mm" in inventory:
             raise InputError("inventory.size_tolerance_mm requires sizes")
+        if rows and any("size_counts" in row for row in rows):
+            raise InputError("inventory.rows size_counts requires sizes")
         return {"expected_count": expected_count, "sizes": None, "size_tolerance_mm": None, "rows": rows}
     if "size_tolerance_mm" not in inventory:
         raise InputError("inventory.size_tolerance_mm is required with sizes")
@@ -77,6 +84,17 @@ def _inventory_expectation(value: object) -> dict[str, Any]:
         sizes.append({"name": name, "dimensions_mm": dims, "expected_count": count(entry["count"], "size count")})
     if sum(item["expected_count"] for item in sizes) != expected_count:
         raise InputError("inventory size counts must sum to inventory.expected_count")
+    if rows:
+        specified = [row for row in rows if "size_counts" in row]
+        for row in specified:
+            if set(row["size_counts"]) != names:
+                raise InputError("inventory.rows size_counts must contain exactly the inventory size names")
+            if sum(row["size_counts"].values()) != row["expected_count"]:
+                raise InputError("inventory row size counts must sum to the row count")
+        for size in sizes:
+            total = sum(row["size_counts"][size["name"]] for row in specified)
+            if total > size["expected_count"] or (len(specified) == len(rows) and total != size["expected_count"]):
+                raise InputError("inventory row size totals conflict with inventory size counts")
     return {"expected_count": expected_count, "sizes": sizes, "size_tolerance_mm": tolerance, "rows": rows}
 
 
@@ -88,6 +106,7 @@ def _review_inventory(expectation: dict[str, Any], products: list[dict[str, Any]
         "size_tolerance_mm": expectation["size_tolerance_mm"],
         "sizes": None, "unmatched_ids": [], "ambiguous_ids": [], "rows": None,
     }
+    product_sizes: dict[str, list[str]] = {}
     if sizes is not None:
         counts = {size["name"]: 0 for size in sizes}
         for product in products:
@@ -100,6 +119,7 @@ def _review_inventory(expectation: dict[str, Any], products: list[dict[str, Any]
                 expected = sorted(size["dimensions_mm"][:2]) + size["dimensions_mm"][2:]
                 if all(abs(a - b) <= expectation["size_tolerance_mm"] for a, b in zip(observed, expected)):
                     matches.append(size["name"])
+            product_sizes[product["id"]] = matches
             if len(matches) == 1:
                 counts[matches[0]] += 1
             elif not matches:
@@ -113,6 +133,7 @@ def _review_inventory(expectation: dict[str, Any], products: list[dict[str, Any]
         ]
     if expectation["rows"] is not None:
         counts = {row["name"]: 0 for row in expectation["rows"]}
+        row_products: dict[str, list[str]] = {row["name"]: [] for row in expectation["rows"]}
         outside_ids, ambiguous_ids = [], []
         for product in products:
             centre = [lo / 2 + hi / 2 for lo, hi in
@@ -124,6 +145,7 @@ def _review_inventory(expectation: dict[str, Any], products: list[dict[str, Any]
             ]
             if len(matches) == 1:
                 counts[matches[0]] += 1
+                row_products[matches[0]].append(product["id"])
             elif not matches:
                 outside_ids.append(product["id"])
             else:
@@ -133,9 +155,29 @@ def _review_inventory(expectation: dict[str, Any], products: list[dict[str, Any]
              "count_matches": counts[row["name"]] == row["expected_count"]}
             for row in expectation["rows"]
         ]
+        for row in regions:
+            if "size_counts" not in row:
+                continue
+            row_ids = row_products[row["name"]]
+            row["unmatched_size_ids"] = [identifier for identifier in row_ids if not product_sizes[identifier]]
+            row["ambiguous_size_ids"] = [
+                identifier for identifier in row_ids if len(product_sizes[identifier]) > 1
+            ]
+            row["sizes"] = []
+            for name, expected in row["size_counts"].items():
+                observed = sum(product_sizes[identifier] == [name] for identifier in row_ids)
+                row["sizes"].append({
+                    "name": name, "expected_count": expected, "observed_count": observed,
+                    "count_matches": observed == expected,
+                })
+            row["size_counts_match"] = (
+                not row["unmatched_size_ids"] and not row["ambiguous_size_ids"]
+                and all(size["count_matches"] for size in row["sizes"])
+            )
         result["rows"] = {
             "regions": regions, "outside_ids": outside_ids, "ambiguous_ids": ambiguous_ids,
-            "matches": not outside_ids and not ambiguous_ids and all(row["count_matches"] for row in regions),
+            "matches": (not outside_ids and not ambiguous_ids
+                        and all(row["count_matches"] and row.get("size_counts_match", True) for row in regions)),
         }
     return result
 

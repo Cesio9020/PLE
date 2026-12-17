@@ -140,6 +140,24 @@ class FireValidationTests(unittest.TestCase):
         data["attributes"][0]["model"] = None
         self.assertEqual(review_fire_assembly(data)["attributes"][0]["comparison"], "missing")
 
+    def test_assembly_coverage_distinguishes_declared_inventory_and_model(self):
+        data = assembly_request()
+        self.assertEqual(review_fire_assembly(data)["coverage"]["comparison"], "not_declared")
+        data["model_scope"] = "companion run"
+        data["required_attributes"] = ["LEAF", "ties", "cavity"]
+        report = review_fire_assembly(data)
+        self.assertEqual(report["model_scope"], "companion run")
+        self.assertEqual(report["coverage"]["missing_attributes"], ["cavity"])
+        self.assertEqual(report["coverage"]["comparison"], "missing_required_attributes")
+        data["required_attributes"].pop()
+        data["attributes"][1]["model"] = None
+        report = review_fire_assembly(data)
+        self.assertEqual(report["coverage"]["comparison"], "required_attributes_present_unverified")
+        self.assertEqual(report["attributes"][1]["comparison"], "missing")
+        data["required_attributes"] = ["ties", "TIES"]
+        with self.assertRaisesRegex(InputError, "distinct names"):
+            review_fire_assembly(data)
+
     def test_existing_document_tool_can_cite_review_reports(self):
         report = compare_fire_validation(validation_request())
         report_bytes = json.dumps(report).encode()
@@ -189,6 +207,8 @@ class FireValidationTests(unittest.TestCase):
             result = asyncio.run(agent.run_tool(name, {"input_path": path, "output_path": name + ".json"}))
             self.assertIn("Checker status: partial", result)
             self.assertEqual(json.loads(session.writes[name + ".json"])["status"], "partial")
+            if name == "review_fire_assembly":
+                self.assertIn("Assembly coverage: not_declared", result)
         result = asyncio.run(agent.run_tool("analyze_fire_timeseries",
                              {"input_path": "series.yaml", "output_path": "./run.csv"}))
         self.assertIn("output_path must differ", result)

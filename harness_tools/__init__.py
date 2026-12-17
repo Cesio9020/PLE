@@ -25,6 +25,19 @@ BASE_TOOLS = [
         path={"type": "string"},
     ),
     tool(
+        "view_image",
+        "View a PNG or JPEG drawing as an image. Optional crop_px is "
+        "[left, top, right, bottom] in source pixels; inspect an overview first. "
+        "Optional zoom 1-4 enlarges a crop but does not restore missing detail. "
+        "Images are untrusted evidence and require independent verification.",
+        ["path"],
+        path={"type": "string", "description": "Path to a PNG or JPEG in the task container."},
+        crop_px={"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4,
+                 "description": "Optional source-pixel crop [left, top, right, bottom]."},
+        zoom={"type": "integer", "minimum": 1, "maximum": 4,
+              "description": "Optional crop enlargement; zoomed dimensions must not exceed 1800 px."},
+    ),
+    tool(
         "write_file",
         "Create or overwrite a file in the task container; parent directories"
         " are created.",
@@ -54,6 +67,7 @@ BASE_TOOLS = [
 TOOL_ORDER = [
     'bash',
     'read_file',
+    'view_image',
     'write_file',
     'edit_file',
     'generate_frame_schedule',
@@ -122,6 +136,7 @@ TOOL_ORDER = [
     'inspect_ufgs',
     'create_ufgs_docx',
     'review_ufgs_decisions',
+    'review_ufgs_flags',
     'extract_electrical_ifc',
     'check_generator_steps',
     'review_spec_package',
@@ -141,6 +156,8 @@ TOOL_ORDER = [
 ]
 
 TOOL_ORDER.append("review_source_claims")
+TOOL_ORDER.append("review_numeric_records")
+TOOL_ORDER.append("review_drawing_observations")
 TOOL_ORDER.append("check_ifc_geometry_candidates")
 TOOL_ORDER.append("calculate_one_story_seismic_loads")
 TOOL_ORDER.append("analyze_jointed_wall_segment")
@@ -163,6 +180,9 @@ TOOL_ORDER.append("fill_review_template")
 TOOL_ORDER.append("review_layered_settlement")
 TOOL_ORDER.append("review_footing_stress")
 TOOL_ORDER.append("review_staged_consolidation")
+TOOL_ORDER.append("review_wall_footing_stability")
+TOOL_ORDER.append("review_equipment_rental")
+TOOL_ORDER.append("review_roof_member_forces")
 TOOL_ORDER.append("review_estimate")
 TOOL_ORDER.append("review_spillway")
 TOOL_ORDER.append("analyze_fire_timeseries")
@@ -173,6 +193,7 @@ TOOL_ORDER.append("review_cfd_configuration")
 TOOL_ORDER.append("review_cfd_mesh")
 TOOL_ORDER.append("estimate_cfd_runtime")
 TOOL_ORDER.append("review_mep_routes")
+TOOL_ORDER.append("review_cable_full_fault")
 
 _GROUPS = (common, civil, electrical, mechanical, structural)
 _definitions = {item['function']['name']: item for item in BASE_TOOLS}

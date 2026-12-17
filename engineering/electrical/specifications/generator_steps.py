@@ -12,7 +12,7 @@ def check_generator_steps(data: object) -> dict:
     fields = {"basis_evidence", "generator_evidence", "limits_evidence", "alternator_kva",
               "xd2", "rated_power_factor", "standby_kw", "max_dip_pct",
               "max_recovery_s", "loads", "steps"}
-    check_keys(data, fields, fields, "input")
+    check_keys(data, fields, fields | {"step_order_constraints"}, "input")
     basis = text(data["basis_evidence"], "basis_evidence")
     generator_evidence = text(data["generator_evidence"], "generator_evidence")
     limits_evidence = text(data["limits_evidence"], "limits_evidence")
@@ -88,10 +88,44 @@ def check_generator_steps(data: object) -> dict:
         issues.append("total sequenced running kW exceeds standby rating")
     if any(not step["dip_within_limit"] or not step["recovery_within_limit"] for step in results):
         issues.append("one or more steps exceed dip or recovery limits")
+    tag_steps = {tag: step["step"] for step in results for tag in step["loads"]}
+    order_checks = []
+    constraint_ids = set()
+    for index, raw in enumerate(sequence(data.get("step_order_constraints", []), "step_order_constraints")):
+        label = f"step_order_constraints[{index}]"
+        row = mapping(raw, label)
+        keys = {"id", "before", "after", "evidence"}
+        check_keys(row, keys, keys, label)
+        ident = text(row["id"], f"{label}.id")
+        if ident in constraint_ids:
+            raise InputError(f"{label}.id duplicates another constraint")
+        constraint_ids.add(ident)
+        groups = {}
+        for key in ("before", "after"):
+            tags = [text(tag, f"{label}.{key} tag") for tag in sequence(row[key], f"{label}.{key}")]
+            if not tags or len(tags) != len(set(tags)):
+                raise InputError(f"{label}.{key} must contain distinct load tags")
+            if any(tag not in loads for tag in tags):
+                raise InputError(f"{label}.{key} contains an unknown load tag")
+            groups[key] = tags
+        if set(groups["before"]) & set(groups["after"]):
+            raise InputError(f"{label} before and after tags must not overlap")
+        missing_tags = [tag for tag in groups["before"] + groups["after"] if tag not in tag_steps]
+        if missing_tags:
+            comparison = "inconclusive"
+            issues.append(f"{ident}: step order cannot be checked because load tags are missing")
+        elif max(tag_steps[tag] for tag in groups["before"]) < min(tag_steps[tag] for tag in groups["after"]):
+            comparison = "ordered"
+        else:
+            comparison = "not_ordered"
+            issues.append(f"{ident}: supplied before loads do not all precede after loads")
+        order_checks.append({"id": ident, **groups, "evidence": text(row["evidence"], f"{label}.evidence"),
+                             "comparison": comparison, "missing_tags": missing_tags})
     return {"status": "partial", "comparison": "issues_found" if issues else "supplied_sequence_within_limits",
             "basis_evidence": basis, "generator_evidence": generator_evidence, "limits_evidence": limits_evidence,
             "loads": loads, "steps": results, "sequenced_running_kva": running,
-            "sequenced_running_kw": running_kw, "issues": issues,
+            "sequenced_running_kw": running_kw, "step_order_checks": order_checks, "issues": issues,
             "limitations": "Uses the supplied GSB-01 method only; inputs, load inventory, transfer-switch "
             "classification, source applicability and limit values require independent verification. "
+            "Ordering checks do not verify elapsed seconds, actual transfer timing or staged-control hardware. "
             "Does not optimize step count, assess engine dynamics, starting time or approve the design."}

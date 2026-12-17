@@ -185,6 +185,14 @@ def calculate_photometric_room(data: object, source: bytes) -> dict[str, Any]:
     average = average_direct + indirect
     minimum = min(direct) + indirect
     uniformity = average / minimum if minimum > 0 else None
+    ies_watts = photometry["input_watts_in_ies"]
+    watts_comparison = ("not_reported" if ies_watts <= 0 else
+                        "matches" if math.isclose(watts, ies_watts, rel_tol=1e-6, abs_tol=1e-6)
+                        else "differs")
+    issues = ["minimum illuminance is zero; uniformity is undefined"] if uniformity is None else []
+    if watts_comparison != "matches":
+        issues.append("declared input watts and LM-63 input watts do not establish a match; "
+                      "verify that the photometry represents the specified luminaire")
     return {"status": "partial", "room_id": room_id, "room_evidence": room_evidence, "basis_evidence": basis,
             "photometric_path": path, "photometric_evidence": evidence, "sha256": sha256(source).hexdigest(),
             "watts_evidence": watts_evidence, "reflectance_evidence": reflectance_evidence,
@@ -196,8 +204,9 @@ def calculate_photometric_room(data: object, source: bytes) -> dict[str, Any]:
             "direct_average_fc": average_direct, "interreflected_fc": indirect,
             "avg_maintained_fc": average, "min_fc": minimum, "uniformity": uniformity,
             "input_watts_per_luminaire": watts, "input_watts_in_ies": photometry["input_watts_in_ies"],
+            "photometry_watts_comparison": watts_comparison,
             "lpd_w_ft2": len(positions) * watts / floor_area,
-            "issues": ["minimum illuminance is zero; uniformity is undefined"] if uniformity is None else [],
+            "issues": issues,
             "limitations": "Implements PCB-01 for a supplied rectangular room with one luminaire type, "
             "a uniform mounting height and the model +X luminaire axis. Source selection, geometry, "
             "reflectances, fixture assignment, targets, revised quantity, layout applicability and "
@@ -274,7 +283,10 @@ def calculate_photometric_project(data: object, sources: dict[str, bytes]) -> di
         issues.append("lighting inventory is not confirmed complete; whole-building comparison is inconclusive")
     if "additional_loads" not in data:
         issues.append("additional lighting loads have not been explicitly accounted for; whole-building comparison is inconclusive")
-    complete = data["inventory_complete"] and "additional_loads" in data
+    power_matched = all(room["photometry_watts_comparison"] == "matches" for room in rooms)
+    if not power_matched:
+        issues.append("luminaire power and photometry require reconciliation; whole-building comparison is inconclusive")
+    complete = data["inventory_complete"] and "additional_loads" in data and power_matched
     if complete and lpd > limit:
         issues.append("whole-building LPD exceeds the supplied limit")
     return {"status": "partial", "inventory_evidence": inventory_evidence,

@@ -32,10 +32,12 @@ from engineering.electrical.device_takeoff.device_bom import calculate_device_bo
 from engineering.electrical.device_takeoff.device_counts import aggregate_device_observations
 from engineering.electrical.device_takeoff.symbol_candidates import find_symbol_candidates
 from engineering.electrical.device_takeoff.assembly_review import review_device_assembly
-from engineering.electrical.cable_design.ampacity_floor import check_ampacity_floor
+from engineering.electrical.cable_design.ampacity_floor import check_ampacity_floor, review_cable_full_fault
 from engineering.electrical.cable_design.grounding_baseline import check_grounding_baseline
 from engineering.electrical.source_rows import extract_source_rows
-from engineering.electrical.specifications.ufgs import inspect_ufgs, create_ufgs_docx, review_ufgs_decisions
+from engineering.electrical.specifications.ufgs import (
+    inspect_ufgs, create_ufgs_docx, review_ufgs_decisions, review_ufgs_flags,
+)
 from engineering.electrical.specifications.ifc_extract import extract_electrical_ifc
 from engineering.electrical.specifications.generator_steps import check_generator_steps
 from engineering.electrical.specifications.package import review_spec_package
@@ -309,6 +311,15 @@ TOOLS = [
         output_path={"type": "string", "description": "Path for JSON report."},
     ),
     tool(
+        "review_ufgs_flags",
+        "Flag draft DOCX bracket, blank and NOTE markers and suggest matching guide blocks with adjacent "
+        "markup for manual review. Matches are not verified provenance or tailoring decisions. "
+        "See engineering/electrical/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to guide and draft review YAML."},
+        output_path={"type": "string", "description": "Path for JSON report."},
+    ),
+    tool(
         "extract_electrical_ifc",
         "Extract IFC4 space footprints, fixture placements and conduit polyline axes. "
         "Read engineering/electrical/README.md for limitations.",
@@ -435,6 +446,16 @@ TOOLS = [
         "or code compliance. Read engineering/electrical/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to ampacity-floor YAML."},
+        output_path={"type": "string", "description": "Path for JSON report."},
+    ),
+    tool(
+        "review_cable_full_fault",
+        "Compare a draft's stated current against a supplied current requirement, corrected "
+        "parallel-set ampacity and full fault duty per set using supplied duration ratings. "
+        "Use only where the cited criteria require full fault per set and equal-or-longer "
+        "duration selection. Inputs are not independently verified. See engineering/electrical/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to cable full-fault review YAML."},
         output_path={"type": "string", "description": "Path for JSON report."},
     ),
     tool(
@@ -595,7 +616,9 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)
       return clip(f"Wrote {size} bytes to {args['output_path']}\nChecker status: {report['status']}\n"
-                  f"Candidates: {len(report['candidates'])}; truncated: {report['truncated']}\n{contents}")
+                  f"Candidates: {len(report['candidates'])}; truncated: {report['truncated']}\n"
+                  f"Nearby suppressed peaks: {len(report['suppressed_nearby_peaks'])}; "
+                  f"truncated: {report['suppressed_nearby_peaks_truncated']}\n{contents}")
     if name == "check_equipment_list":
       raw = await self.session.read_file(args["input_path"])
       data = yaml.safe_load(raw.decode("utf-8"))
@@ -662,7 +685,8 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)
       return clip(f"Wrote {size} bytes to {args['output_path']}\nChecker status: {report['status']}\n{contents}")
-    if name in ("inspect_ufgs", "review_ufgs_decisions", "create_ufgs_docx", "extract_electrical_ifc", "review_spec_package", "check_generator_steps"):
+    if name in ("inspect_ufgs", "review_ufgs_decisions", "review_ufgs_flags", "create_ufgs_docx",
+                "extract_electrical_ifc", "review_spec_package", "check_generator_steps"):
       from engineering.common.validation import mapping, text
       raw = await self.session.read_file(args["input_path"])
       data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
@@ -671,6 +695,9 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
         source_key = "archive_path" if name == "review_spec_package" else "source_path"
         source_path = text(data.get(source_key), source_key)
         input_paths.append(source_path)
+      if name == "review_ufgs_flags":
+        draft_path = text(data.get("draft_path"), "draft_path")
+        input_paths.append(draft_path)
       if posixpath.normpath(self.path(args["output_path"])) in {
           posixpath.normpath(self.path(path)) for path in input_paths
       }:
@@ -684,10 +711,13 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
           size = await self.session.write_file(args["output_path"], contents)
           return (f"Wrote {size} bytes to {args['output_path']}\n"
                   "Draft only; guide choices, numbering, engineering and completeness require review.")
-        checks = {"inspect_ufgs": inspect_ufgs, "review_ufgs_decisions": review_ufgs_decisions,
-                  "extract_electrical_ifc": extract_electrical_ifc,
-                  "review_spec_package": review_spec_package}
-        report = checks[name](data, source)
+        if name == "review_ufgs_flags":
+          report = review_ufgs_flags(data, source, await self.session.read_file(draft_path))
+        else:
+          checks = {"inspect_ufgs": inspect_ufgs, "review_ufgs_decisions": review_ufgs_decisions,
+                    "extract_electrical_ifc": extract_electrical_ifc,
+                    "review_spec_package": review_spec_package}
+          report = checks[name](data, source)
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)
       return clip(f"Wrote {size} bytes to {args['output_path']}\nChecker status: {report['status']}\n{contents}")
@@ -701,7 +731,7 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
       return (f"Wrote {size} bytes to {args['output_path']}\n"
               "Checker status: partial; supplied records and formulas require independent review, "
               "not a complete conveyance study.")
-    if name in ("check_duct_bank", "check_cable_tray", "check_cable_constraints", "calculate_cable_cost", "screen_raceway_candidates", "check_cable_project", "optimize_raceway_project", "optimize_shared_thermal_project", "check_voltage_drop_circuit", "check_common_cable_constraints", "check_ampacity_floor", "check_grounding_baseline", "calculate_device_bom", "aggregate_device_observations", "review_device_assembly", "check_cable_pull", "check_conveyance_route"):
+    if name in ("check_duct_bank", "check_cable_tray", "check_cable_constraints", "calculate_cable_cost", "screen_raceway_candidates", "check_cable_project", "optimize_raceway_project", "optimize_shared_thermal_project", "check_voltage_drop_circuit", "check_common_cable_constraints", "check_ampacity_floor", "review_cable_full_fault", "check_grounding_baseline", "calculate_device_bom", "aggregate_device_observations", "review_device_assembly", "check_cable_pull", "check_conveyance_route"):
       raw = await self.session.read_file(args["input_path"])
       data = yaml.safe_load(raw.decode("utf-8"))
       checks = {
@@ -718,6 +748,7 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
           "check_conveyance_route": check_conveyance_route,
           "check_common_cable_constraints": check_common_cable_constraints,
           "check_ampacity_floor": check_ampacity_floor,
+          "review_cable_full_fault": review_cable_full_fault,
           "check_grounding_baseline": check_grounding_baseline,
           "calculate_device_bom": calculate_device_bom,
           "aggregate_device_observations": aggregate_device_observations,

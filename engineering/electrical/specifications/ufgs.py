@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from difflib import SequenceMatcher
 from hashlib import sha256
 import re
+import zipfile
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape
 
 from engineering.common.validation import InputError, check_keys, mapping, sequence, text
 from engineering.common.word_document import create_word_package
+from engineering.electrical.specifications.package import _read_docx
 
 
 _BLOCKS = {"TTL", "TXT", "ITM", "OLI", "LST", "ORG", "RID", "RTL", "DTA"}
@@ -66,6 +69,87 @@ def inspect_ufgs(data: object, source: bytes) -> dict:
             "Review the complete original XML, including notes, tables, adjacent text, brackets, "
             "tailoring and unit tags. A block can contain nested inline markup; the displayed "
             "text combines alternatives and is not an instruction to retain them."
+        ),
+    }
+
+
+def review_ufgs_flags(data: object, source: bytes, draft: bytes) -> dict:
+    data = mapping(data, "input")
+    fields = {"source_path", "source_evidence", "draft_path", "draft_evidence"}
+    check_keys(data, fields, fields, "input")
+    source_path = text(data["source_path"], "source_path")
+    source_evidence = text(data["source_evidence"], "source_evidence")
+    draft_path = text(data["draft_path"], "draft_path")
+    draft_evidence = text(data["draft_evidence"], "draft_evidence")
+    root, indexed = _read_guide(source)
+    blocks = [block for block in indexed if "NTE" not in block["ancestors"]]
+    if len(blocks) > 20000:
+        raise InputError("guide contains more than 20000 indexed non-note blocks")
+    try:
+        paragraphs = _read_docx(draft)
+    except (KeyError, ValueError, ET.ParseError, zipfile.BadZipFile, OSError, EOFError) as exc:
+        raise InputError(f"unreadable draft DOCX: {exc}") from exc
+    expected = " ".join((root.findtext("SCN") or "").upper().split())
+    first = next((" ".join(p.upper().split()) for p in paragraphs if p.strip()), "")
+    if not expected or first != expected:
+        raise InputError("draft first paragraph does not match the guide section number")
+
+    def tokens(value: str) -> set[str]:
+        return set(re.findall(r"[a-z0-9]{3,}", value.lower()[:4000]))
+
+    block_tokens = [tokens(block["text"]) for block in blocks]
+    flagged = []
+    for index, paragraph in enumerate(paragraphs):
+        reasons = []
+        if re.search(r"[\[\]]|_{3,}", paragraph):
+            reasons.append("bracket_or_blank")
+        if re.search(r"\bNOTE\s*:", paragraph, re.I):
+            reasons.append("note_marker")
+        if reasons:
+            flagged.append((index, paragraph, reasons))
+    results = []
+    for index, paragraph, reasons in flagged[:200]:
+        words = tokens(paragraph)
+        shortlist = []
+        for block_index, candidate_words in enumerate(block_tokens):
+            shared = len(words & candidate_words)
+            if shared >= 2:
+                shortlist.append((shared / max(1, len(words | candidate_words)), block_index))
+        shortlist.sort(key=lambda item: (-item[0], item[1]))
+        matches = []
+        for _, block_index in shortlist[:30]:
+            block = blocks[block_index]
+            score = SequenceMatcher(None, paragraph.lower()[:4000], block["text"].lower()[:4000],
+                                    autojunk=False).ratio()
+            if score >= 0.3:
+                matches.append((score, block_index))
+        matches.sort(key=lambda item: (-item[0], item[1]))
+        candidates = []
+        for score, block_index in matches[:3]:
+            block = blocks[block_index]
+            candidates.append({
+                "similarity": round(score, 4), "source_id": block["id"], "tag": block["tag"],
+                "ancestors": block["ancestors"], "text": block["text"], "xml": block["xml"],
+                "preceding_text": block["preceding_text"], "following_text": block["following_text"],
+                "previous_block": blocks[block_index - 1] if block_index else None,
+                "next_block": blocks[block_index + 1] if block_index + 1 < len(blocks) else None,
+            })
+        results.append({"paragraph_number": index + 1, "text": paragraph, "reasons": reasons,
+                        "previous_paragraph": paragraphs[index - 1] if index else None,
+                        "next_paragraph": paragraphs[index + 1] if index + 1 < len(paragraphs) else None,
+                        "guide_candidates": candidates})
+    return {
+        "status": "partial", "source_path": source_path, "source_evidence": source_evidence,
+        "source_sha256": sha256(source).hexdigest(), "draft_path": draft_path,
+        "draft_evidence": draft_evidence, "draft_sha256": sha256(draft).hexdigest(),
+        "section_number": expected, "flagged_count": len(flagged), "truncated": len(flagged) > 200,
+        "flags": results,
+        "limitations": (
+            "Flags bracket, underscore-blank and NOTE: markers only. Similarity-ranked guide blocks "
+            "are candidates, not verified provenance; no match does not mean text is new. Neighboring "
+            "blocks may not be alternative choices. Review the original guide, adjacent markup, project "
+            "criteria and all unflagged text. This does not select or edit options, detect every damaged "
+            "choice, verify source currency, or establish completeness or compliance."
         ),
     }
 

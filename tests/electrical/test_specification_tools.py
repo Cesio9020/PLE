@@ -12,10 +12,13 @@ from openpyxl import Workbook
 import yaml
 
 from engineering.common.validation import InputError
+from engineering.common.word_document import create_word_package
 from engineering.electrical.specifications.generator_steps import check_generator_steps
 from engineering.electrical.specifications.ifc_extract import extract_electrical_ifc
 from engineering.electrical.specifications.package import HEADERS, review_spec_package
-from engineering.electrical.specifications.ufgs import create_ufgs_docx, inspect_ufgs, review_ufgs_decisions
+from engineering.electrical.specifications.ufgs import (
+    create_ufgs_docx, inspect_ufgs, review_ufgs_decisions, review_ufgs_flags,
+)
 from harness import Agent
 
 
@@ -38,6 +41,16 @@ def edits():
     return {"source_path": "guide.SEC", "source_evidence": "test", "source_sha256": sha256(GUIDE).hexdigest(),
             "paragraphs": [{"text": p, "source_id": original["id"] if p == original["text"] else None,
                             "evidence": "test"} for p in paragraphs]}
+
+
+def flagged_draft(section="SECTION 26 20 00"):
+    body = "".join(f"<w:p><w:r><w:t>{p}</w:t></w:r></w:p>" for p in (
+        section, "Select three feet [choice].", "NOTE: unresolved.", "Xylophone [quartz nebula]."
+    ))
+    return create_word_package(
+        ('<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+         f"<w:body>{body}</w:body></w:document>").encode()
+    )
 
 
 def step_input():
@@ -122,6 +135,53 @@ class SpecificationToolsTests(unittest.TestCase):
         with self.assertRaisesRegex(InputError, "uniquely"):
             review_ufgs_decisions(request, GUIDE)
 
+    def test_flagged_draft_is_linked_to_candidate_markup_without_guessing(self):
+        data = {"source_path": "guide.SEC", "source_evidence": "test",
+                "draft_path": "draft.docx", "draft_evidence": "test"}
+        result = review_ufgs_flags(data, GUIDE, flagged_draft())
+        self.assertEqual(result["flagged_count"], 3)
+        choice = result["flags"][0]
+        self.assertEqual(choice["paragraph_number"], 2)
+        candidate = choice["guide_candidates"][0]
+        self.assertIn("<ENG>three feet</ENG>", candidate["xml"])
+        self.assertIn("[", candidate["preceding_text"])
+        self.assertIn("]", candidate["following_text"])
+        self.assertEqual(result["flags"][1]["reasons"], ["note_marker"])
+        self.assertEqual(result["flags"][2]["guide_candidates"], [])
+        self.assertIn("not verified provenance", result["limitations"])
+        with self.assertRaisesRegex(InputError, "does not match"):
+            review_ufgs_flags(data, GUIDE, flagged_draft("SECTION 26 51 00"))
+
+    def test_flag_review_dispatch_protects_both_sources(self):
+        data = {"source_path": "guide.SEC", "source_evidence": "test",
+                "draft_path": "draft.docx", "draft_evidence": "test"}
+
+        class FakeSession:
+            workdir = "/filesystem"
+            files = {"guide.SEC": GUIDE, "draft.docx": flagged_draft(), "input.yaml": yaml.safe_dump(data).encode()}
+            writes = {}
+
+            async def read_file(self, path):
+                return self.files[path]
+
+            async def write_file(self, path, value):
+                self.writes[path] = value
+                return len(value)
+
+            async def log(self, _text):
+                pass
+
+        session = FakeSession()
+        agent = Agent(session)
+        message = asyncio.run(agent.run_tool(
+            "review_ufgs_flags", {"input_path": "input.yaml", "output_path": "flags.json"}))
+        self.assertIn("Checker status: partial", message)
+        self.assertIn('"flagged_count": 3', session.writes["flags.json"])
+        for path in ("guide.SEC", "draft.docx", "input.yaml"):
+            message = asyncio.run(agent.run_tool(
+                "review_ufgs_flags", {"input_path": "input.yaml", "output_path": path}))
+            self.assertIn("must differ", message)
+
     def test_generator_sequence_calculation_and_omissions(self):
         result = check_generator_steps(step_input())
         self.assertAlmostEqual(result["steps"][0]["voltage_dip_pct"], 200 / 102)
@@ -137,6 +197,24 @@ class SpecificationToolsTests(unittest.TestCase):
         duplicate["steps"] = [["E"], ["M", "E"]]
         with self.assertRaisesRegex(InputError, "more than once"):
             check_generator_steps(duplicate)
+
+    def test_generator_caller_supplied_transfer_order(self):
+        data = step_input()
+        data["step_order_constraints"] = [
+            {"id": "transfer-order", "before": ["E"], "after": ["M"], "evidence": "test"}
+        ]
+        result = check_generator_steps(data)
+        self.assertEqual(result["step_order_checks"][0]["comparison"], "ordered")
+        data["steps"] = [["E", "M"]]
+        result = check_generator_steps(data)
+        self.assertEqual(result["comparison"], "issues_found")
+        self.assertEqual(result["step_order_checks"][0]["comparison"], "not_ordered")
+        data["steps"] = [["E"]]
+        result = check_generator_steps(data)
+        self.assertEqual(result["step_order_checks"][0]["comparison"], "inconclusive")
+        data["step_order_constraints"][0]["after"] = ["unknown"]
+        with self.assertRaisesRegex(InputError, "unknown load tag"):
+            check_generator_steps(data)
 
     def test_ifc_units_positions_space_and_axis(self):
         source, room, light, conduit = model_bytes()
@@ -185,6 +263,47 @@ class SpecificationToolsTests(unittest.TestCase):
         self.assertEqual(fixture["eligible_space_candidates"], [room_guid])
         self.assertEqual(fixture["storey_guid"], lower.GlobalId)
         self.assertEqual(report["issues"], [])
+
+    def test_fixture_inventory_uses_reference_and_preserves_unresolved(self):
+        source, room_guid, light_guid, _ = model_bytes()
+        model = ifcopenshell.file.from_string(source.decode())
+        light = model.by_guid(light_guid)
+        light.ObjectType = "not-the-reference"
+        property_value = model.create_entity(
+            "IfcPropertySingleValue", Name="Reference",
+            NominalValue=model.create_entity("IfcLabel", "L1"))
+        pset = model.create_entity("IfcPropertySet", GlobalId=ifcopenshell.guid.new(),
+                                   Name="Pset_LightFixtureTypeCommon", HasProperties=[property_value])
+        model.create_entity("IfcRelDefinesByProperties", GlobalId=ifcopenshell.guid.new(),
+                            RelatedObjects=[light], RelatingPropertyDefinition=pset)
+        missing_ref = model.create_entity("IfcLightFixture", GlobalId=ifcopenshell.guid.new(),
+                                          Name="Missing reference", ObjectType="L1",
+                                          ObjectPlacement=light.ObjectPlacement)
+        unplaced = model.create_entity("IfcLightFixture", GlobalId=ifcopenshell.guid.new(), Name="Unplaced")
+        result = extract_electrical_ifc({"source_path": "model.ifc", "source_evidence": "test"},
+                                        model.to_string().encode())
+        self.assertEqual(result["model_fixture_count"], 3)
+        self.assertEqual(result["fixture_inventory"], [{
+            "space_guid": room_guid, "reference": "L1", "quantity": 1, "fixture_guids": [light_guid],
+        }])
+        unresolved = {row["guid"]: row["reasons"] for row in result["unresolved_fixtures"]}
+        self.assertEqual(unresolved[missing_ref.GlobalId], ["missing_or_invalid_reference"])
+        self.assertEqual(unresolved[unplaced.GlobalId], ["unsupported_placement"])
+        self.assertTrue(any("unsupported local placement" in issue for issue in result["issues"]))
+
+    def test_fixture_inventory_excludes_ambiguous_room(self):
+        source, room_guid, light_guid, _ = model_bytes()
+        model = ifcopenshell.file.from_string(source.decode())
+        room = model.by_guid(room_guid)
+        model.create_entity("IfcSpace", GlobalId=ifcopenshell.guid.new(), Name="Overlapping",
+                            ObjectPlacement=room.ObjectPlacement, Representation=room.Representation,
+                            CompositionType="ELEMENT")
+        report = extract_electrical_ifc({"source_path": "model.ifc", "source_evidence": "test"},
+                                        model.to_string().encode())
+        self.assertEqual(report["fixture_inventory"], [])
+        self.assertEqual(report["unresolved_fixtures"], [{
+            "guid": light_guid, "reasons": ["missing_or_invalid_reference", "space_assignment_not_unique"],
+        }])
 
     def test_nested_package_and_unresolved_choices(self):
         wb = Workbook()

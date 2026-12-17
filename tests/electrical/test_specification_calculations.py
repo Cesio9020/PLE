@@ -139,6 +139,27 @@ class SpecificationCalculationTests(unittest.TestCase):
         with self.assertRaisesRegex(InputError, "duplicate additional load"):
             calculate_photometric_project(project, {"test.ies": photometry()})
 
+    def test_changed_watts_require_photometry_reconciliation(self):
+        data = room()
+        data["input_watts"] = 19
+        result = calculate_photometric_room(data, photometry())
+        self.assertEqual(result["photometry_watts_comparison"], "differs")
+        self.assertEqual(result["lpd_w_ft2"], 19)
+        self.assertTrue(any("verify" in issue for issue in result["issues"]))
+        project = {"rooms": [{"calculation": data, "minimum_average_fc": 1, "max_uniformity": 1,
+                              "criteria_evidence": "test"}], "inventory_evidence": "test",
+                   "inventory_complete": True, "building_lpd_limit_w_ft2": 25,
+                   "building_limit_evidence": "test", "additional_loads": []}
+        report = calculate_photometric_project(project, {"test.ies": photometry()})
+        self.assertEqual(report["building_lpd_w_ft2"], 19)
+        self.assertEqual(report["building_lpd_comparison"], "inconclusive")
+
+    def test_unreported_ies_watts_are_not_treated_as_a_match(self):
+        source = photometry().replace(b"1 1 20 0 5", b"1 1 0 0 5")
+        result = calculate_photometric_room(room(), source)
+        self.assertEqual(result["photometry_watts_comparison"], "not_reported")
+        self.assertTrue(result["issues"])
+
     def test_reject_unsupported_photometry(self):
         with self.assertRaisesRegex(InputError, "TILT=NONE"):
             calculate_photometric_room(room(), photometry().replace(b"TILT=NONE", b"TILT=INCLUDE"))

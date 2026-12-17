@@ -129,6 +129,20 @@ class SettlementToolTests(unittest.TestCase):
         self.assertIsNone(report["footings"][0]["primary_consolidation_settlement_mm"])
         self.assertEqual(report["monitoring"]["points"][0]["mapping_review"]["status"], "mismatch")
 
+    def test_footing_review_tool_reports_missing_stress_scope(self) -> None:
+        session = FakeSession()
+        data = sample_review()
+        del data["footings"][0]["stress_scope"]
+        session.files["footings.yaml"] = yaml.safe_dump(data).encode()
+        result = asyncio.run(Agent(session).run_tool(
+            "check_footing_settlement_review",
+            {"input_path": "footings.yaml", "output_path": "footing-report.json"},
+        ))
+        report = json.loads(session.writes["footing-report.json"])
+        self.assertIn("Checker status: incomplete", result)
+        self.assertIsNone(report["footings"][0]["primary_consolidation_settlement_mm"])
+        self.assertIn("stress scope is not supplied", report["footings"][0]["missing_inputs"])
+
     def test_invalid_yaml_does_not_write_report(self) -> None:
         session = FakeSession()
         session.files["invalid.yaml"] = b"layers: ["

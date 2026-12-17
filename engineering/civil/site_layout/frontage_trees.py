@@ -12,12 +12,17 @@ from engineering.common.validation import InputError, check_keys, mapping, numbe
 def review_frontage_trees(data: object) -> dict[str, Any]:
     data = mapping(data, "input")
     fields = {"criteria_evidence", "spacing_ft", "rounding", "inventory_complete", "inventory_evidence", "segments"}
-    check_keys(data, fields, fields, "input")
+    check_keys(data, fields, fields | {"irrigation", "comparison_scope"}, "input")
     criteria = text(data["criteria_evidence"], "criteria_evidence")
     spacing = number(data["spacing_ft"], "spacing_ft")
     rounding = text(data["rounding"], "rounding")
     if rounding not in {"aggregate", "per_segment"}:
         raise InputError("rounding must be aggregate or per_segment")
+    scope = text(data.get("comparison_scope", "aggregate"), "comparison_scope")
+    if scope not in {"aggregate", "per_segment"}:
+        raise InputError("comparison_scope must be aggregate or per_segment")
+    if scope == "per_segment" and rounding != "per_segment":
+        raise InputError("per_segment comparison_scope requires per_segment rounding")
     complete = data["inventory_complete"]
     if not isinstance(complete, bool):
         raise InputError("inventory_complete must be a boolean")
@@ -46,6 +51,19 @@ def review_frontage_trees(data: object) -> dict[str, Any]:
     total_trees = sum(row["trees"] for row in rows) if trees_known else None
     if total_length is not None and not math.isfinite(total_length):
         raise InputError("total length must be finite")
+    if rounding == "per_segment":
+        divisor = Fraction(str(spacing))
+        for row in rows:
+            length = row["length_ft"]
+            ratio = None if length is None else Fraction(str(length)) / divisor
+            if ratio is not None and ratio > 1_000_000_000:
+                raise InputError("required tree count exceeds the supported range")
+            segment_required = None if ratio is None else math.ceil(ratio)
+            row["trees_required"] = segment_required
+            row["conditional_count_shortfall"] = (
+                None if segment_required is None or row["trees"] is None
+                else max(segment_required - row["trees"], 0)
+            )
     if lengths_known:
         lengths = [Fraction(str(row["length_ft"])) for row in rows]
         divisor = Fraction(str(spacing))
@@ -55,20 +73,53 @@ def review_frontage_trees(data: object) -> dict[str, Any]:
         required = sum(math.ceil(value) for value in ratios)
     else:
         required = None
-    deficit = None if required is None or total_trees is None else max(required - total_trees, 0)
+    if required is None or total_trees is None:
+        deficit = None
+    elif scope == "per_segment":
+        deficit = sum(row["conditional_count_shortfall"] for row in rows)
+    else:
+        deficit = max(required - total_trees, 0)
     comparison = ("inconclusive" if not complete or deficit is None else
                   "count_shortfall" if deficit else "count_meets_supplied_ratio")
-    return {
+    result = {
         "status": "partial", "criteria_evidence": criteria, "spacing_ft": spacing,
-        "rounding": rounding, "inventory_complete": complete, "inventory_evidence": inventory,
+        "rounding": rounding, "comparison_scope": scope,
+        "inventory_complete": complete, "inventory_evidence": inventory,
         "segments": rows, "total_length_ft": total_length, "trees_counted": total_trees,
         "trees_required": required, "conditional_count_shortfall": deficit,
         "additional_trees": deficit if complete else None, "comparison": comparison,
         "limitations": (
             "Counts caller-selected segments and observations using the caller-selected ratio and "
-            "rounding, not a universal street-tree rule. Does not verify jurisdiction, frontage "
+            "rounding and comparison scope, not a universal street-tree rule. Does not verify jurisdiction, frontage "
             "eligibility, overlapping segments, actual tree positions or spacing, species, "
-            "easements, irrigation demand, source evidence or project approvals. An incomplete "
+            "easements, source evidence or project approvals. An incomplete "
             "inventory makes the comparison inconclusive."
         ),
     }
+    if "irrigation" in data:
+        item = mapping(data["irrigation"], "irrigation")
+        keys = {"gallons_per_tree_year", "baseline_gallons_per_year", "evidence"}
+        check_keys(item, keys, keys, "irrigation")
+        rate = number(item["gallons_per_tree_year"], "irrigation.gallons_per_tree_year", allow_zero=True)
+        baseline = (None if item["baseline_gallons_per_year"] is None else
+                    number(item["baseline_gallons_per_year"], "irrigation.baseline_gallons_per_year",
+                           allow_zero=True))
+        source = text(item["evidence"], "irrigation.evidence")
+        additional = deficit * rate if complete and deficit is not None else None
+        total = baseline + additional if baseline is not None and additional is not None else None
+        if any(value is not None and not math.isfinite(value) for value in (additional, total)):
+            raise InputError("irrigation demand must be finite")
+        gallons_per_acre_foot = 43560 * 1728 / 231
+        result["irrigation"] = {
+            "evidence": source, "gallons_per_tree_year": rate, "baseline_gallons_per_year": baseline,
+            "additional_gallons_per_year": additional,
+            "additional_acre_feet_per_year": additional / gallons_per_acre_foot if additional is not None else None,
+            "total_gallons_per_year": total,
+            "total_acre_feet_per_year": total / gallons_per_acre_foot if total is not None else None,
+            "limitations": "Assumes each required additional tree uses the same caller-supplied annual rate, "
+                           "and the supplied baseline excludes all additions. No source, planting, water supply "
+                           "or seasonal demand is verified.",
+        }
+    else:
+        result["limitations"] += " Irrigation demand is not assessed."
+    return result

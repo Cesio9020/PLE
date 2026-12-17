@@ -42,17 +42,29 @@ TOOLS = [
     tool(
         "review_layered_settlement",
         "Screen caller-supplied rectangular footing loads and layered elastic moduli using a 2:1 stress "
-        "distribution, and compare selected adjacent settlements. Not a complete foundation design. "
+        "distribution, optionally including an aggregate-pier upper zone, and compare selected adjacent "
+        "settlements. Not a complete foundation design. "
         "See engineering/civil/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to layered settlement YAML."},
         output_path={"type": "string", "description": "Path for partial JSON review."},
     ),
     tool(
+        "review_wall_footing_stability",
+        "Screen caller-supplied wall-footing sliding, uplift and eccentricity load cases. "
+        "Does not derive loads or soil resistance or establish foundation safety. "
+        "See engineering/civil/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to stability-review YAML."},
+        output_path={"type": "string", "description": "Path for partial JSON review."},
+    ),
+    tool(
         "review_estimate",
         "Reconcile caller-transcribed estimate rows, quantities and selected schedule prices, "
         "including carried Actual/unmatched amounts and an optional bond calculation. "
-        "Does not inspect plans, find missing items or verify prices. See engineering/civil/README.md.",
+        "Unpriced rows leave the complete subtotal and bond unresolved; the separate known-amounts "
+        "subtotal excludes them. Does not inspect plans, find missing items or verify prices. "
+        "See engineering/civil/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to estimate reconciliation YAML."},
         output_path={"type": "string", "description": "Path for partial JSON review."},
@@ -60,7 +72,9 @@ TOOLS = [
     tool(
         "review_spillway",
         "Screen caller-supplied spillway stage, freeboard and conditional broad-crested weir capacity. "
-        "Does not route floods, check apron or downstream flow, or approve a design. "
+        "Supply flow_basis and flow_basis_evidence together; only spillway_discharge is compared "
+        "with crest capacity, not basin_inflow or unknown. The caller must verify stage and flow "
+        "represent the same event. Does not route floods, check apron or downstream flow, or approve a design. "
         "See engineering/civil/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to spillway review YAML."},
@@ -69,7 +83,9 @@ TOOLS = [
     tool(
         "review_excavation_support",
         "Screen caller-supplied excavation toe geometry and conditional anchor load/bond arithmetic. "
-        "Flags penetration below the assumed soil layer; does not solve wall equilibrium or approve "
+        "Flags penetration below the assumed soil layer; optionally compares undrained strength with "
+        "a comparable source range and screens a uniform clay toe moment as a separate model. "
+        "Does not solve wall equilibrium or approve "
         "excavation. See engineering/civil/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to support-review YAML."},
@@ -78,7 +94,9 @@ TOOLS = [
     tool(
         "review_frontage_trees",
         "Reconcile supplied frontage lengths and tree counts using an explicitly chosen ratio "
-        "and rounding method. Does not verify actual planting, spacing, irrigation or approval. "
+        "and rounding method; optionally compare each segment independently with comparison_scope "
+        "per_segment and estimate irrigation from a supplied annual rate and baseline. "
+        "Does not verify actual planting, spacing, water supply or approval. "
         "See engineering/civil/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to frontage-review YAML."},
@@ -200,6 +218,8 @@ TOOLS = [
         "check_footing_settlement_review",
         "Compare supplied immediate and primary settlement components for "
         "multiple footings, supplied adjacent pairs, and monitoring readings. "
+        "A footing-specific stress_scope is required to calculate that footing's settlement; "
+        "an omitted scope or a separately scoped point leaves it incomplete. "
         "Read YAML requiring footing_schedule_evidence, required_footing_ids, "
         "adjacency_schedule_evidence, required_adjacent_pairs, "
         "total_settlement_limit_mm and evidence, "
@@ -283,7 +303,12 @@ TOOLS = [
         "or frequency. Each test requires id, lot_id, lift_id, location, ISO "
         "date, field_test_method, reference_proctor_method, field_dry_density, "
         "density_unit, moisture_percent, and evidence; material_source may be "
-        "included when established by a record. Density units must "
+        "included when established by a record. A test reported against a "
+        "different Proctor method may include reassessment_evidence for a "
+        "comparison using the independently substantiated lot reference; "
+        "the report mismatch remains flagged and source and units must match. "
+        "Moisture criteria are not assessed when material source is missing "
+        "or mismatched. Density units must "
         "match the lot reference exactly; the tool does not convert density "
         "units. It calculates relative compaction as field dry density divided "
         "by the lot's maximum dry density, times 100. It checks recorded "
@@ -305,10 +330,11 @@ TOOLS = [
 ]
 
 async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..., str]) -> str:
-    if name in ("review_footing_stress", "review_staged_consolidation", "review_layered_settlement", "review_estimate", "review_spillway"):
+    if name in ("review_footing_stress", "review_staged_consolidation", "review_layered_settlement", "review_wall_footing_stability", "review_estimate", "review_spillway"):
       from engineering.civil.geotechnical.footing_stress import review_footing_stress
       from engineering.civil.geotechnical.staged_consolidation import review_staged_consolidation
       from engineering.civil.geotechnical.layered_settlement import review_layered_settlement
+      from engineering.civil.geotechnical.wall_footing_stability import review_wall_footing_stability
       from engineering.civil.estimate_review import review_estimate
       from engineering.civil.spillway_review import review_spillway
 
@@ -318,6 +344,7 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
       checks = {"review_footing_stress": review_footing_stress,
                 "review_staged_consolidation": review_staged_consolidation,
                 "review_layered_settlement": review_layered_settlement,
+                "review_wall_footing_stability": review_wall_footing_stability,
                 "review_estimate": review_estimate, "review_spillway": review_spillway}
       report = checks[name](yaml.safe_load(raw.decode("utf-8")))
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"

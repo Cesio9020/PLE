@@ -75,6 +75,86 @@ class CivilReviewTests(unittest.TestCase):
                 with self.assertRaises(InputError):
                     review_excavation_support(data)
 
+    def test_support_flags_unexplained_undrained_strength_discrepancy(self):
+        data = support()
+        data["assumed_resistance_layer_bottom_ft"] = 99
+        data["undrained_strength_reference"] = {
+            "adopted_psf": 1400, "reference_min_psf": 900, "reference_max_psf": 1100,
+            "evidence": "synthetic comparable clay strength records",
+        }
+        result = review_excavation_support(data)
+        self.assertEqual(result["undrained_strength_reference"]["comparison"], "above_supplied_range")
+        self.assertEqual(result["bond_comparison"], "inconclusive_strength_basis")
+        data["undrained_strength_reference"]["adopted_psf"] = 1100
+        result = review_excavation_support(data)
+        self.assertEqual(result["undrained_strength_reference"]["comparison"], "within_supplied_range")
+        self.assertEqual(result["bond_comparison"], "meets_supplied_factor")
+        data["undrained_strength_reference"]["adopted_psf"] = 899
+        self.assertEqual(review_excavation_support(data)["undrained_strength_reference"]["comparison"],
+                         "below_supplied_range")
+        data["assumed_resistance_layer_bottom_ft"] = 100
+        self.assertEqual(review_excavation_support(data)["bond_comparison"], "inconclusive_layer_model")
+
+    def test_support_rejects_invalid_strength_range(self):
+        data = support()
+        data["undrained_strength_reference"] = {
+            "adopted_psf": 1400, "reference_min_psf": 1100, "reference_max_psf": 900,
+            "evidence": "synthetic",
+        }
+        with self.assertRaisesRegex(InputError, "reference_min_psf"):
+            review_excavation_support(data)
+
+    def test_support_screens_uniform_clay_toe_moment(self):
+        data = support()
+        data["assumed_resistance_layer_bottom_ft"] = 99.5
+        data["undrained_clay_toe_model"] = {
+            "shear_strength_psf": 1400, "vertical_overburden_psf": 3106,
+            "driving_moment_ft_lb_per_ft": 237293, "required_factor_of_safety": 1.5,
+            "evidence": "synthetic uniform clay model",
+        }
+        toe = review_excavation_support(data)["undrained_clay_toe_model"]
+        self.assertEqual(toe["net_pressure_psf"], 2494)
+        self.assertEqual(toe["clay_embedment_ft"], 6.5)
+        self.assertAlmostEqual(toe["clay_resistance_lb_per_ft"], 16211)
+        self.assertAlmostEqual(toe["clay_resisting_moment_ft_lb_per_ft"], 16211 * 22.75)
+        self.assertAlmostEqual(toe["clay_moment_ratio"], 16211 * 22.75 / 237293)
+        self.assertEqual(toe["comparison"], "meets_supplied_factor_in_model")
+
+        data["assumed_resistance_layer_bottom_ft"] = 100
+        toe = review_excavation_support(data)["undrained_clay_toe_model"]
+        self.assertEqual(toe["clay_embedment_ft"], 6)
+        self.assertAlmostEqual(toe["clay_resisting_moment_ft_lb_per_ft"], 2494 * 6 * 22.5)
+        self.assertEqual(toe["comparison"], "inconclusive_additional_stratum")
+        data["assumed_resistance_layer_bottom_ft"] = 106
+        toe = review_excavation_support(data)["undrained_clay_toe_model"]
+        self.assertEqual(toe["comparison"], "inconclusive_no_clay_embedment")
+        self.assertIsNone(toe["clay_resistance_lb_per_ft"])
+
+    def test_support_toe_model_rejects_nonpositive_pressure_and_flags_strength(self):
+        data = support()
+        data["assumed_resistance_layer_bottom_ft"] = 99.5
+        data["undrained_clay_toe_model"] = {
+            "shear_strength_psf": 700, "vertical_overburden_psf": 3106,
+            "driving_moment_ft_lb_per_ft": 237293, "required_factor_of_safety": 1.5,
+            "evidence": "synthetic",
+        }
+        toe = review_excavation_support(data)["undrained_clay_toe_model"]
+        self.assertEqual(toe["comparison"], "inconclusive_nonpositive_net_pressure")
+        self.assertIsNone(toe["clay_moment_ratio"])
+        data["undrained_clay_toe_model"]["shear_strength_psf"] = 1400
+        data["undrained_strength_reference"] = {
+            "adopted_psf": 1400, "reference_min_psf": 900, "reference_max_psf": 1100,
+            "evidence": "synthetic comparable clay strength records",
+        }
+        self.assertEqual(review_excavation_support(data)["undrained_clay_toe_model"]["comparison"],
+                         "inconclusive_strength_basis")
+        data["undrained_clay_toe_model"]["shear_strength_psf"] = 1100
+        toe = review_excavation_support(data)["undrained_clay_toe_model"]
+        self.assertEqual(toe["comparison"], "below_supplied_factor_in_model")
+        data["undrained_clay_toe_model"]["driving_moment_ft_lb_per_ft"] = 0
+        with self.assertRaises(InputError):
+            review_excavation_support(data)
+
     def test_frontage_rounding_missing_and_boundary(self):
         data = frontage()
         self.assertEqual(review_frontage_trees(data)["comparison"], "count_meets_supplied_ratio")
@@ -107,6 +187,63 @@ class CivilReviewTests(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(InputError):
                 review_frontage_trees(data)
 
+    def test_frontage_per_segment_shortfalls_cannot_be_offset_by_other_segments(self):
+        data = frontage()
+        data["rounding"] = "per_segment"
+        data["segments"] = [
+            {"id": "A", "length_ft": 40, "trees": 4, "evidence": "synthetic"},
+            {"id": "B", "length_ft": 40, "trees": 0, "evidence": "synthetic"},
+        ]
+        self.assertEqual(review_frontage_trees(data)["comparison"], "count_meets_supplied_ratio")
+        data["comparison_scope"] = "per_segment"
+        result = review_frontage_trees(data)
+        self.assertEqual(result["trees_required"], 4)
+        self.assertEqual(result["additional_trees"], 2)
+        self.assertEqual(result["segments"][1]["conditional_count_shortfall"], 2)
+        self.assertEqual(result["comparison"], "count_shortfall")
+        data["irrigation"] = {"gallons_per_tree_year": 1500, "baseline_gallons_per_year": 10000,
+                              "evidence": "synthetic"}
+        self.assertEqual(review_frontage_trees(data)["irrigation"]["additional_gallons_per_year"], 3000)
+        data["inventory_complete"] = False
+        result = review_frontage_trees(data)
+        self.assertEqual(result["conditional_count_shortfall"], 2)
+        self.assertIsNone(result["additional_trees"])
+        self.assertEqual(result["comparison"], "inconclusive")
+        data["segments"][1]["trees"] = None
+        result = review_frontage_trees(data)
+        self.assertIsNone(result["segments"][1]["conditional_count_shortfall"])
+        self.assertIsNone(result["irrigation"]["additional_gallons_per_year"])
+
+    def test_frontage_segment_scope_requires_segment_rounding(self):
+        data = frontage()
+        data["comparison_scope"] = "per_segment"
+        with self.assertRaisesRegex(InputError, "per_segment"):
+            review_frontage_trees(data)
+
+    def test_frontage_irrigation_requires_complete_inventory(self):
+        data = frontage()
+        data["segments"] = [{"id": "A", "length_ft": 4160, "trees": 58, "evidence": "synthetic"}]
+        data["irrigation"] = {"gallons_per_tree_year": 2000, "baseline_gallons_per_year": 1000000,
+                              "evidence": "synthetic annual rates"}
+        result = review_frontage_trees(data)
+        self.assertEqual(result["additional_trees"], 150)
+        self.assertEqual(result["irrigation"]["additional_gallons_per_year"], 300000)
+        self.assertAlmostEqual(result["irrigation"]["additional_acre_feet_per_year"], 0.920665, places=6)
+        self.assertEqual(result["irrigation"]["total_gallons_per_year"], 1300000)
+        data["inventory_complete"] = False
+        irrigation = review_frontage_trees(data)["irrigation"]
+        self.assertIsNone(irrigation["additional_gallons_per_year"])
+        self.assertIsNone(irrigation["total_gallons_per_year"])
+        data["inventory_complete"] = True
+        data["irrigation"]["baseline_gallons_per_year"] = None
+        self.assertIsNone(review_frontage_trees(data)["irrigation"]["total_gallons_per_year"])
+        data["irrigation"]["gallons_per_tree_year"] = -1
+        with self.assertRaises(InputError):
+            review_frontage_trees(data)
+        data["irrigation"]["gallons_per_tree_year"] = 1e308
+        with self.assertRaisesRegex(InputError, "must be finite"):
+            review_frontage_trees(data)
+
     def test_dispatch_and_input_protection(self):
         class Session:
             workdir = "/work"
@@ -137,6 +274,16 @@ class CivilReviewTests(unittest.TestCase):
                 self.assertIn(result_key, json.loads(session.writes["out.json"]))
                 result = asyncio.run(agent.run_tool(name, {"input_path": "in.yaml", "output_path": "./in.yaml"}))
                 self.assertIn("must differ", result)
+
+        data = frontage()
+        data["rounding"] = "per_segment"
+        data["irrigation"] = {"gallons_per_tree_year": 1500, "baseline_gallons_per_year": None,
+                              "evidence": "synthetic"}
+        session = Session(data)
+        asyncio.run(Agent(session).run_tool(
+            "review_frontage_trees", {"input_path": "in.yaml", "output_path": "out.json"}))
+        report = json.loads(session.writes["out.json"])
+        self.assertEqual(report["irrigation"]["additional_gallons_per_year"], 1500)
 
 
 if __name__ == "__main__":

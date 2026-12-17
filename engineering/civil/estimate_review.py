@@ -82,8 +82,13 @@ def _review_estimate(data: object) -> dict[str, Any]:
             "price_mode": mode, "schedule_flag": mode == "unmatched", "unresolved": unresolved,
             "plan_evidence": plan_source, "price_evidence": price_source,
         })
-    subtotal = None if any(row["unresolved"] for row in results) else sum(
-        (Decimal(row["reconciled_amount"]) for row in results), Decimal(0))
+    unresolved_row_ids = [row["id"] for row in results if row["unresolved"]]
+    known_amounts = [
+        Decimal(row["reconciled_amount"])
+        for row in results if row["reconciled_amount"] is not None
+    ]
+    known_subtotal = sum(known_amounts, Decimal(0)) if known_amounts else None
+    subtotal = None if unresolved_row_ids else known_subtotal
     bond_result = None
     if data["bond"] is not None:
         bond = mapping(data["bond"], "bond")
@@ -102,11 +107,15 @@ def _review_estimate(data: object) -> dict[str, Any]:
         bond_result = {"unrounded": None if raw_bond is None else str(raw_bond),
                        "rounded": None if rounded is None else str(rounded), "evidence": bond_evidence}
     return {
-        "status": "partial", "basis_evidence": evidence, "extension_rounding": extension_rounding, "rows": results,
+        "status": "incomplete" if unresolved_row_ids else "partial",
+        "basis_evidence": evidence, "extension_rounding": extension_rounding, "rows": results,
+        "unresolved_row_ids": unresolved_row_ids,
+        "known_amounts_subtotal": None if known_subtotal is None else str(known_subtotal),
         "reconciled_subtotal": None if subtotal is None else str(subtotal), "bond": bond_result,
         "limitations": "Uses caller-transcribed quantities, pricing matches and evidence. It does not "
         "read drawings or schedules, find omitted items, verify quantities or prices, or establish that "
         "the submitted row list is complete. Actual and unmatched schedule items retain the carried "
-        "amount; a new item without an applicable price remains unresolved. Monetary values are "
+        "amount; a new item without an applicable price remains unresolved. The known-amounts subtotal "
+        "excludes unresolved amounts and is not a complete estimate or bond basis. Monetary values are "
         "decimal strings and unit-rate line amounts are rounded half-up using the supplied increment.",
     }

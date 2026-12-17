@@ -45,7 +45,7 @@ class SourceClaimsTests(unittest.TestCase):
     def test_registry_and_harness_dispatch(self):
         names = [entry["function"]["name"] for entry in TOOLS]
         self.assertEqual(len(names), len(set(names)))
-        self.assertEqual(set(names) - {"bash", "read_file", "write_file", "edit_file"}, set(DISPATCH))
+        self.assertEqual(set(names) - {"bash", "read_file", "view_image", "write_file", "edit_file"}, set(DISPATCH))
 
         class FakeSession:
             workdir = "/work"

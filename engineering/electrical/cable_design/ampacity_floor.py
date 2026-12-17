@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
-from engineering.common.validation import InputError, check_keys, mapping, number, text
+from engineering.common.validation import InputError, check_keys, mapping, number, sequence, text
+from engineering.electrical.cable_design.thermal_installations import _integer
 
 
 def check_ampacity_floor(data: object) -> dict[str, Any]:
@@ -39,5 +41,68 @@ def check_ampacity_floor(data: object) -> dict[str, Any]:
             "caller-supplied and unverified. This compares only the explicitly selected "
             "device-rating floor; it does not determine overcurrent device selection, "
             "coordination, interrupting rating, fault duty or code compliance."
+        ),
+    }
+
+
+def review_cable_full_fault(data: object) -> dict[str, Any]:
+    data = mapping(data, "input")
+    keys = {
+        "circuit", "sets", "reported_design_current_a", "reported_evidence",
+        "required_current_a", "protection_evidence", "corrected_ampacity_per_set_a",
+        "ampacity_evidence", "fault_current_ka", "clearing_time_s", "fault_evidence",
+        "full_fault_per_set_evidence", "withstand_ratings",
+    }
+    check_keys(data, keys, keys, "input")
+    circuit = text(data["circuit"], "circuit")
+    sets = _integer(data["sets"], "sets", 1, 1000)
+    reported = number(data["reported_design_current_a"], "reported_design_current_a")
+    required = number(data["required_current_a"], "required_current_a")
+    per_set = number(data["corrected_ampacity_per_set_a"], "corrected_ampacity_per_set_a", allow_zero=True)
+    fault = number(data["fault_current_ka"], "fault_current_ka")
+    clearing = number(data["clearing_time_s"], "clearing_time_s")
+    for key in ("reported_evidence", "protection_evidence", "ampacity_evidence",
+                "fault_evidence", "full_fault_per_set_evidence"):
+        text(data[key], key)
+    total = sets * per_set
+    if not math.isfinite(total):
+        raise InputError("total ampacity exceeds the supported numeric range")
+
+    raw_ratings = sequence(data["withstand_ratings"], "withstand_ratings")
+    if len(raw_ratings) > 1000:
+        raise InputError("withstand_ratings must contain at most 1000 entries")
+    ratings = []
+    durations = set()
+    for index, raw in enumerate(raw_ratings):
+        label = f"withstand_ratings[{index}]"
+        row = mapping(raw, label)
+        fields = {"duration_s", "withstand_ka", "evidence"}
+        check_keys(row, fields, fields, label)
+        duration = number(row["duration_s"], f"{label}.duration_s")
+        if duration in durations:
+            raise InputError(f"{label}.duration_s duplicates another rating")
+        durations.add(duration)
+        ratings.append({
+            "duration_s": duration,
+            "withstand_ka": number(row["withstand_ka"], f"{label}.withstand_ka"),
+            "evidence": text(row["evidence"], f"{label}.evidence"),
+        })
+    applicable = [row for row in ratings if row["duration_s"] >= clearing]
+    selected = min(applicable, key=lambda row: row["duration_s"]) if applicable else None
+    return {
+        "status": "partial", "circuit": circuit, "inputs": dict(data),
+        "reported_current_comparison": "match" if reported == required else "mismatch",
+        "total_ampacity_a": total,
+        "ampacity_comparison": "pass" if total >= required else "fail",
+        "selected_rating": selected,
+        "fault_comparison": (
+            "inconclusive" if selected is None else "pass" if selected["withstand_ka"] >= fault else "fail"
+        ),
+        "limitations": (
+            "Assumes each identical parallel set must withstand the full supplied fault and may use "
+            "the supplied next-equal-or-longer-duration rating. No rating is interpolated. "
+            "Values, current schedule, table applicability, corrected ampacity, all route sections, "
+            "fault model, protective coordination and terminal ratings are not verified; "
+            "this is not a cable selection or engineering approval."
         ),
     }

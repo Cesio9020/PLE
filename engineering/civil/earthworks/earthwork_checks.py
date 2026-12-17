@@ -449,7 +449,9 @@ def calculate_fill_compaction_acceptance(data: object) -> dict[str, Any]:
             "moisture_percent",
             "evidence",
         }
-        check_keys(test, test_keys, test_keys | {"material_source"}, label)
+        check_keys(
+            test, test_keys, test_keys | {"material_source", "reassessment_evidence"}, label
+        )
         test_id = text(test["id"], f"{label}.id")
         if test_id in seen_test_ids:
             raise InputError(f"duplicate test record {test_id!r}")
@@ -480,6 +482,11 @@ def calculate_fill_compaction_acceptance(data: object) -> dict[str, Any]:
             allow_zero=True,
         )
         evidence = text(test["evidence"], f"{label}.evidence")
+        reassessment_evidence = (
+            text(test["reassessment_evidence"], f"{label}.reassessment_evidence")
+            if "reassessment_evidence" in test
+            else None
+        )
 
         if not required_tests:
             test_schedule_status = "not_assessed_missing_expected_schedule"
@@ -536,6 +543,8 @@ def calculate_fill_compaction_acceptance(data: object) -> dict[str, Any]:
                     "moisture_percent": moisture,
                     "evidence": evidence,
                     "relative_compaction_percent": None,
+                    "comparison_basis": "not_assessed",
+                    "reassessment_evidence": reassessment_evidence,
                     "test_method_status": "not_assessed_missing_lot_criteria",
                     "proctor_method_status": "not_assessed_missing_lot_criteria",
                     "density_unit_status": "not_assessed_missing_lot_criteria",
@@ -601,9 +610,10 @@ def calculate_fill_compaction_acceptance(data: object) -> dict[str, Any]:
                 else "does_not_match_lot_reference"
             )
         relative_compaction: float | None = None
+        comparison_basis = "not_assessed"
         if not material_source_matches:
             compaction_status = "not_assessed_material_source_mismatch_or_missing"
-        elif not proctor_matches:
+        elif not proctor_matches and reassessment_evidence is None:
             compaction_status = "not_assessed_proctor_method_mismatch"
         elif not density_units_match:
             compaction_status = "not_assessed_density_unit_mismatch"
@@ -613,6 +623,11 @@ def calculate_fill_compaction_acceptance(data: object) -> dict[str, Any]:
             )
             if not math.isfinite(relative_compaction):
                 raise InputError(f"{label} relative compaction is not finite")
+            comparison_basis = (
+                "reported_lot_reference"
+                if proctor_matches
+                else "reassessed_against_lot_reference"
+            )
             compaction_status = (
                 "meets_recorded_criterion"
                 if relative_compaction
@@ -620,11 +635,15 @@ def calculate_fill_compaction_acceptance(data: object) -> dict[str, Any]:
                 else "below_minimum"
             )
         moisture_status = (
-            "within_recorded_range"
-            if criteria["minimum_moisture_percent"]
-            <= moisture
-            <= criteria["maximum_moisture_percent"]
-            else "outside_recorded_range"
+            "not_assessed_material_source_mismatch_or_missing"
+            if not material_source_matches
+            else (
+                "within_recorded_range"
+                if criteria["minimum_moisture_percent"]
+                <= moisture
+                <= criteria["maximum_moisture_percent"]
+                else "outside_recorded_range"
+            )
         )
 
         has_failure = (
@@ -635,11 +654,7 @@ def calculate_fill_compaction_acceptance(data: object) -> dict[str, Any]:
                 and relative_compaction
                 < criteria["minimum_relative_compaction_percent"]
             )
-            or not (
-                criteria["minimum_moisture_percent"]
-                <= moisture
-                <= criteria["maximum_moisture_percent"]
-            )
+            or moisture_status == "outside_recorded_range"
         )
         has_unassessed = relative_compaction is None
         outcome = (
@@ -683,6 +698,8 @@ def calculate_fill_compaction_acceptance(data: object) -> dict[str, Any]:
                 "moisture_percent": moisture,
                 "evidence": evidence,
                 "relative_compaction_percent": relative_compaction,
+                "comparison_basis": comparison_basis,
+                "reassessment_evidence": reassessment_evidence,
                 "test_method_status": test_method_status,
                 "proctor_method_status": proctor_status,
                 "density_unit_status": density_unit_status,
@@ -807,6 +824,10 @@ def calculate_fill_compaction_acceptance(data: object) -> dict[str, Any]:
             lot_outcome = "not_assessed_no_test_records"
         elif (
             all(outcome == "meets_recorded_criteria" for outcome in lot_outcomes)
+            and all(
+                test["proctor_method_status"] == "matches_lot_reference"
+                for test in lot_tests
+            )
             and all(
                 sampling["status"] == "meets_recorded_frequency"
                 for sampling in lot_sampling

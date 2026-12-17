@@ -396,6 +396,8 @@ attributes across test, model and certification evidence:
 
 ```yaml
 assembly_id: synthetic-wall
+model_scope: companion run
+required_attributes: [leaf_thickness, cavity_contents, ties]
 attributes:
   - name: leaf_thickness
     test: {value: 50, unit: mm, source: test report section 2}
@@ -406,6 +408,13 @@ attributes:
     model: null
     certification: {value: open air, unit: description, source: certification section 1}
 ```
+
+`model_scope` identifies the model being compared; do not conflate a companion
+run with another project model. `required_attributes` is a caller-supplied list
+of names to review. Its coverage report identifies names missing from the
+`attributes` list; a present attribute may still have missing or conflicting
+evidence. If omitted, coverage is `not_declared`. Neither the list nor model
+scope is verified, and listing every supplied name does not prove completeness.
 
 Use `null` for missing evidence. Distinct names and a source for each supplied
 value are required. The report flags differences, unit incompatibility and
@@ -535,6 +544,38 @@ curve, and `pass` only if all these limited checks pass. `status` remains
 source revisions, choose the velocity criterion, size temporary bypasses, or
 check pressure ratings, pump power, filtration, chemistry, discharge,
 scheduling or safety. A pass is neither a complete flushing plan nor approval.
+
+# Equipment rental by calendar day
+
+`review_equipment_rental` allocates caller-supplied daily unit rates across
+circuit activities. Times are hours from the supplied mobilisation origin;
+calendar day `k` is `[24*k, 24*(k+1))`. Provide every activity during which
+the unit is held, including idle holding periods if applicable. Supply one
+activity per unit when several units serve a circuit.
+
+```yaml
+basis_evidence: "synthetic calendar-day rental terms"
+units:
+  - {id: S1, daily_rate: 100, evidence: "synthetic vendor rate"}
+activities:
+  - {id: a, unit_id: S1, circuit_id: C1, start_h: 23, finish_h: 25, evidence: "synthetic schedule"}
+  - {id: b, unit_id: S1, circuit_id: C2, start_h: 25, finish_h: 28, evidence: "synthetic schedule"}
+```
+
+Each used unit is charged once per occupied calendar day. Within each day,
+overlapping intervals for the same unit and circuit are merged, then the
+daily rate is divided between circuits in proportion to their merged hours.
+Simultaneous use by different circuits is flagged; any apportionment for a
+conflicted day is provisional, not a feasible schedule. Conflicts are counted
+per overlapping interval per day; at most 50 examples are returned, with a
+truncation flag. Monetary amounts and hours are decimal strings, calculated
+with 28-digit precision and no currency rounding.
+
+This is a partial ledger of supplied activity periods and rates. It does not
+infer missing holding periods, check fleet availability or other resources,
+validate inputs against sources, calculate other project costs, or approve
+the schedule. If the contract charges continuously between delivery and
+return instead of by supplied activity days, this method is not sufficient.
 
 # Fixed-load cooling-tower point
 

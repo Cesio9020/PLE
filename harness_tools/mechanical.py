@@ -77,7 +77,8 @@ TOOLS = [
     tool(
         "review_fire_assembly",
         "Compare caller-transcribed test, model and certification assembly attributes and source references. "
-        "Missing, different or incomparable attributes are flagged; agreement is unverified. "
+        "Optionally identify the model scope and a required-attribute list; missing, different or incomparable "
+        "attributes are flagged, and agreement is unverified. "
         "See engineering/mechanical/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to assembly evidence YAML."},
@@ -122,6 +123,15 @@ TOOLS = [
         "establish design compliance.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to plant limit-check YAML."},
+        output_path={"type": "string", "description": "Path for partial JSON report."},
+    ),
+    tool(
+        "review_equipment_rental",
+        "Apportion caller-supplied equipment daily rates across circuit activities using 24-hour "
+        "calendar days, merging same-circuit overlap and flagging simultaneous cross-circuit use. "
+        "Does not verify schedule completeness or equipment availability. See engineering/mechanical/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to rental review YAML."},
         output_path={"type": "string", "description": "Path for partial JSON report."},
     ),
     tool(
@@ -269,9 +279,12 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
           report = review_fire_assembly(data)
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)
+      coverage = (f" Assembly coverage: {report['coverage']['comparison']}; "
+                  f"missing attributes: {report['coverage']['missing_attributes']}.\n"
+                  if name == "review_fire_assembly" else "")
       return clip(f"Wrote {size} bytes to {args['output_path']}\n"
                   "Checker status: partial; sources and engineering applicability require review.\n"
-                  f"{contents}")
+                  f"{coverage}{contents}")
     if name == "calculate_chiller_eir":
       from engineering.common.validation import check_keys, mapping, text
       from engineering.mechanical.hvac.chiller_eir import calculate_chiller_eir
@@ -349,6 +362,16 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
           "Verify sources and all unchecked design requirements.\n"
           f"{contents}"
       )
+    if name == "review_equipment_rental":
+      from engineering.mechanical.pcw_flushing.equipment_rental import review_equipment_rental
+
+      if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
+        raise InputError("output_path must differ from input_path")
+      raw = await self.session.read_file(args["input_path"])
+      report = review_equipment_rental(yaml.safe_load(raw.decode("utf-8")))
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(f"Wrote {size} bytes to {args['output_path']}\nChecker status: partial\n{contents}")
     if name == "check_pcw_flush_hydraulics":
       from engineering.mechanical.pcw_flushing.hydraulics import check_pcw_flush_hydraulics
 

@@ -231,6 +231,7 @@ class ConveyanceTests(unittest.TestCase):
         self.assertEqual(report["comparison"], "issues_found")
         self.assertTrue(any("C01: no cable pulls" in issue for issue in report["issues"]))
         self.assertTrue(any("C05: expected one EMT alternative" in issue for issue in report["issues"]))
+
         self.assertTrue(any("Register citation" in issue for issue in report["issues"]))
 
         rows = data["rows"]
@@ -254,10 +255,115 @@ class ConveyanceTests(unittest.TestCase):
         payload = create_conveyance_workbook(data, template())
         report = review_conveyance_coverage({"workbook_path": "w.xlsx", "evidence": "synthetic"}, payload)
         self.assertEqual(report["comparison"], "selected_coverage_present", report["issues"])
-        rows["Structures"].append({"item_id": "C01", "structure_id": "MH1", "kind": "MH"})
+        rows["Structures"].append({"item_id": "C01", "structure_id": "MH1", "kind": "MH",
+                                   "x_ft": 0.5, "y_ft": 0, "protective_system": "box"})
         payload = create_conveyance_workbook(data, template())
         report = review_conveyance_coverage({"workbook_path": "w.xlsx", "evidence": "synthetic"}, payload)
         self.assertTrue(any("C01: pulls do not connect" in issue for issue in report["issues"]))
+        rows["Pulls"][0]["to_id"] = "MH1"
+        rows["Pulls"].append({**rows["Pulls"][0], "pull_id": "P2", "from_id": "MH1", "to_id": "END"})
+        payload = create_conveyance_workbook(data, template())
+        report = review_conveyance_coverage({"workbook_path": "w.xlsx", "evidence": "synthetic"}, payload)
+        self.assertEqual(report["comparison"], "selected_coverage_present", report["issues"])
+
+    def test_workbook_coverage_flags_text_markup_used_in_cost_arithmetic(self):
+        workbook = load_workbook(BytesIO(create_conveyance_workbook(cost_input(), template())))
+        workbook["Alternatives"]["T2"] = "=(Q2+R2+S2)*Markups!$B$9*Markups!$B$10"
+        workbook["Alternatives"]["T3"] = '=IF(A3="*Markups!B10",1,2)'
+        workbook["Alternatives"]["K3"] = 100
+        workbook["LaborRates"]["G2"] = 42
+        output = BytesIO()
+        workbook.save(output)
+        report = review_conveyance_coverage(
+            {"workbook_path": "w.xlsx", "evidence": "synthetic"}, output.getvalue())
+        self.assertTrue(any("Alternatives!T2" in issue and "Markups!B10" in issue
+                            for issue in report["issues"]), report["issues"])
+        self.assertTrue(any("Alternatives!K3" in issue and "formula" in issue
+                            for issue in report["issues"]), report["issues"])
+        self.assertTrue(any("LaborRates!G2" in issue and "formula" in issue
+                            for issue in report["issues"]), report["issues"])
+        self.assertFalse(any("Alternatives!T3" in issue and "Markups!B10" in issue
+                             for issue in report["issues"]), report["issues"])
+
+    def test_workbook_coverage_flags_route_and_recommended_length_conflicts(self):
+        data = cost_input()
+        data["rows"]["Segments"].extend([
+            {"item_id": "C01", "seg_no": 1, "method": "CE", "route": "0,0; 10,0"},
+            {"item_id": "C01", "seg_no": 2, "method": "CE", "route": "11,0; 20,0"},
+        ])
+        data["rows"]["Structures"].append(
+            {"item_id": "C01", "structure_id": "MH1", "kind": "MH", "x_ft": 5, "y_ft": 7})
+        data["rows"]["Alternatives"][0]["length_ft"] = 200
+        report = review_conveyance_coverage(
+            {"workbook_path": "w.xlsx", "evidence": "synthetic"},
+            create_conveyance_workbook(data, template()))
+        self.assertTrue(any("C01" in issue and "segments" in issue and "gap" in issue
+                            for issue in report["issues"]), report["issues"])
+        self.assertTrue(any("C01" in issue and "MH1" in issue and "route" in issue
+                            for issue in report["issues"]), report["issues"])
+        self.assertTrue(any("C01" in issue and "length" in issue and "200" in issue
+                            for issue in report["issues"]), report["issues"])
+
+    def test_workbook_coverage_flags_unprotected_manhole(self):
+        data = cost_input()
+        data["rows"]["Structures"].append(
+            {"item_id": "C01", "structure_id": "MH1", "kind": "MH", "protective_system": "none"})
+        report = review_conveyance_coverage(
+            {"workbook_path": "w.xlsx", "evidence": "synthetic"},
+            create_conveyance_workbook(data, template()))
+        self.assertTrue(any("C01" in issue and "MH1" in issue and "protective system" in issue
+                            for issue in report["issues"]), report["issues"])
+        data["rows"]["Structures"][0]["protective_system"] = "box"
+        report = review_conveyance_coverage(
+            {"workbook_path": "w.xlsx", "evidence": "synthetic"},
+            create_conveyance_workbook(data, template()))
+        self.assertFalse(any("C01" in issue and "MH1" in issue and "protective system" in issue
+                             for issue in report["issues"]), report["issues"])
+
+    def test_workbook_route_screen_handles_rounding_and_invalid_geometry(self):
+        data = cost_input()
+        data["rows"]["Segments"].extend([
+            {"item_id": "C01", "seg_no": 1, "method": "CE", "route": "0,0; 10,0"},
+            {"item_id": "C01", "seg_no": 2, "method": "CE", "route": "10.1,0; 20,0"},
+        ])
+        data["rows"]["Structures"].append(
+            {"item_id": "C01", "structure_id": "MH1", "kind": "MH", "x_ft": 5, "y_ft": 0.1})
+        data["rows"]["Alternatives"][0]["length_ft"] = 100.05
+        review = lambda: review_conveyance_coverage(
+            {"workbook_path": "w.xlsx", "evidence": "synthetic"},
+            create_conveyance_workbook(data, template()))["issues"]
+        issues = review()
+        self.assertFalse(any("endpoint gap" in issue or "from the supplied plan route" in issue
+                             or "reconcile measurement bases" in issue for issue in issues), issues)
+        data["rows"]["Segments"][1]["route"] = "not a route"
+        issues = review()
+        self.assertTrue(any("invalid or unsupported route" in issue for issue in issues), issues)
+        self.assertFalse(any("from the supplied plan route" in issue for issue in issues), issues)
+
+    def test_workbook_coverage_flags_duplicate_self_and_disconnected_pulls(self):
+        data = cost_input()
+        rows = data["rows"]
+        rows["Segments"].append({"item_id": "C01", "seg_no": 1, "method": "CE", "route": "0,0; 1,0"})
+        base_pull = {"item_id": "C01", "length_ft": 1, "max_tension_lb": 1,
+                     "max_sidewall_lb_per_ft": 0, "jam_ratio": 3, "fill_pct": 30}
+        rows["Pulls"].append({**base_pull, "pull_id": "P1", "from_id": "START", "to_id": "END"})
+        rows["Structures"].extend([
+            {"item_id": "C01", "structure_id": "R1", "kind": "RISER_POLE"},
+            {"item_id": "C01", "structure_id": "R2", "kind": "RISER_POLE"},
+        ])
+        for extra, expected in (
+            ({"pull_id": "P2", "from_id": "END", "to_id": "START"}, "duplicate pull connection"),
+            ({"pull_id": "P2", "from_id": "START", "to_id": "START"}, "same endpoint"),
+            ({"pull_id": "P2", "from_id": "R1", "to_id": "R2"}, "pulls do not connect"),
+        ):
+            with self.subTest(extra=extra):
+                rows["Pulls"].append({**base_pull, **extra})
+                payload = create_conveyance_workbook(data, template())
+                report = review_conveyance_coverage(
+                    {"workbook_path": "w.xlsx", "evidence": "synthetic"}, payload)
+                self.assertTrue(any("C01:" in issue and expected in issue for issue in report["issues"]),
+                                report["issues"])
+                rows["Pulls"].pop()
 
     def test_workbook_dispatch(self):
         class FakeSession:

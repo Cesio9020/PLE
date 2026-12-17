@@ -27,6 +27,95 @@ def fixture(x_min):
 
 
 class IFCGeometryCandidatesTests(unittest.TestCase):
+    def test_inventory_detects_size_variants_in_wrong_rows(self):
+        layout = example()
+        for building, width in zip(layout["buildings"], (0.6, 0.8)):
+            building["footprint"] = {"x_min": 0, "y_min": 0, "x_max": width, "y_max": 1.2}
+            building["height_m"] = 2
+        model = ifcopenshell.file.from_string(create_site_ifc(layout))
+        standard, wide = [item.Representation for item in model.by_type("IfcBuilding")]
+        for x, y, representation in [(0, 0, wide), (2, 0, wide),
+                                      (0, 3, standard), (2, 3, standard)]:
+            point = model.create_entity("IfcCartesianPoint", Coordinates=(float(x), float(y), 0.0))
+            axis = model.create_entity("IfcAxis2Placement3D", Location=point)
+            placement = model.create_entity("IfcLocalPlacement", RelativePlacement=axis)
+            model.create_entity("IfcFurniture", GlobalId=ifcopenshell.guid.new(), ObjectType="Rack",
+                                PredefinedType="USERDEFINED", Representation=representation,
+                                ObjectPlacement=placement)
+        data = {
+            "ifc_path": "model.ifc", "ifc_class": "IfcFurniture", "object_type": "Rack",
+            "overlap_tolerance_mm": 2, "evidence": "synthetic row schedule",
+            "inventory": {
+                "expected_count": 4, "size_tolerance_mm": 1,
+                "sizes": [
+                    {"name": "standard", "dimensions_mm": [600, 1200, 2000], "count": 2},
+                    {"name": "wide", "dimensions_mm": [800, 1200, 2000], "count": 2},
+                ],
+                "rows": [
+                    {"name": "A", "bounds_min_mm": [0, 0], "bounds_max_mm": [4000, 1200],
+                     "count": 2, "size_counts": {"standard": 1, "wide": 1}},
+                    {"name": "B", "bounds_min_mm": [0, 3000], "bounds_max_mm": [4000, 4200],
+                     "count": 2, "size_counts": {"standard": 1, "wide": 1}},
+                ],
+            },
+        }
+        source = model.to_string().encode()
+        inventory = check_ifc_geometry_candidates(data, source)["inventory"]
+        self.assertTrue(inventory["count_matches"])
+        self.assertTrue(all(size["count_matches"] for size in inventory["sizes"]))
+        rows = inventory["rows"]
+        self.assertFalse(rows["matches"])
+        self.assertTrue(all(row["count_matches"] for row in rows["regions"]))
+        self.assertEqual([[size["observed_count"] for size in row["sizes"]]
+                          for row in rows["regions"]], [[0, 2], [2, 0]])
+        self.assertTrue(all(not row["size_counts_match"] for row in rows["regions"]))
+
+        data["inventory"]["rows"][0]["size_counts"] = {"standard": 0, "wide": 2}
+        data["inventory"]["rows"][1]["size_counts"] = {"standard": 2, "wide": 0}
+        self.assertTrue(check_ifc_geometry_candidates(data, source)["inventory"]["rows"]["matches"])
+        del data["inventory"]["rows"][1]["size_counts"]
+        rows = check_ifc_geometry_candidates(data, source)["inventory"]["rows"]
+        self.assertTrue(rows["matches"])
+        self.assertNotIn("size_counts_match", rows["regions"][1])
+
+    def test_inventory_rejects_inconsistent_row_size_counts(self):
+        data, source = fixture(49)
+        data["inventory"] = {
+            "expected_count": 2, "size_tolerance_mm": 1,
+            "sizes": [{"name": "a", "dimensions_mm": [60000, 75000, 9000], "count": 1},
+                      {"name": "b", "dimensions_mm": [60000, 75000, 3000], "count": 1}],
+            "rows": [{"name": "A", "bounds_min_mm": [0, 0], "bounds_max_mm": [100000, 100000],
+                      "count": 2, "size_counts": {"a": 2, "b": 0}}],
+        }
+        with self.assertRaisesRegex(InputError, "size totals"):
+            check_ifc_geometry_candidates(data, source)
+        data["inventory"]["rows"][0]["size_counts"] = {"a": 1}
+        with self.assertRaisesRegex(InputError, "size names"):
+            check_ifc_geometry_candidates(data, source)
+        data["inventory"]["rows"][0]["size_counts"] = {"a": 0, "b": 1}
+        with self.assertRaisesRegex(InputError, "sum to the row count"):
+            check_ifc_geometry_candidates(data, source)
+        del data["inventory"]["sizes"]
+        del data["inventory"]["size_tolerance_mm"]
+        with self.assertRaisesRegex(InputError, "size_counts requires sizes"):
+            check_ifc_geometry_candidates(data, source)
+
+    def test_inventory_row_size_screen_reports_ambiguous_and_unmatched(self):
+        data, source = fixture(49)
+        data["inventory"] = {
+            "expected_count": 2, "size_tolerance_mm": 1,
+            "sizes": [{"name": "a", "dimensions_mm": [60000, 75000, 9000], "count": 1},
+                      {"name": "b", "dimensions_mm": [75000, 60000, 9000], "count": 1}],
+            "rows": [{"name": "A", "bounds_min_mm": [0, 0], "bounds_max_mm": [200000, 100000],
+                      "count": 2, "size_counts": {"a": 1, "b": 1}}],
+        }
+        rows = check_ifc_geometry_candidates(data, source)["inventory"]["rows"]
+        self.assertFalse(rows["matches"])
+        self.assertTrue(rows["regions"][0]["count_matches"])
+        self.assertEqual(len(rows["regions"][0]["ambiguous_size_ids"]), 1)
+        self.assertEqual(len(rows["regions"][0]["unmatched_size_ids"]), 1)
+        self.assertFalse(rows["regions"][0]["size_counts_match"])
+
     def test_six_expected_rows_detect_four_populated_rows(self):
         layout = example()
         layout["buildings"][0]["footprint"] = {"x_min": 0, "y_min": 0, "x_max": 0.6, "y_max": 1.2}
@@ -320,6 +409,17 @@ class IFCGeometryCandidatesTests(unittest.TestCase):
         report = json.loads(session.writes["out.json"])
         self.assertEqual(len(report["candidate_pairs"]), 1)
         self.assertEqual(len(report["solid_intersections"]), 1)
+        data["inventory"]["size_tolerance_mm"] = 1
+        data["inventory"]["sizes"] = [
+            {"name": "a", "dimensions_mm": [60000, 75000, 9000], "count": 2},
+            {"name": "b", "dimensions_mm": [60000, 75000, 3000], "count": 1},
+        ]
+        data["inventory"]["rows"][0]["size_counts"] = {"a": 1, "b": 1}
+        data["inventory"]["rows"][1]["size_counts"] = {"a": 1, "b": 0}
+        result = asyncio.run(Agent(session).run_tool(
+            "check_ifc_geometry_candidates", {"input_path": "input.yaml", "output_path": "out.json"}))
+        self.assertIn("Row-size mismatches:", result)
+        self.assertFalse(json.loads(session.writes["out.json"])["inventory"]["rows"]["matches"])
         result = asyncio.run(Agent(session).run_tool(
             "check_ifc_geometry_candidates", {"input_path": "input.yaml", "output_path": "./model.ifc"}))
         self.assertIn("output_path must differ from the input and IFC paths", result)

@@ -111,6 +111,20 @@ def find_symbol_candidates(data: object, template_bytes: bytes, plan_bytes: byte
                    search_box[0] + x + tw, search_box[1] + y + th],
         "score": score,
     } for x, y, score in selected[:limit]]
+    accepted = np.zeros(scores.shape, dtype=bool)
+    for x, y, _ in selected[:limit]:
+        accepted[y, x] = True
+    local_peaks = (scores >= threshold) & (
+        scores == maximum_filter(scores, size=3, mode="constant", cval=-1)
+    )
+    nearby = maximum_filter(accepted, size=2 * spacing + 1, mode="constant", cval=0)
+    suppressed_y, suppressed_x = np.nonzero(local_peaks & nearby & ~accepted)
+    suppressed_order = np.argsort(scores[suppressed_y, suppressed_x])[::-1]
+    suppressed = [{
+        "box_px": [search_box[0] + int(suppressed_x[i]), search_box[1] + int(suppressed_y[i]),
+                   search_box[0] + int(suppressed_x[i]) + tw, search_box[1] + int(suppressed_y[i]) + th],
+        "score": float(scores[suppressed_y[i], suppressed_x[i]]),
+    } for i in suppressed_order[:limit]]
     return {
         "status": "partial", "symbol_label": symbol, "template_path": template_path, "plan_path": plan_path,
         "template_sha256": sha256(template_bytes).hexdigest(), "plan_sha256": sha256(plan_bytes).hexdigest(),
@@ -118,11 +132,15 @@ def find_symbol_candidates(data: object, template_bytes: bytes, plan_bytes: byte
         "template_box_px": list(template_box), "search_box_px": list(search_box),
         "minimum_score": threshold, "minimum_spacing_px": spacing,
         "truncated": truncated, "candidates": candidates,
+        "suppressed_nearby_peaks": suppressed,
+        "suppressed_nearby_peaks_truncated": len(suppressed_order) > limit,
         "limitations": (
             "Candidates only, not device counts. Uses grayscale normalized correlation at one "
             "fixed scale and orientation in the selected region. Similar symbols and background "
             "geometry can produce false matches; other scales, rotations, obscured symbols and "
             "items below the supplied threshold can be missed. The score is not a probability. "
+            "Nearby suppressed peaks may be separate symbols or duplicate responses to one symbol; "
+            "they are not an exhaustive list of missed matches. "
             "Legend identity, match lines, addenda, keyed notes, conditions and completeness "
             "require independent review."
         ),

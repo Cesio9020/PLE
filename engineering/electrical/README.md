@@ -235,6 +235,27 @@ It does not decide which options are correct, establish that a deletion is
 appropriate, or account for all cross-block and table semantics. A complete
 decision list is not proof of a complete or correct specification.
 
+`review_ufgs_flags` helps review a draft against the corresponding supplied
+guide without editing either file:
+
+```yaml
+source_path: /filesystem/guide.SEC
+source_evidence: "current guide and revision"
+draft_path: /filesystem/section.docx
+draft_evidence: "draft section"
+```
+
+It flags bracket, underscore-blank and `NOTE:` markers in the draft and
+returns up to three similarity-ranked guide candidates per flagged paragraph,
+including their source IDs, XML, adjacent text and neighboring indexed blocks.
+It also reports hashes of both files. Only the first 200 flagged paragraphs are
+returned; `flagged_count` and `truncated` disclose omitted flags. Candidates
+are leads, not verified provenance, and neighboring blocks are not necessarily
+alternatives. Inspect the original guide and project criteria before recording
+explicit retain/edit/omit decisions. Missing markers do not prove a choice was
+resolved correctly; deleted options, contradictory alternatives and damaged
+wording may not be detected.
+
 `create_ufgs_docx` requires the original guide plus a manually authored,
 ordered paragraph list. Each paragraph has the exact literal text, an
 inspected `source_id` or `null` for a new paragraph, and evidence for the
@@ -280,7 +301,16 @@ positions/orientations and geometric space candidates, and explicit
 diameters. Unsupported geometry and ambiguous fixture candidates are reported,
 not inferred. Fixture candidates use the horizontal projection and vertical
 extent of a space and, when available, matching IFC storey relationships, not
-explicit room containment; both geometric and filtered candidates are reported. Projected area and vertical
+explicit room containment; both geometric and filtered candidates are reported.
+The fixture inventory groups uniquely assigned candidates by room GUID and
+the fixture's `Pset_LightFixtureTypeCommon.Reference`, listing contributing
+fixture GUIDs. Missing references, ambiguous spaces and unsupported placements
+are listed separately in `unresolved_fixtures`; tags and object types are not
+silently substituted. Grouped counts are model candidates, not verified room
+assignments or proof that the model includes every luminaire. Reconcile the
+references with the issued luminaire schedule and independently review the
+model and design.
+Projected area and vertical
 extent do not establish floor plan or ceiling geometry. Nominal conduit
 diameter is not necessarily usable internal diameter.
 
@@ -322,7 +352,21 @@ steps: [[E], [M]]
 
 Each listed load must appear once; emergency loads must be in step 1. The
 report flags missing loads and exceeded supplied dip, recovery or total-running
-limits. It does not establish that the schedule is complete or that the
+limits. Optional source-backed ordering constraints can require all loads in
+one group to occur in an earlier step than all loads in another:
+
+```yaml
+step_order_constraints:
+  - id: transfer-order
+    before: [E]
+    after: [M]
+    evidence: "reviewed transfer-switch sequence requirement"
+```
+
+Missing constrained loads make the ordering comparison inconclusive. The
+ordering check does not verify elapsed seconds or demonstrate that individual
+loads can be staged after their transfer switch closes; separately substantiate
+the transfer delay, starter controls and settings. The screen does not establish that the schedule is complete or that the
 emergency classification, generator, limit or calculation method applies,
 optimize step count, or check restoration timing.
 
@@ -428,6 +472,12 @@ row-by-row uniform re-layout is used. A 1e-9-ft tolerance is used at the grid
 count boundary to avoid losing grid points through IFC unit-conversion
 roundoff. The report includes integrated luminaire flux, direct and
 interreflected illuminance, average/minimum, uniformity and room LPD.
+The report compares the supplied input watts with the LM-63 header watts using
+a 1e-6 absolute and relative numerical tolerance. A difference or nonpositive
+header wattage is flagged for review: it does not prove that the photometry is
+wrong, but the listed candela distribution cannot be assumed to describe a
+different luminaire merely because its input wattage was changed. A match also
+does not establish that the photometry applies.
 
 `calculate_photometric_project` takes a list of these room calculations and
 the relevant target and maximum uniformity for each. It applies PCB-01's 10%
@@ -452,7 +502,8 @@ The abbreviated `calculation` above must be replaced with a complete room
 mapping. Include all additional connected interior lighting loads not already
 counted in the room calculations, with verified counts, watts and evidence;
 avoid double counting. Supply `additional_loads: []` only after confirming
-there are none. An unconfirmed inventory or an omitted `additional_loads` field
+there are none. An unconfirmed inventory, an omitted `additional_loads` field,
+or a room whose supplied watts do not match a positive LM-63 header wattage
 makes the building LPD comparison inconclusive. The calculated LPD remains a
 partial subtotal if data are missing. Neither tool extracts IFC geometry or criteria automatically,
 checks obstructions, selects a minimum fixture count, establishes whether a
@@ -722,6 +773,13 @@ actual images; the values above are only an example. Templates must be
 The tool returns candidate boxes, normalized grayscale correlation scores,
 source hashes and whether results were truncated. The minimum spacing is a
 Chebyshev distance between match origins; nearby matches may be suppressed.
+`suppressed_nearby_peaks` exposes threshold-passing local peaks near returned
+candidates, up to `max_candidates`; its separate truncation flag reports when
+more such peaks exist. These peaks can represent distinct nearby devices or
+duplicate responses, and do not enumerate all missed symbols. Review them
+individually; reducing spacing can help expose close symbols but also increases
+duplicate responses. Never deduplicate different sheets by raw pixel distance:
+use the issued match-line ownership and verified drawing registration.
 It searches at **one scale and orientation**. Scores are not probabilities,
 and results are **not counts**: backgrounds or similar symbols can match, and
 small, rotated, obscured or low-scoring symbols can be missed. Review every
@@ -1384,11 +1442,26 @@ applicability require independent engineering and estimating review.
 `workbook_path` and `evidence`. It checks for C01–C07, the 34 specified
 item/type alternatives, a recommendation, route segments, pulls and takeoff
 rows, and Register citations explicitly assigned to an item, `ALL`, or
-`C01-C07`. For non-overhead routes it checks that listed pull endpoints form
-a connected simple chain including listed manholes and pull boxes. Other
+`C01-C07`. It compares numeric Items and recommended-alternative route lengths
+(differences over 0.1 ft are flagged for reconciliation), parses supplied
+plan-route polylines, and flags endpoint gaps or structures over 0.15 ft
+from the supplied plan route. These tolerances accommodate coordinate rounding,
+not construction tolerances; the plan check does not account for elevations,
+risers or swept bends and cannot verify that the route itself is correct.
+It flags manholes without a declared slope or box under the issued
+PCSFA-IEDS 4.12 basis of an 8 ft excavation. The selected protection, soil,
+groundwater and excavation limits still require independent review.
+For non-overhead routes it checks that all listed pull endpoints form
+a connected simple chain including listed manholes and pull boxes; duplicate
+connections and pulls with the same endpoint at both ends are flagged. Other
 `applies_to` wording is not inferred; overhead chains are not checked.
-Even `selected_coverage_present` does not verify row values, formula results,
-source applicability, omitted structures or engineering correctness.
+It also checks that the required cost and loaded-rate cells contain formulas,
+and flags direct multiplication or division by nonnumeric text in a Markups
+value. This is a limited static screen: it does not calculate the workbook or
+check other bad references or arithmetic. Even `selected_coverage_present`
+does not verify row values, formula results, source applicability, omitted
+structures or engineering correctness. Review the report separately for every
+item's recommendation and required alternatives, hours, rates and costs.
 
 ## Segmented voltage-drop cases
 
@@ -1946,6 +2019,39 @@ mapping to each circuit, with `device_rating_a`, `device_floor_applies`,
 and evidence and each selected group's calculated ampacity are used. Missing
 bases are reported in `device_floor_not_checked_circuits`; they are not
 silently treated as verified.
+
+## Full-fault cable review
+
+`review_cable_full_fault` compares a draft's stated design current with a
+caller-supplied required current, then compares total corrected ampacity and
+the selected cable's full fault withstand per set. Use only where the
+documented criteria require the full fault on each set and the equal-or-next-
+longer tabulated duration. For example:
+
+```yaml
+circuit: "synthetic feeder"
+sets: 3
+reported_design_current_a: 560
+reported_evidence: "synthetic draft"
+required_current_a: 640
+protection_evidence: "synthetic current schedule"
+corrected_ampacity_per_set_a: 198.645
+ampacity_evidence: "synthetic corrected table"
+fault_current_ka: 16.5
+clearing_time_s: 0.5
+fault_evidence: "synthetic fault and clearing time"
+full_fault_per_set_evidence: "synthetic full-duty and duration criteria"
+withstand_ratings:
+  - {duration_s: 0.25, withstand_ka: 19.9, evidence: "synthetic table"}
+  - {duration_s: 0.5, withstand_ka: 14.1, evidence: "synthetic table"}
+```
+
+An empty list or a table with no duration at least as long as the clearing
+time makes the fault result inconclusive. The tool does not verify source
+revision, table completeness or applicability, cable identity, thermal
+corrections, termination ratings, fault assumptions or coordination. It
+does not select or approve a cable. Extract and check current source rows
+before supplying them; don't rely on an older draft's setting.
 
 ## Shared-thermal grounding baseline audit
 

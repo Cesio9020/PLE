@@ -56,6 +56,35 @@ class SymbolCandidateTests(unittest.TestCase):
         self.assertEqual(len(result["candidates"]), 1)
         self.assertTrue(result["truncated"])
 
+    def test_spacing_exposes_nearby_suppressed_peaks_for_review(self):
+        data, template, _ = example()
+        pixels = np.array(Image.open(BytesIO(template)))
+        plan = np.full((30, 45), 255, dtype=np.uint8)
+        plan[5:13, 7:15] = pixels
+        plan[5:13, 20:28] = pixels
+        data.update(search_box_px=[0, 0, 45, 30], minimum_spacing_px=20)
+        result = find_symbol_candidates(data, template, png(plan))
+        self.assertEqual(len(result["candidates"]), 1)
+        boxes = {tuple(c["box_px"]) for c in result["candidates"] + result["suppressed_nearby_peaks"]}
+        self.assertEqual(boxes, {(7, 5, 15, 13), (20, 5, 28, 13)})
+        self.assertFalse(result["suppressed_nearby_peaks_truncated"])
+
+        data["minimum_spacing_px"] = 0
+        result = find_symbol_candidates(data, template, png(plan))
+        self.assertEqual(len(result["candidates"]), 2)
+        self.assertEqual(result["suppressed_nearby_peaks"], [])
+
+    def test_suppressed_peak_limit_is_reported(self):
+        data, template, _ = example()
+        pixels = np.array(Image.open(BytesIO(template)))
+        plan = np.full((40, 50), 255, dtype=np.uint8)
+        for x in (4, 17, 30):
+            plan[5:13, x:x + 8] = pixels
+        data.update(search_box_px=[0, 0, 50, 40], minimum_spacing_px=30, max_candidates=1)
+        result = find_symbol_candidates(data, template, png(plan))
+        self.assertEqual(len(result["suppressed_nearby_peaks"]), 1)
+        self.assertTrue(result["suppressed_nearby_peaks_truncated"])
+
     def test_invalid_images_boxes_and_constant_template_are_rejected(self):
         data, template, plan = example()
         with self.assertRaisesRegex(InputError, "could not read"):
@@ -90,6 +119,7 @@ class SymbolCandidateTests(unittest.TestCase):
         agent = Agent(session)
         message = asyncio.run(agent.run_tool("find_symbol_candidates", {"input_path": "in.yaml", "output_path": "out.json"}))
         self.assertIn("Candidates: 2", message)
+        self.assertIn("Nearby suppressed peaks: 0", message)
         self.assertEqual(len(json.loads(session.writes["out.json"])["candidates"]), 2)
         message = asyncio.run(agent.run_tool("find_symbol_candidates", {"input_path": "in.yaml", "output_path": "/project/plan.png"}))
         self.assertIn("output_path must differ", message)

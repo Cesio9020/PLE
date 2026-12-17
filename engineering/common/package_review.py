@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import io
 import csv
+import json
+import math
 import zipfile
 import zlib
 from xml.etree import ElementTree
@@ -19,6 +21,37 @@ from engineering.common.validation import InputError, check_keys, mapping, seque
 
 MAX_MEMBERS = 10000
 MAX_UNCOMPRESSED = 512 * 1024 * 1024
+JSON_TYPES = {"object", "array", "string", "number", "integer", "boolean", "null"}
+
+
+def _json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        result[key] = value
+    return result
+
+
+def _json_float(value: str) -> float:
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError("JSON numbers must be finite")
+    return result
+
+
+def _json_constant(value: str) -> None:
+    raise ValueError(f"invalid JSON constant {value}")
+
+
+def _json_matches(value: object, kind: str) -> bool:
+    if kind == "null":
+        return value is None
+    if kind == "boolean":
+        return isinstance(value, bool)
+    if kind in {"number", "integer"}:
+        return not isinstance(value, bool) and isinstance(value, (int, float) if kind == "number" else int)
+    return isinstance(value, {"object": dict, "array": list, "string": str}[kind])
 
 
 def _bounded_zip(archive: zipfile.ZipFile) -> list[zipfile.ZipInfo]:
@@ -38,12 +71,12 @@ def review_package(data: object, contents: bytes) -> dict:
     specs = {}
     for raw in sequence(data["files"], "files"):
         row = mapping(raw, "file")
-        check_keys(row, {"name", "format"}, {"name", "format", "sheets", "headers"}, "file")
+        check_keys(row, {"name", "format"}, {"name", "format", "sheets", "headers", "required_fields"}, "file")
         name = text(row["name"], "file.name")
         kind = text(row["format"], f"{name}.format")
         if "/" in name or "\\" in name or name in (".", "..") or name in specs:
             raise InputError("file names must be distinct root-level names")
-        if kind not in {"xlsx", "dxf", "pdf", "markdown", "csv"}:
+        if kind not in {"xlsx", "dxf", "pdf", "markdown", "csv", "json"}:
             raise InputError(f"{name}: unsupported format {kind!r}")
         if not name.lower().endswith("." + ("md" if kind == "markdown" else kind)):
             raise InputError(f"{name}: extension does not match format")
@@ -51,6 +84,18 @@ def review_package(data: object, contents: bytes) -> dict:
             raise InputError(f"{name}: sheets are only supported for XLSX")
         if kind != "csv" and "headers" in row:
             raise InputError(f"{name}: headers are only supported for CSV")
+        if kind != "json" and "required_fields" in row:
+            raise InputError(f"{name}: required_fields are only supported for JSON")
+        required_fields = {}
+        if kind == "json":
+            for key, raw_type in mapping(row.get("required_fields", {}), f"{name}.required_fields").items():
+                key = text(key, f"{name} field name")
+                field_type = text(raw_type, f"{name}.{key} type")
+                if field_type not in JSON_TYPES:
+                    raise InputError(f"{name}.{key}: unsupported JSON type {field_type!r}")
+                if key in required_fields:
+                    raise InputError(f"{name}: required field names must be distinct")
+                required_fields[key] = field_type
         headers = []
         if kind == "csv":
             headers = [text(header, f"{name} header") for header in sequence(row.get("headers"), f"{name}.headers")]
@@ -66,7 +111,7 @@ def review_package(data: object, contents: bytes) -> dict:
                 sheets[sheet] = headers
             if not sheets:
                 raise InputError(f"{name}: sheets must not be empty")
-        specs[name] = {"format": kind, "sheets": sheets, "headers": headers}
+        specs[name] = {"format": kind, "sheets": sheets, "headers": headers, "required_fields": required_fields}
     if not specs:
         raise InputError("files must not be empty")
     if not isinstance(contents, bytes):
@@ -123,6 +168,16 @@ def review_package(data: object, contents: bytes) -> dict:
                             issues.append(f"{name}: CSV headers differ from contract")
                         for _ in reader:
                             pass
+                    elif spec["format"] == "json":
+                        document = json.loads(payload.decode("utf-8-sig"), object_pairs_hook=_json_object,
+                                              parse_float=_json_float, parse_constant=_json_constant)
+                        if not isinstance(document, dict):
+                            raise ValueError("JSON root must be an object")
+                        for key, field_type in spec["required_fields"].items():
+                            if key not in document:
+                                issues.append(f"{name}: missing required JSON field {key}")
+                            elif not _json_matches(document[key], field_type):
+                                issues.append(f"{name}: JSON field {key} must be {field_type}")
                     elif spec["format"] == "dxf":
                         drawing = ezdxf.read(io.StringIO(payload.decode("utf-8-sig")))
                         drawing.modelspace()
@@ -146,7 +201,8 @@ def review_package(data: object, contents: bytes) -> dict:
         "source": {"path": path, "sha256": hashlib.sha256(contents).hexdigest()},
         "evidence": evidence, "checked_files": checked, "issues": issues,
         "limitations": (
-            "Checks only the explicitly supplied filenames, readable formats, sheet names and first-row headers. "
+            "Checks only explicitly supplied filenames, readable formats, sheet names, first-row headers and "
+            "required top-level JSON field types. "
             "The supplied contract is not verified. Data rows, drawings, PDF contents, engineering correctness, "
             "completeness, code compliance and approval are not evaluated."
         ),
