@@ -42,6 +42,15 @@ TOOLS = [
         output_path={"type": "string", "description": "Path for partial JSON review."},
     ),
     tool(
+        "review_roof_deck_zones",
+        "Read final NORDECK/DC-2 roof zone rows from XLSX or a submission ZIP and screen specified "
+        "attachment and perimeter rules. Opening-edge zones and roof bounds require caller verification. "
+        "Partial only; see engineering/structural/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to zone review YAML."},
+        output_path={"type": "string", "description": "Path for partial JSON review."},
+    ),
+    tool(
         "screen_roof_snow",
         "Screen IFC roof cells against supplied rectangular obstruction and parapet drifts "
         "using DC-2 criteria. Partial only, not a deck design; see engineering/structural/README.md.",
@@ -339,6 +348,24 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
       size = await self.session.write_file(args["output_path"], contents)
       return clip(f"Wrote {size} bytes to {args['output_path']}\n"
                   "Checker status: partial; inspect regularization, geometry and load-path limitations.\n")
+    if name == "review_roof_deck_zones":
+      from engineering.structural.diaphragms.roof_deck_screen import review_roof_deck_zones
+
+      raw = await self.session.read_file(args["input_path"])
+      data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
+      source_path = text(data.get("source_path"), "source_path")
+      if posixpath.normpath(self.path(args["output_path"])) in {
+          posixpath.normpath(self.path(args["input_path"])), posixpath.normpath(self.path(source_path))
+      }:
+        raise InputError("output_path must differ from input_path and source_path")
+      source = await self.session.read_file(self.path(source_path))
+      report = review_roof_deck_zones(data, source)
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      issue_rows = sum(bool(row["issues"]) for row in report["rows"])
+      return clip(f"Wrote {size} bytes to {args['output_path']}\n"
+                  f"Checker status: partial; {issue_rows} rows need review; "
+                  f"{len(report['unknown_opening_edge_zone_ids'])} unknown opening-edge zone IDs.\n{contents}")
     if name == "screen_roof_deck":
       from engineering.structural.diaphragms.roof_deck_screen import screen_roof_deck
 

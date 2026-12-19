@@ -2,13 +2,21 @@
 
 import asyncio
 from pathlib import Path
+import shlex
 import tempfile
 import unittest
 from unittest.mock import patch
 import zipfile
 
+import ifcopenshell.api
 import taskbridge
-from harness import Agent, Reply, named_deliverables
+from harness import Agent, IFC_GENERATOR_CHECK_SCRIPT, Reply, ifc_generator_deliverable, named_deliverables
+
+
+IFC_GENERATOR_INSTRUCTION = (
+    "Deliverables:\nOne self-contained Python script at `output/solution.py` that builds the model "
+    "with ifcopenshell and writes one IFC4 file to `sys.argv[1]`."
+)
 
 
 def write_docx(path):
@@ -134,6 +142,160 @@ class CompletionTests(unittest.TestCase):
             ["/filesystem/output/report.pdf", "output/results.xlsx"],
         )
         self.assertEqual(named_deliverables("Read output/results.xlsx."), [])
+
+    def test_explicit_ifc_output_gets_schema_validation(self):
+        instruction = "Read `input/model.ifc`. Submit `submission/model.ifc`."
+        self.assertEqual(named_deliverables(instruction), ["submission/model.ifc"])
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root, "submission", "model.ifc")
+            output.parent.mkdir()
+            model = ifcopenshell.api.run("project.create_file", version="IFC4")
+            project = ifcopenshell.api.run("root.create_entity", model, ifc_class="IfcProject", name="Project")
+            valid = model.to_string()
+            output.write_text(valid.replace(f"'{project.GlobalId}'", "$", 1))
+            session = LocalSession(root, instruction)
+            issues = asyncio.run(Agent(session).deliverable_issues(["submission/model.ifc"]))
+            self.assertTrue(any("IFC EXPRESS validation" in issue for issue in issues), issues)
+            output.write_text(valid)
+            self.assertEqual(asyncio.run(Agent(session).deliverable_issues(["submission/model.ifc"])), [])
+
+    def test_extracts_only_explicit_standalone_ifc_generator(self):
+        self.assertEqual(ifc_generator_deliverable(IFC_GENERATOR_INSTRUCTION), "output/solution.py")
+        self.assertIn("output/solution.py", named_deliverables(IFC_GENERATOR_INSTRUCTION))
+        expected_output = (
+            "Expected output\n\nOne self-contained Python script at output/solution.py that builds the model "
+            "with ifcopenshell and writes one IFC4 file to sys.argv[1] (default output/model.ifc)."
+        )
+        self.assertEqual(ifc_generator_deliverable(expected_output), "output/solution.py")
+        self.assertEqual(named_deliverables(expected_output), ["output/solution.py"])
+        sentence = IFC_GENERATOR_INSTRUCTION.split("\n", 1)[1]
+        self.assertEqual(ifc_generator_deliverable("Deliverables:\n- " + sentence), "output/solution.py")
+        self.assertIsNone(ifc_generator_deliverable("Read " + sentence))
+        self.assertIsNone(ifc_generator_deliverable("The input is " + sentence))
+        self.assertIsNone(ifc_generator_deliverable("Inputs:\n" + sentence))
+        self.assertIsNone(ifc_generator_deliverable("Deliverables:\nInputs:\n" + sentence))
+        self.assertIsNone(ifc_generator_deliverable("Expected output:\nInputs:\n" + sentence))
+        self.assertIsNone(ifc_generator_deliverable(IFC_GENERATOR_INSTRUCTION + " It is provided as a reference."))
+        self.assertIsNone(ifc_generator_deliverable("Read `output/solution.py` and generate an IFC4 file."))
+        self.assertIsNone(ifc_generator_deliverable(IFC_GENERATOR_INSTRUCTION.replace("sys.argv[1]", "a file")))
+
+    def test_ifc_generator_checks_model_and_preserves_task_files(self):
+        class TrackingSession(LocalSession):
+            async def read_file(self, path):
+                self.generated_path = Path(path)
+                return await super().read_file(path)
+
+        model = ifcopenshell.api.run("project.create_file", version="IFC4")
+        project = ifcopenshell.api.run("root.create_entity", model, ifc_class="IfcProject", name="Project")
+        storey = ifcopenshell.api.run("root.create_entity", model, ifc_class="IfcBuildingStorey", name="Storey")
+        ifcopenshell.api.run("aggregate.assign_object", model, products=[storey], relating_object=project)
+        segment = ifcopenshell.api.run("root.create_entity", model, ifc_class="IfcDuctSegment", name="Duct")
+        uncontained = model.to_string()
+        ifcopenshell.api.run("spatial.assign_container", model, products=[segment], relating_structure=storey)
+        valid = model.to_string()
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root, "output")
+            output.mkdir()
+            script = output / "solution.py"
+            original = output / "model.ifc"
+            original.write_text("existing output")
+            session = TrackingSession(root, IFC_GENERATOR_INSTRUCTION)
+
+            def write_generator(contents):
+                script.write_text(
+                    "import pathlib, sys\n"
+                    "pathlib.Path('side-file').write_text('temporary')\n"
+                    f"pathlib.Path(sys.argv[1]).write_text({contents!r} + ' ' * 120000)\n"
+                )
+
+            write_generator(uncontained)
+            issues = asyncio.run(Agent(session).deliverable_issues(["output/solution.py"]))
+            self.assertTrue(any("uncontained" in issue for issue in issues), issues)
+            self.assertFalse(session.generated_path.parent.exists())
+            write_generator(valid)
+            self.assertEqual(asyncio.run(Agent(session).deliverable_issues(["output/solution.py"])), [])
+            self.assertFalse(session.generated_path.parent.exists())
+            self.assertEqual(original.read_text(), "existing output")
+            self.assertFalse(Path(root, "side-file").exists())
+
+            write_generator(valid.replace("ISO-10303-21;", "invalid", 1))
+            issues = asyncio.run(Agent(session).deliverable_issues(["output/solution.py"]))
+            self.assertTrue(any("IFC parsing failed" in issue for issue in issues), issues)
+            write_generator(valid.replace(f"'{project.GlobalId}'", "$", 1))
+            issues = asyncio.run(Agent(session).deliverable_issues(["output/solution.py"]))
+            self.assertTrue(any("IFC EXPRESS validation" in issue for issue in issues), issues)
+
+    def test_ifc_generator_reports_missing_output_and_failure(self):
+        with tempfile.TemporaryDirectory() as root:
+            script = Path(root, "output", "solution.py")
+            script.parent.mkdir()
+            session = LocalSession(root, IFC_GENERATOR_INSTRUCTION)
+            issues = asyncio.run(Agent(session).deliverable_issues(["output/solution.py"]))
+            self.assertTrue(any("not found" in issue for issue in issues), issues)
+            script.write_text("pass\n")
+            issues = asyncio.run(Agent(session).deliverable_issues(["output/solution.py"]))
+            self.assertTrue(any("did not write" in issue for issue in issues), issues)
+            script.write_text("import sys\nsys.stdout.write('x' * 200000)\nraise RuntimeError('fixture failure')\n")
+            issues = asyncio.run(Agent(session).deliverable_issues(["output/solution.py"]))
+            self.assertTrue(any("fixture failure" in issue for issue in issues), issues)
+            marker = Path(root, "marker")
+            script.write_text(f"from pathlib import Path\nPath({str(marker)!r}).touch()\n")
+            reference = LocalSession(root, "Inputs:\n" + IFC_GENERATOR_INSTRUCTION.split("\n", 1)[1])
+            self.assertEqual(asyncio.run(Agent(reference).deliverable_issues(["output/solution.py"])), [])
+            self.assertFalse(marker.exists())
+
+    def test_ifc_generator_respects_time_budget_and_timeout(self):
+        class LimitedSession(LocalSession):
+            limits = {"exec_timeout_sec": 10}
+
+            def time_left(self):
+                return self.remaining
+
+        with tempfile.TemporaryDirectory() as root:
+            script = Path(root, "output", "solution.py")
+            script.parent.mkdir()
+            script.write_text("import time\ntime.sleep(10)\n")
+            session = LimitedSession(root, IFC_GENERATOR_INSTRUCTION)
+            session.remaining = 182
+            issues = asyncio.run(Agent(session).deliverable_issues(["output/solution.py"]))
+            self.assertTrue(any("insufficient time" in issue for issue in issues), issues)
+            session.remaining = 300
+            issues = asyncio.run(Agent(session).deliverable_issues(["output/solution.py"]))
+            self.assertTrue(any("exceeded 5 seconds" in issue for issue in issues), issues)
+
+    def test_ifc_generator_uses_available_task_time_up_to_300_seconds(self):
+        class TrackingSession(LocalSession):
+            def __init__(self, workdir, cap, remaining):
+                super().__init__(workdir, IFC_GENERATOR_INSTRUCTION)
+                self.limits = {"exec_timeout_sec": cap}
+                self.remaining = remaining
+                self.generator_budget = None
+                self.exec_timeout = None
+
+            def time_left(self):
+                return self.remaining
+
+            async def exec(self, command, timeout):
+                parts = shlex.split(command)
+                if len(parts) > 2 and parts[2] == IFC_GENERATOR_CHECK_SCRIPT:
+                    self.generator_budget = int(parts[-1])
+                    self.exec_timeout = timeout
+                    return {"exit_code": 0, "output": '{"status":"unverified","detail":"test timeout"}'}
+                return await super().exec(command, timeout)
+
+        with tempfile.TemporaryDirectory() as root:
+            script = Path(root, "output", "solution.py")
+            script.parent.mkdir()
+            script.write_text("# generator\n")
+            for cap, remaining, expected in ((600, 1000, 300), (600, 260, 165), (95, 1000, 90)):
+                with self.subTest(cap=cap, remaining=remaining):
+                    session = TrackingSession(root, cap, remaining)
+                    agent = Agent(session)
+                    agent.finish_margin = 30
+                    issues = asyncio.run(agent.deliverable_issues(["output/solution.py"]))
+                    self.assertEqual(session.generator_budget, expected)
+                    self.assertEqual(session.exec_timeout, expected + 5)
+                    self.assertTrue(any("unverified: test timeout" in issue for issue in issues), issues)
 
     def test_explicit_non_word_output_requires_nonempty_file_at_exact_path(self):
         with tempfile.TemporaryDirectory() as root:

@@ -75,7 +75,7 @@ def check_site_ifc(layout: object, source: bytes) -> dict[str, Any]:
     if model.schema != "IFC4":
         issues.append("IFC schema is not IFC4")
     logger = ifcopenshell.validate.json_logger()
-    ifcopenshell.validate.validate(model, logger)
+    ifcopenshell.validate.validate(model, logger, express_rules=True)
     if logger.statements:
         issues.append(f"IFC schema validation reported {len(logger.statements)} issue(s)")
     projects = model.by_type("IfcProject")

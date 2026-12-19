@@ -3,16 +3,33 @@
 from __future__ import annotations
 
 from collections import defaultdict
+import csv
+import hashlib
+import io
+import re
 from typing import Any
+import zipfile
+import zlib
 
 from engineering.common.validation import InputError, check_keys, mapping, sequence, text
 from engineering.electrical.device_takeoff.device_bom import _integer
+from engineering.electrical.device_takeoff.package_contract import LOCATION_HEADERS, TAKEOFF_HEADERS
 
 
-def aggregate_device_observations(data: object) -> dict[str, Any]:
+def _comparison(mode: str, observed: int, actual: int) -> str:
+    return (
+        "below_reviewed_minimum" if mode == "minimum" and actual < observed else
+        "at_least_reviewed_count" if mode == "minimum" else
+        "matches_reviewed_count" if actual == observed else "differs_from_reviewed_count"
+    )
+
+
+def aggregate_device_observations(data: object, archive_bytes: bytes | None = None) -> dict[str, Any]:
     data = mapping(data, "input")
     fields = {"evidence", "legend", "observations"}
-    check_keys(data, fields, fields, "input")
+    check_keys(data, fields, fields | {"takeoff_reconciliation"}, "input")
+    if ("takeoff_reconciliation" in data) != (archive_bytes is not None):
+        raise InputError("takeoff_reconciliation and archive bytes must be supplied together")
     evidence = text(data["evidence"], "evidence")
     legend = sequence(data["legend"], "legend")
     if not legend or len(legend) > 10000:
@@ -80,7 +97,137 @@ def aggregate_device_observations(data: object) -> dict[str, Any]:
         locations[(sheet, mark, bay, condition)] += count
         conditions[(mark, condition)] += count
 
-    return {
+    reconciliation = None
+    if "takeoff_reconciliation" in data:
+        config = mapping(data["takeoff_reconciliation"], "takeoff_reconciliation")
+        check_keys(config, {"archive_path", "checks"}, {"archive_path", "checks", "location_checks"},
+                   "takeoff_reconciliation")
+        archive_path = text(config["archive_path"], "takeoff_reconciliation.archive_path")
+        checks = sequence(config["checks"], "takeoff_reconciliation.checks")
+        location_checks = sequence(config.get("location_checks", []), "takeoff_reconciliation.location_checks")
+        if (not checks and not location_checks) or len(checks) > 10000 or len(location_checks) > 10000:
+            raise InputError("reconciliation requires checks or location_checks, each with at most 10000 entries")
+        if not isinstance(archive_bytes, bytes) or len(archive_bytes) > 10_000_000:
+            raise InputError("takeoff archive must be bytes and at most 10 MB")
+        try:
+            with zipfile.ZipFile(io.BytesIO(archive_bytes)) as archive:
+                members = archive.infolist()
+                names = [entry.filename for entry in members]
+                if len(names) > 10000 or len(names) != len(set(names)):
+                    raise ValueError("archive has too many or duplicate members")
+                info = archive.getinfo("takeoff.csv")
+                if info.is_dir() or info.file_size > 2_000_000:
+                    raise ValueError("takeoff.csv must be a file of at most 2 MB")
+                payload = archive.read(info)
+                location_payload = None
+                if location_checks:
+                    info = archive.getinfo("locations.csv")
+                    if info.is_dir() or info.file_size > 2_000_000:
+                        raise ValueError("locations.csv must be a file of at most 2 MB")
+                    location_payload = archive.read(info)
+            reader = csv.reader(io.StringIO(payload.decode("utf-8-sig"), newline=""), strict=True)
+            if next(reader, []) != TAKEOFF_HEADERS:
+                raise ValueError("takeoff.csv headers differ from the expected contract")
+            reported: dict[str, int] = {}
+            for index, row in enumerate(reader, start=2):
+                if index > 10001 or len(row) != 3:
+                    raise ValueError(f"takeoff.csv row {index} has unsupported dimensions")
+                mark = text(row[0], f"takeoff.csv row {index} type_mark")
+                text(row[1], f"takeoff.csv row {index} description")
+                if mark in reported:
+                    raise ValueError(f"takeoff.csv duplicates type mark {mark!r}")
+                if not re.fullmatch(r"[0-9]{1,10}", row[2].strip()):
+                    raise ValueError(f"takeoff.csv row {index} quantity must be a nonnegative integer")
+                reported[mark] = _integer(int(row[2]), f"takeoff.csv row {index} quantity", minimum=0)
+            reported_locations: dict[tuple[str, str, str, str], int] = {}
+            if location_payload is not None:
+                reader = csv.reader(io.StringIO(location_payload.decode("utf-8-sig"), newline=""), strict=True)
+                if next(reader, []) != LOCATION_HEADERS:
+                    raise ValueError("locations.csv headers differ from the expected contract")
+                for index, row in enumerate(reader, start=2):
+                    if index > 10001 or len(row) != 5:
+                        raise ValueError(f"locations.csv row {index} has unsupported dimensions")
+                    sheet, mark, bay, condition = (
+                        text(value, f"locations.csv row {index} {name}")
+                        for value, name in zip(row[:4], LOCATION_HEADERS[:4])
+                    )
+                    key = (sheet, mark, bay, condition)
+                    if key in reported_locations:
+                        raise ValueError(f"locations.csv duplicates location key {key!r}")
+                    if not re.fullmatch(r"[0-9]{1,10}", row[4].strip()):
+                        raise ValueError(f"locations.csv row {index} count must be a nonnegative integer")
+                    reported_locations[key] = _integer(int(row[4]), f"locations.csv row {index} count", minimum=0)
+        except (zipfile.BadZipFile, KeyError, OSError, RuntimeError, UnicodeError, csv.Error,
+                ValueError, zlib.error) as exc:
+            raise InputError(f"takeoff reconciliation failed: {exc}") from exc
+        results = []
+        seen_checks = set()
+        for index, raw_check in enumerate(checks):
+            label = f"takeoff_reconciliation.checks[{index}]"
+            check = mapping(raw_check, label)
+            check_keys(check, {"type_mark", "mode"}, {"type_mark", "mode"}, label)
+            mark = text(check["type_mark"], f"{label}.type_mark")
+            mode = text(check["mode"], f"{label}.mode")
+            if mark not in marks:
+                raise InputError(f"{label}.type_mark is not in the supplied legend")
+            if mark in seen_checks:
+                raise InputError(f"{label}.type_mark duplicates another check")
+            if mode not in {"minimum", "exact"}:
+                raise InputError(f"{label}.mode must be minimum or exact")
+            seen_checks.add(mark)
+            observed, actual = totals[mark], reported.get(mark, 0)
+            results.append({"type_mark": mark, "mode": mode, "reviewed_count": observed,
+                            "reported_count": actual, "row_present": mark in reported,
+                            "comparison": _comparison(mode, observed, actual)})
+        reconciliation = {
+            "archive_path": archive_path, "archive_sha256": hashlib.sha256(archive_bytes).hexdigest(),
+            "takeoff_sha256": hashlib.sha256(payload).hexdigest(), "checks": results,
+            "issue_count": sum(row["comparison"] in {"below_reviewed_minimum", "differs_from_reviewed_count"}
+                               for row in results),
+        }
+        if location_checks:
+            location_results = []
+            seen_location_checks: set[tuple[str, str, str]] = set()
+            reviewed_groups: dict[tuple[str, str, str], int] = defaultdict(int)
+            reported_groups: dict[tuple[str, str, str], int] = defaultdict(int)
+            for source, groups in ((locations, reviewed_groups), (reported_locations, reported_groups)):
+                for (sheet, mark, _bay, condition), count in source.items():
+                    groups[(mark, "sheet", sheet)] += count
+                    groups[(mark, "condition", condition)] += count
+            for index, raw_check in enumerate(location_checks):
+                label = f"takeoff_reconciliation.location_checks[{index}]"
+                check = mapping(raw_check, label)
+                check_keys(check, {"type_mark", "mode"}, {"type_mark", "mode", "sheet", "condition"}, label)
+                if ("sheet" in check) == ("condition" in check):
+                    raise InputError(f"{label} must specify exactly one of sheet or condition")
+                dimension = "sheet" if "sheet" in check else "condition"
+                value = text(check[dimension], f"{label}.{dimension}")
+                mark = text(check["type_mark"], f"{label}.type_mark")
+                mode = text(check["mode"], f"{label}.mode")
+                if mark not in marks:
+                    raise InputError(f"{label}.type_mark is not in the supplied legend")
+                if mode not in {"minimum", "exact"}:
+                    raise InputError(f"{label}.mode must be minimum or exact")
+                check_key = (mark, dimension, value)
+                if check_key in seen_location_checks:
+                    raise InputError(f"{label} duplicates another location check")
+                seen_location_checks.add(check_key)
+                observed = reviewed_groups.get(check_key, 0)
+                actual = reported_groups.get(check_key, 0)
+                location_results.append({
+                    "type_mark": mark, dimension: value, "mode": mode, "reviewed_count": observed,
+                    "reported_count": actual, "row_present": check_key in reported_groups,
+                    "comparison": _comparison(mode, observed, actual),
+                })
+            assert location_payload is not None
+            reconciliation["locations_sha256"] = hashlib.sha256(location_payload).hexdigest()
+            reconciliation["location_checks"] = location_results
+            reconciliation["issue_count"] += sum(
+                row["comparison"] in {"below_reviewed_minimum", "differs_from_reviewed_count"}
+                for row in location_results
+            )
+
+    result = {
         "status": "partial", "evidence": evidence, "legend": dict(marks),
         "takeoff_rows": [
             {"type_mark": mark, "description": item["description"], "quantity": totals[mark]}
@@ -103,3 +250,11 @@ def aggregate_device_observations(data: object) -> dict[str, Any]:
             "counted. No engineering compliance or correct takeoff is established."
         ),
     }
+    if reconciliation is not None:
+        reconciliation["limitations"] = (
+            "Only selected caller-reviewed counts are compared: minimum assumes counted observations "
+            "are distinct; exact assumes the caller's review is complete for the selected scope. "
+            "Omitted rows are compared as zero. Neither mode validates the drawings or final package."
+        )
+        result["takeoff_reconciliation"] = reconciliation
+    return result

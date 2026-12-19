@@ -823,7 +823,12 @@ def calculate_fill_compaction_acceptance(data: object) -> dict[str, Any]:
         elif not lot_outcomes:
             lot_outcome = "not_assessed_no_test_records"
         elif (
-            all(outcome == "meets_recorded_criteria" for outcome in lot_outcomes)
+            bool(lot_sampling)
+            and all(
+                test["lift_id"] in criteria["lift_ids"]
+                for test in lot_tests
+            )
+            and all(outcome == "meets_recorded_criteria" for outcome in lot_outcomes)
             and all(
                 test["proctor_method_status"] == "matches_lot_reference"
                 for test in lot_tests

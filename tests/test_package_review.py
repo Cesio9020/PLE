@@ -131,6 +131,43 @@ class PackageReviewTests(unittest.TestCase):
         self.assertTrue(any("unexpected sheet Unrequested" in issue for issue in issues))
         self.assertTrue(any("headers differ" in issue for issue in issues))
 
+    def test_key_value_sheets_check_values_and_allow_extra_sheets(self):
+        config, files = example()
+        config["files"][0] = {
+            "name": "schedule.xlsx", "format": "xlsx",
+            "sheets": {"Scenarios": ["hours"]},
+            "key_value_sheets": {"Design": {"Load": "number", "Method": "string"}},
+            "allow_extra_sheets": True,
+        }
+
+        def workbook(rows):
+            book = Workbook()
+            book.active.title = "Design"
+            for row in rows:
+                book.active.append(row)
+            book.create_sheet("Scenarios").append(["hours"])
+            book.create_sheet("Notes")
+            stream = io.BytesIO()
+            book.save(stream)
+            return stream.getvalue()
+
+        files["schedule.xlsx"] = workbook([["Load", 820], ["Method", "loss-factor"], ["Extra", 1]])
+        self.assertEqual(review_package(config, archive(files))["comparison"], "structure_matches")
+        files["schedule.xlsx"] = workbook([["Load", True], ["Load", 820], ["Method", "=1+1"]])
+        issues = review_package(config, archive(files))["issues"]
+        self.assertTrue(any("duplicate" in issue and "Load" in issue for issue in issues), issues)
+        self.assertTrue(any("Load" in issue and "number" in issue for issue in issues), issues)
+        self.assertTrue(any("Method" in issue and "string" in issue for issue in issues), issues)
+        files["schedule.xlsx"] = workbook([["Load", 820]])
+        issues = review_package(config, archive(files))["issues"]
+        self.assertTrue(any("missing" in issue and "Method" in issue for issue in issues), issues)
+        del config["files"][0]["sheets"]
+        files["schedule.xlsx"] = workbook([["Load", 820], ["Method", "loss-factor"]])
+        self.assertEqual(review_package(config, archive(files))["comparison"], "structure_matches")
+        config["files"][0]["key_value_sheets"]["Missing"] = {"x": "number"}
+        issues = review_package(config, archive(files))["issues"]
+        self.assertTrue(any("missing sheet Missing" in issue for issue in issues), issues)
+
     def test_csv_headers_and_readability(self):
         config = {"archive_path": "package.zip", "evidence": "synthetic contract",
                   "files": [{"name": "table.csv", "format": "csv", "headers": ["id", "value"]}]}
@@ -141,6 +178,69 @@ class PackageReviewTests(unittest.TestCase):
                                   (b'\xff', "invalid or unreadable csv")]:
             issues = review_package(config, archive({"table.csv": payload}))["issues"]
             self.assertTrue(any(expected in issue for issue in issues), issues)
+
+    def test_contract_uses_csv_schema_and_xlsx_template(self):
+        config, files = example()
+        config["files"][0] = {"name": "schedule.xlsx", "format": "xlsx", "template_path": "template.xlsx"}
+        config["files"].append({"name": "table.csv", "format": "csv", "schema_path": "table.schema.json"})
+        files["table.csv"] = b"id,value\n1,2\n"
+        sources = {"template.xlsx": files["schedule.xlsx"],
+                   "table.schema.json": b'{"columns": ["id", "value"]}'}
+        report = review_package(config, archive(files), sources)
+        self.assertEqual(report["comparison"], "structure_matches")
+        self.assertEqual({source["path"] for source in report["contract_sources"]}, set(sources))
+        files["table.csv"] = b"id,wrong\n1,2\n"
+        book = Workbook()
+        book.active.title = "Wrong"
+        book.active.append(["id", "value"])
+        stream = io.BytesIO()
+        book.save(stream)
+        files["schedule.xlsx"] = stream.getvalue()
+        issues = review_package(config, archive(files), sources)["issues"]
+        self.assertTrue(any("CSV headers differ" in issue for issue in issues))
+        self.assertTrue(any("missing sheet Schedule" in issue for issue in issues))
+
+    def test_template_contract_errors_are_explicit(self):
+        config = {"archive_path": "package.zip", "evidence": "test",
+                  "files": [{"name": "table.csv", "format": "csv", "schema_path": "schema.json"}]}
+        with self.assertRaisesRegex(InputError, "source bytes not supplied"):
+            review_package(config, archive({}))
+        with self.assertRaisesRegex(InputError, "invalid CSV schema"):
+            review_package(config, archive({}), {"schema.json": b"not JSON"})
+        config["files"][0]["headers"] = ["id"]
+        with self.assertRaisesRegex(InputError, "exactly one"):
+            review_package(config, archive({}), {"schema.json": b'{"columns":["id"]}'})
+
+    def test_dispatch_reads_and_protects_contract_source(self):
+        config = {"archive_path": "package.zip", "evidence": "test",
+                  "files": [{"name": "table.csv", "format": "csv", "schema_path": "schema.json"}]}
+
+        class FakeSession:
+            workdir = "/project"
+
+            def __init__(self):
+                self.writes = {}
+
+            async def log(self, message):
+                pass
+
+            async def read_file(self, path):
+                return {"input": yaml.safe_dump(config).encode(), "package.zip": archive({"table.csv": b"id\n1\n"}),
+                        "schema.json": b'{"columns":["id"]}'}[path]
+
+            async def write_file(self, path, value):
+                self.writes[path] = value
+                return len(value)
+
+        session = FakeSession()
+        agent = Agent(session)
+        message = asyncio.run(agent.run_tool(
+            "review_submission_package", {"input_path": "input", "output_path": "report.json"}))
+        self.assertIn("structure_matches", message)
+        message = asyncio.run(agent.run_tool(
+            "review_submission_package", {"input_path": "input", "output_path": "/project/schema.json"}))
+        self.assertIn("error:", message)
+        self.assertNotIn("/project/schema.json", session.writes)
 
     def test_harness_dispatch_reports_issues_and_protects_archive(self):
         config, files = example()

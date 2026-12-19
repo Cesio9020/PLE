@@ -67,6 +67,9 @@ plant systems, size equipment, or determine project compliance.
   partial IFC schema and bounding-box candidate screen. Drawing-review tools
   reconcile selected PDF annotations and trace caller-reviewed view references;
   neither establishes drawing-reference completeness or comment validity.
+- `engineering/common/visual_geometry/` groups the shared image preparation,
+  drawing observation/review and IFC geometry implementations. Discipline-specific
+  geometry and routing checks remain in their discipline folders.
 - `harness_tools/` contains common and discipline-specific tool schemas and
   dispatch; register new tool names in its ordered registry.
 - The PLE benchmark/toolkit checkout is separate from this submission folder.
@@ -78,6 +81,8 @@ that have been implemented and tested should be described as supported; other
 discipline folders remain planned.
 Harness tool names are unchanged by the capability grouping. Direct Python
 imports must use the new module paths.
+The former `engineering.common` drawing and IFC module imports remain available
+as compatibility aliases.
 
 `view_image` sends a PNG or JPEG from the task container to the configured
 multimodal model, either as an overview or a selected source-pixel crop
@@ -124,6 +129,21 @@ subject to the protocol's 10 MB limit. All these checks
 remain structural, not engineering verification. Filename-only checks do not
 confirm the required location. These checks do not cover every way a task can
 specify a deliverable.
+For a narrowly recognized standalone `output/*.py` IFC4 generator contract
+listed under a deliverables or output heading and writing to `sys.argv[1]`,
+completion also runs the script once in the task
+container with a temporary working directory and output path. It checks IFC4
+EXPRESS rules and reports elements with unresolved spatial containment for
+review. This executes the generated code with the task container's permissions;
+the temporary directory is **not a security sandbox**, and code can still
+access or alter other paths available to it. Cleanup is attempted, but cannot
+be guaranteed if the task session terminates. The generator process is capped
+at 300 seconds; its child processes are not guaranteed to be terminated. The
+check reserves time for execution, transfer and cleanup and respects the session
+execution limit, so its actual budget may be shorter. Timeouts and IFCs larger
+than 9 MB are unverified. This check does not establish
+route connectivity, drawing entry locations, clash freedom, completeness or
+compliance; review those separately against the final model and source drawings.
 For requested external actions, the agent is instructed to inspect service
 responses and report failures, but completion checks do not independently
 verify that an OpenProject work package was created.

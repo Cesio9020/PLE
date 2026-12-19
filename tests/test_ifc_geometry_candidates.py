@@ -3,12 +3,15 @@
 import asyncio
 import json
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import ifcopenshell
+import ifcopenshell.api
 import yaml
 
 from engineering.civil.site_layout.site_ifc import create_site_ifc
-from engineering.common.ifc_geometry import check_ifc_geometry_candidates
+from engineering.common.visual_geometry.ifc_geometry import check_ifc_geometry_candidates, review_ifc_schema
 from engineering.common.validation import InputError
 from harness import Agent
 from tests.civil.test_site_ifc import example
@@ -27,6 +30,66 @@ def fixture(x_min):
 
 
 class IFCGeometryCandidatesTests(unittest.TestCase):
+    def test_schema_review_requires_no_geometry_and_reports_invalid_model(self):
+        model = ifcopenshell.api.run("project.create_file", version="IFC4")
+        project = ifcopenshell.api.run("root.create_entity", model, ifc_class="IfcProject", name="Project")
+        valid = model.to_string()
+        data = {"ifc_path": "model.ifc", "evidence": "synthetic IFC"}
+        self.assertEqual(review_ifc_schema(data, valid.encode())["schema_issue_count"], 0)
+        invalid = valid.replace(f"'{project.GlobalId}'", "$", 1)
+        report = review_ifc_schema(data, invalid.encode())
+        self.assertGreater(report["schema_issue_count"], 0)
+        self.assertTrue(report["schema_issues"])
+        with self.assertRaisesRegex(InputError, "missing STEP"):
+            review_ifc_schema(data, b"not IFC")
+
+    def test_schema_review_reports_direct_inherited_and_uncontained_elements(self):
+        model = ifcopenshell.api.run("project.create_file", version="IFC4")
+        storey = ifcopenshell.api.run("root.create_entity", model, ifc_class="IfcBuildingStorey", name="Storey")
+        direct = ifcopenshell.api.run("root.create_entity", model, ifc_class="IfcBuildingElementProxy", name="Direct")
+        inherited = ifcopenshell.api.run("root.create_entity", model, ifc_class="IfcBuildingElementProxy", name="Child")
+        uncontained = ifcopenshell.api.run("root.create_entity", model, ifc_class="IfcBuildingElementProxy", name="Orphan")
+        ifcopenshell.api.run("spatial.assign_container", model, relating_structure=storey, products=[direct])
+        ifcopenshell.api.run("aggregate.assign_object", model, relating_object=direct, products=[inherited])
+        result = review_ifc_schema({"ifc_path": "model.ifc", "evidence": "synthetic hierarchy"},
+                                   model.to_string().encode())["spatial_containment"]
+        self.assertEqual(result["element_count"], 3)
+        self.assertEqual(result["counts"],
+                         {"direct": 1, "inherited": 1, "uncontained": 1, "ambiguous": 0, "cyclic": 0})
+        self.assertEqual(result["unresolved"][0]["id"], uncontained.GlobalId)
+        self.assertFalse(result["unresolved_truncated"])
+
+    def test_schema_review_dispatch_protects_source(self):
+        model = ifcopenshell.api.run("project.create_file", version="IFC4")
+        ifcopenshell.api.run("root.create_entity", model, ifc_class="IfcProject", name="Project")
+        data = {"ifc_path": "model.ifc", "evidence": "synthetic IFC"}
+
+        class FakeSession:
+            workdir = "/project"
+
+            def __init__(self):
+                self.writes = {}
+
+            async def log(self, message):
+                pass
+
+            async def read_file(self, path):
+                return {"input": yaml.safe_dump(data).encode(), "model.ifc": model.to_string().encode()}[path]
+
+            async def write_file(self, path, value):
+                self.writes[path] = value
+                return len(value)
+
+        session = FakeSession()
+        agent = Agent(session)
+        message = asyncio.run(agent.run_tool(
+            "review_ifc_schema", {"input_path": "input", "output_path": "report.json"}))
+        self.assertIn("0 schema issues", message)
+        message = asyncio.run(agent.run_tool(
+            "review_ifc_schema", {"input_path": "input", "output_path": "/project/model.ifc"}))
+        self.assertIn("error:", message)
+        self.assertNotIn("/project/model.ifc", session.writes)
+
     def test_inventory_detects_size_variants_in_wrong_rows(self):
         layout = example()
         for building, width in zip(layout["buildings"], (0.6, 0.8)):
@@ -331,7 +394,7 @@ class IFCGeometryCandidatesTests(unittest.TestCase):
         data, source = fixture(49.997)
         report = check_ifc_geometry_candidates(data, source)
         self.assertEqual(report["status"], "partial")
-        self.assertGreater(report["schema_issue_count"], 0)
+        self.assertEqual(report["schema_issue_count"], 0)
         self.assertEqual(len(report["candidate_pairs"]), 1)
         self.assertAlmostEqual(report["candidate_pairs"][0]["bounds_overlap_mm"][0], 3)
         self.assertEqual(report["products"][0]["bounds_min_m"], [-10, 0, 0])
@@ -355,12 +418,31 @@ class IFCGeometryCandidatesTests(unittest.TestCase):
         hit = report["solid_intersections"][0]
         self.assertEqual({hit["first"], hit["second"]}, set(data["product_ids"]))
         self.assertAlmostEqual(hit["reported_penetration_mm"], 3)
+        self.assertAlmostEqual(hit["tessellated_bounds_overlap_mm"][0], 3)
+        self.assertTrue(hit["tessellated_bounds_exceed_tolerance"])
         data, source = fixture(49.999)
         data["solid_intersections"] = True
         self.assertEqual(check_ifc_geometry_candidates(data, source)["solid_intersections"], [])
         data["solid_intersections"] = "yes"
         with self.assertRaisesRegex(InputError, "boolean"):
             check_ifc_geometry_candidates(data, source)
+
+    def test_engine_hit_is_retained_when_tessellated_bounds_only_touch(self):
+        data, source = fixture(50)
+        data["solid_intersections"] = True
+        model = ifcopenshell.file.from_string(source.decode())
+        first, second = [model.by_guid(ident) for ident in data["product_ids"]]
+        clash = SimpleNamespace(a=first.wrapped_data, b=second.wrapped_data,
+                                distance=0.033, clash_type=0)
+        with patch("ifcopenshell.geom.tree") as tree:
+            tree.return_value.clash_intersection_many.return_value = [clash]
+            report = check_ifc_geometry_candidates(data, source)
+        self.assertEqual(report["candidate_pairs"], [])
+        self.assertEqual(len(report["solid_intersections"]), 1)
+        hit = report["solid_intersections"][0]
+        self.assertAlmostEqual(hit["reported_penetration_mm"], 33)
+        self.assertAlmostEqual(hit["tessellated_bounds_overlap_mm"][0], 0)
+        self.assertFalse(hit["tessellated_bounds_exceed_tolerance"])
 
     def test_intersection_screen_rejects_bounding_box_false_positive(self):
         data, source = fixture(49)
@@ -404,6 +486,7 @@ class IFCGeometryCandidatesTests(unittest.TestCase):
         result = asyncio.run(Agent(session).run_tool(
             "check_ifc_geometry_candidates", {"input_path": "input.yaml", "output_path": "out.json"}))
         self.assertIn("1 bounding-box candidates", result)
+        self.assertIn("IFC geometry-engine solid-intersection candidates: 1", result)
         self.assertIn("2 observed / 3 expected", result)
         self.assertIn("Rows: A 2/2; B 0/1", result)
         report = json.loads(session.writes["out.json"])

@@ -994,6 +994,28 @@ the adopted criteria and assumptions.
 
 ## NORDECK B-36 candidate screen
 
+`review_roof_deck_zones` reads the final `Zones` sheet directly from an XLSX
+or from a root-level XLSX inside the final ZIP. It screens every literal row
+against the selected NORDECK/DC-2 gage, sidelap and boundary attachment rules:
+
+```yaml
+source_path: /filesystem/output/submission.zip
+archive_member: deck_design.xlsx
+method: EOR-DC-RD-01 Rev 2 and NORDECK B-36 2026
+evidence: "Reviewed roof bounds and opening-edge zone assignments"
+roof_bounds: {x0: 0, y0: 0, x1: 60, y1: 30}
+opening_edge_zone_ids: [example-opening-zone]
+```
+
+Coordinates here are synthetic. Omit `archive_member` for a standalone XLSX.
+Perimeter contact is determined from the supplied bounds; supply every zone
+touching an opening edge explicitly, or `[]` only after confirming none does.
+Bounds, opening assignments and method applicability are unverified. Unknown
+zone IDs, invalid cells or formulas, conflicting zone configurations and
+attachment problems are reported for review. The output cannot overwrite the
+input or source. It does not infer openings or check zone coverage, overlaps,
+loads, capacities, model physics or engineering compliance.
+
 `screen_roof_deck` compares candidate 6 ft, three-span-continuous NORDECK B-36
 panels at one location using EOR-DC-RD-01 Rev 2 and the 2026 NORDECK B-36
 manual. Invoke with `input_path` and `output_path`; the output cannot overwrite
@@ -1376,6 +1398,11 @@ two reports represent the same physical design, loads, support identities
 and sign convention, and that the denominator and limit match the applicable
 criteria. The comparison covers only the selected reaction, not convergence
 of all quantities or overall design adequacy.
+
+Select the convergence quantity prescribed by the project criteria, not a
+different reported output. Reconcile the selected reaction against other
+schedules for the same case, wall and mesh level; also check every required
+scenario, wall and station combination in the final workbook.
 
 ## Selected schedule values
 

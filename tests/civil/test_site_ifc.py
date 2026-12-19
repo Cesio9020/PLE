@@ -49,7 +49,7 @@ class SiteIFCTests(unittest.TestCase):
         data["graph"]["edges"][0]["v"] = data["buildings"][0]["id"]
         model = ifcopenshell.file.from_string(create_site_ifc(data))
         logger = ifcopenshell.validate.json_logger()
-        ifcopenshell.validate.validate(model, logger)
+        ifcopenshell.validate.validate(model, logger, express_rules=True)
         self.assertEqual(logger.statements, [])
         self.assertEqual(model.schema, "IFC4")
         self.assertEqual(len(model.by_type("IfcProject")), 1)

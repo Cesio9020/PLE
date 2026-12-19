@@ -607,7 +607,9 @@ test IDs, lot IDs, lift IDs, and each scheduled test's lot/lift/location are
 entered from cited schedules; missing, unexpected, or mismatched entries are
 reported and are not inferred. If no independent test schedule is available,
 an empty `required_tests` list reports coverage as not assessed rather than
-treating report entries as scheduled locations.
+treating report entries as scheduled locations. A lot outcome remains
+unassessed when its lift schedule is empty or a supplied test references a
+lift outside that schedule.
 
 When a field report used a different Proctor method, a test may include
 `reassessment_evidence` citing independent support for comparing its raw
@@ -904,7 +906,7 @@ overall phase independence.
 ## Comparing the delivered IFC to its layout
 
 `check_site_ifc` reads an actual IFC file using IfcOpenShell, validates its
-IFC schema, tessellates buildings in world coordinates, and compares selected
+IFC schema and EXPRESS rules, tessellates buildings in world coordinates, and compares selected
 project/site structure, metre units, footprint, height, volume, storeys,
 identity properties and embedded network JSON with the supplied generator
 layout. It reports the IFC SHA-256 so the reviewed file can be identified.

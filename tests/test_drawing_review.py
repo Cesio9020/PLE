@@ -10,7 +10,7 @@ from pypdf import PdfWriter
 from pypdf.annotations import Rectangle
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject, TextStringObject
 
-from engineering.common.drawing_review import extract_review_markups, trace_drawing_impacts
+from engineering.common.visual_geometry.drawing_review import extract_review_markups, trace_drawing_impacts
 from engineering.common.validation import InputError
 from harness import Agent
 

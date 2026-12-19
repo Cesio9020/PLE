@@ -182,6 +182,7 @@ def create_site_ifc(data: object) -> str:
     zdir = add("IFCDIRECTION((0.,0.,1.))")
     xdir = add("IFCDIRECTION((1.,0.,0.))")
     axis = add(f"IFCAXIS2PLACEMENT3D(#{origin},#{zdir},#{xdir})")
+    placement = add(f"IFCLOCALPLACEMENT($,#{axis})")
     context = add(f"IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#{axis},$)")
     body = add(f"IFCGEOMETRICREPRESENTATIONSUBCONTEXT('Body','Model',*,*,*,*,#{context},$,.MODEL_VIEW.,$)")
     project = add(f"IFCPROJECT('{_guid()}',$,{_step_string(project_name)},$,$,$,$,(#{context}),#{units})")
@@ -213,7 +214,7 @@ def create_site_ifc(data: object) -> str:
         solid = add(f"IFCEXTRUDEDAREASOLID(#{profile},#{position},#{zdir},{_real(depth)})")
         shape = add(f"IFCSHAPEREPRESENTATION(#{body},'Body','SweptSolid',(#{solid}))")
         representation = add(f"IFCPRODUCTDEFINITIONSHAPE($,$,(#{shape}))")
-        building = add(f"IFCBUILDING('{_guid()}',$,{_step_string(ident)},$,$,$,#{representation},$,$,$,$,$)")
+        building = add(f"IFCBUILDING('{_guid()}',$,{_step_string(ident)},$,$,#{placement},#{representation},$,$,$,$,$)")
         building_refs.append(building)
         properties = [
             prop("LayoutId", f"IFCTEXT({_step_string(ident)})"),

@@ -10,7 +10,7 @@ import unittest
 from PIL import Image
 import yaml
 
-from engineering.common.drawing_observations import review_drawing_observations
+from engineering.common.visual_geometry.drawing_observations import review_drawing_observations
 from engineering.common.validation import InputError
 from harness import Agent
 

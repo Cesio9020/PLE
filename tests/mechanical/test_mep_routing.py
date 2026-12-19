@@ -36,6 +36,35 @@ def example():
 
 
 class MepRoutingTests(unittest.TestCase):
+    def test_drawing_entry_compares_separately_with_entry_and_route(self):
+        data = example()
+        service = data["services"][0]
+        self.assertIsNone(review_mep_routes(data)["services"][0]["drawing_entry"])
+        service["drawing_entry"] = {"point_mm": [0, 100], "tolerance_mm": 1, "evidence": "plan entry"}
+        check = review_mep_routes(data)["services"][0]["drawing_entry"]
+        self.assertEqual(check["dimensions_checked"], 2)
+        self.assertTrue(check["entry_within_tolerance"])
+        self.assertTrue(check["route_within_tolerance"])
+        service["drawing_entry"]["point_mm"] = [0, 100, 4500]
+        check = review_mep_routes(data)["services"][0]["drawing_entry"]
+        self.assertFalse(check["entry_within_tolerance"])
+        self.assertFalse(check["route_within_tolerance"])
+        self.assertEqual(check["route_distance_mm"], 1500)
+        service["drawing_entry"]["point_mm"] = [1000, 100, 3000]
+        check = review_mep_routes(data)["services"][0]["drawing_entry"]
+        self.assertFalse(check["entry_within_tolerance"])
+        self.assertTrue(check["route_within_tolerance"])
+        self.assertEqual(check["nearest_endpoint"]["distance_mm"], 1000)
+
+    def test_drawing_entry_rejects_missing_evidence_and_bad_dimensions(self):
+        data = example()
+        data["services"][0]["drawing_entry"] = {"point_mm": [0], "tolerance_mm": 1, "evidence": "plan"}
+        with self.assertRaisesRegex(InputError, "2 or 3 coordinates"):
+            review_mep_routes(data)
+        data["services"][0]["drawing_entry"] = {"point_mm": [0, 0], "tolerance_mm": 1, "evidence": ""}
+        with self.assertRaisesRegex(InputError, "non-empty"):
+            review_mep_routes(data)
+
     def test_connected_coverage_bands_and_overlap_tolerance(self):
         result = review_mep_routes(example())
         tray = result["services"][0]

@@ -73,6 +73,37 @@ class DeviceBomTests(unittest.TestCase):
         data["spare_fraction"] = 1e-200
         self.assertEqual(calculate_device_bom(data)["item_totals"][0]["purchase_quantity"], 30)
 
+    def test_selected_assembly_review_flags_missing_capability_without_changing_prices(self):
+        data = example()
+        data["items"][0].update(capabilities=["WIRE", "IG"], capability_evidence="wire listing")
+        data["items"][1].update(capabilities=["BOX", "DRY"], capability_evidence="box listing")
+        data["assemblies"][0]["review"] = {
+            "requirements": [
+                {"id": "wet-box", "all_of": ["BOX", "DAMP"], "minimum_per_device": 2,
+                 "evidence": "synthetic damp-box requirement"},
+                {"id": "ig-wire", "all_of": ["WIRE", "IG"], "minimum_per_device": 1,
+                 "evidence": "synthetic IG requirement"},
+            ],
+            "forbidden": [],
+        }
+        result = calculate_device_bom(data)
+        self.assertEqual(result["basket_total_usd"], "18.08")
+        self.assertEqual(result["assembly_review_summary"],
+                         {"reviewed_pairs": 1, "total_pairs": 2, "issues": 1, "comparison": "issues_found"})
+        self.assertEqual([x["comparison"] for x in result["assembly_reviews"][0]["requirements"]],
+                         ["not_demonstrated", "matched"])
+        data["items"][1]["capabilities"].append("DAMP")
+        self.assertEqual(calculate_device_bom(data)["assembly_review_summary"]["comparison"], "partially_reviewed")
+        data["assemblies"].pop()
+        self.assertEqual(calculate_device_bom(data)["assembly_review_summary"]["comparison"],
+                         "selected_requirements_matched_unverified")
+        data["assemblies"][0]["review"]["forbidden"] = [{"token": "DRY", "evidence": "synthetic restriction"}]
+        self.assertEqual(calculate_device_bom(data)["assembly_review_summary"]["issues"], 1)
+        del data["items"][1]["capabilities"]
+        del data["items"][1]["capability_evidence"]
+        with self.assertRaisesRegex(InputError, "capabilities and evidence are required"):
+            calculate_device_bom(data)
+
     def test_reject_ambiguous_or_invalid_input(self):
         data = example()
         data["items"][0]["bands"][1]["minimum"] = 4
@@ -111,6 +142,7 @@ class DeviceBomTests(unittest.TestCase):
             "calculate_device_bom", {"input_path": "in.yaml", "output_path": "out.json"},
         ))
         self.assertIn("Checker status: partial", message)
+        self.assertIn("Assembly review: not_reviewed", message)
         self.assertEqual(json.loads(session.writes["out.json"])["basket_total_usd"], "18.08")
 
 

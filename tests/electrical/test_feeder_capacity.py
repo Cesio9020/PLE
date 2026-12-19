@@ -119,6 +119,54 @@ class FeederCapacityTests(unittest.TestCase):
         with self.assertRaisesRegex(InputError, "as_of must not be after review_date"):
             review_feeder_capacity(data)
 
+    def test_equal_number_does_not_verify_current_capacity_or_different_baseline(self):
+        data = example()
+        data["queue"]["inventory_complete"] = False
+        data["reported_claim"] = {
+            "value_kw": 800, "kind": "upper_bound", "tolerance_kw": 0, "evidence": "letter",
+            "baseline_kw": 3000,
+            "deductions": [{"id": "A", "evidence": "letter"}, {"id": "B", "evidence": "letter"}],
+        }
+        claim = review_feeder_capacity(data)["reported_claim"]
+        self.assertEqual(claim["value_comparison"], "matches_selected_candidate")
+        self.assertIn("current_capacity_claim_not_established_by_screen", claim["issues"])
+        self.assertIn("different_baseline_requires_reconciliation", claim["issues"])
+        self.assertEqual(claim["deductions"][0]["comparison"], "not_compared_baseline_scope_unconfirmed")
+        self.assertIsNone(claim["selected_deductions_not_reported"])
+
+    def test_matching_baseline_flags_deduction_treatment_and_missing_projects(self):
+        data = example()
+        data["reported_claim"] = {
+            "value_kw": 800, "kind": "conditional_candidate", "tolerance_kw": 0,
+            "baseline_kw": 1800, "baseline_scope_evidence": "same study and scope", "evidence": "draft",
+            "deductions": [{"id": "a", "evidence": "draft"}],
+        }
+        claim = review_feeder_capacity(data)["reported_claim"]
+        self.assertEqual(claim["deductions"][0]["comparison"], "incompatible_with_selected_treatment")
+        self.assertEqual(claim["selected_deductions_not_reported"], ["B"])
+        data["reported_claim"]["deductions"] = [{"id": "b", "evidence": "draft"}]
+        self.assertEqual(review_feeder_capacity(data)["reported_claim"]["issues"], [])
+        data["reported_claim"]["value_kw"] = 900
+        self.assertIn("differs_from_selected_candidate", review_feeder_capacity(data)["reported_claim"]["issues"])
+        data["queue"]["inventory_complete"] = False
+        self.assertIn("candidate_comparison_inconclusive", review_feeder_capacity(data)["reported_claim"]["issues"])
+        del data["reported_claim"]["baseline_scope_evidence"]
+        claim = review_feeder_capacity(data)["reported_claim"]
+        self.assertIn("baseline_scope_unconfirmed", claim["issues"])
+        self.assertIsNone(claim["selected_deductions_not_reported"])
+
+    def test_unknown_and_duplicate_reported_deductions(self):
+        data = example()
+        data["reported_claim"] = {
+            "value_kw": 800, "kind": "conditional_candidate", "tolerance_kw": 0,
+            "evidence": "letter", "deductions": [{"id": "unknown", "evidence": "letter"}],
+        }
+        claim = review_feeder_capacity(data)["reported_claim"]
+        self.assertEqual(claim["deductions"][0]["comparison"], "not_in_selected_review")
+        data["reported_claim"]["deductions"].append({"id": "UNKNOWN", "evidence": "letter"})
+        with self.assertRaisesRegex(InputError, "duplicates another reported deduction"):
+            review_feeder_capacity(data)
+
     def test_harness_dispatch_and_input_protection(self):
         class FakeSession:
             workdir = "/work"
@@ -130,7 +178,11 @@ class FeederCapacityTests(unittest.TestCase):
                 pass
 
             async def read_file(self, _path):
-                return yaml.safe_dump(example()).encode()
+                data = example()
+                data["reported_claim"] = {
+                    "value_kw": 800, "kind": "current_available", "tolerance_kw": 0, "evidence": "letter",
+                }
+                return yaml.safe_dump(data).encode()
 
             async def write_file(self, path, data):
                 self.writes[path] = data
@@ -142,7 +194,9 @@ class FeederCapacityTests(unittest.TestCase):
             "review_feeder_capacity", {"input_path": "config.yaml", "output_path": "report.json"},
         ))
         self.assertIn("Comparison: above_candidate", result)
-        self.assertEqual(json.loads(session.writes["report.json"])["candidate_kw"], 800)
+        report = json.loads(session.writes["report.json"])
+        self.assertEqual(report["candidate_kw"], 800)
+        self.assertIn("current_capacity_claim_not_established_by_screen", report["reported_claim"]["issues"])
         result = asyncio.run(agent.run_tool(
             "review_feeder_capacity", {"input_path": "config.yaml", "output_path": "/work/config.yaml"},
         ))

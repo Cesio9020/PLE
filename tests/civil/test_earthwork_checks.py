@@ -193,6 +193,39 @@ class FillCompactionAcceptanceTests(unittest.TestCase):
         self.assertEqual(sampling["distinct_qualifying_location_count"], 3)
         self.assertEqual(sampling["status"], "meets_recorded_frequency")
 
+    def test_passing_tests_cannot_assess_lot_without_lift_schedule(self) -> None:
+        data = sample_review()
+        data["lots"][0]["lifts"] = []
+        data["tests"][1]["field_dry_density"] = 115.0
+        data["tests"][1]["moisture_percent"] = 10.0
+
+        report = calculate_fill_compaction_acceptance(data)
+
+        self.assertEqual(report["status"], "incomplete")
+        self.assertEqual(report["criteria_outcome"], "not_assessed")
+        self.assertEqual(report["lots"][0]["outcome"], "not_assessed")
+
+    def test_passing_test_on_unlisted_lift_does_not_pass_lot(self) -> None:
+        data = sample_review()
+        data["tests"][1]["field_dry_density"] = 115.0
+        data["tests"][1]["moisture_percent"] = 10.0
+        data["required_tests"].append(
+            {
+                "id": "T-04",
+                "lot_id": "LOT-A",
+                "lift_id": "LIFT-3",
+                "location": "Grid A-4, lift 3",
+            }
+        )
+        test = dict(data["tests"][0])
+        test.update(id="T-04", lift_id="LIFT-3", location="Grid A-4, lift 3")
+        data["tests"].append(test)
+
+        report = calculate_fill_compaction_acceptance(data)
+
+        self.assertEqual(report["status"], "incomplete")
+        self.assertEqual(report["lots"][0]["outcome"], "not_assessed")
+
     def test_repeated_test_location_does_not_increase_sampling_coverage(self) -> None:
         data = sample_review()
         data["required_tests"][2]["location"] = "Grid A-2, lift 2"

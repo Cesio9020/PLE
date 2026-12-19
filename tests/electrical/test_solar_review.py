@@ -69,6 +69,57 @@ class SolarReviewTests(unittest.TestCase):
         with self.assertRaisesRegex(InputError, "review month"):
             review_solar_minimum(data, self.source)
 
+    def test_supplemental_disposition_uses_all_selected_screens(self):
+        data = example()
+        data["supplemental_review"] = {
+            "other_screens": [
+                {"screen": name, "result": "pass", "evidence": "selected source"} for name in "ABCE"
+            ],
+            "reported_disposition": {"value": "advance_without_study", "evidence": "memo"},
+        }
+        review = review_solar_minimum(data, self.source)["supplemental_review"]
+        self.assertEqual(review["assessment"], "all_applicable_screens_passed")
+        self.assertEqual(review["reported_disposition"]["issues"], [])
+        data["supplemental_review"]["other_screens"][0]["result"] = "inconclusive"
+        review = review_solar_minimum(data, self.source)["supplemental_review"]
+        self.assertEqual(review["assessment"], "study_agreement_indicated")
+        self.assertEqual(review["inconclusive_screens"], ["A"])
+        self.assertEqual(review["reported_disposition"]["issues"],
+                         ["advance_without_study_not_supported_by_selected_screens"])
+        data["supplemental_review"]["other_screens"][0]["result"] = "fail"
+        review = review_solar_minimum(data, self.source)["supplemental_review"]
+        self.assertEqual(review["assessment"], "study_agreement_candidate")
+        data["supplemental_review"]["other_screens"][-1]["result"] = "fail"
+        self.assertEqual(review_solar_minimum(data, self.source)["supplemental_review"]["assessment"],
+                         "study_agreement_indicated")
+
+    def test_missing_screens_and_inconclusive_screen_d_are_not_a_pass(self):
+        data = example()
+        data["supplemental_review"] = {
+            "other_screens": [],
+            "reported_disposition": {"value": "advance_without_study", "evidence": "memo"},
+        }
+        review = review_solar_minimum(data, self.source)["supplemental_review"]
+        self.assertEqual(review["assessment"], "screen_review_incomplete")
+        self.assertEqual(review["not_reviewed"], list("ABCE"))
+        self.assertEqual(review["screen_results"]["D"]["result"], "pass")
+        self.assertTrue(review["reported_disposition"]["issues"])
+        data["interval_review"]["exclusions_confirmed"] = False
+        review = review_solar_minimum(data, self.source)["supplemental_review"]
+        self.assertEqual(review["assessment"], "study_agreement_indicated")
+        self.assertEqual(review["inconclusive_screens"], ["D"])
+        self.assertEqual(review["not_reviewed"], list("ABCE"))
+
+    def test_invalid_or_duplicate_other_screens_are_rejected(self):
+        data = example()
+        screen = {"screen": "A", "result": "pass", "evidence": "source"}
+        data["supplemental_review"] = {"other_screens": [screen, dict(screen)]}
+        with self.assertRaisesRegex(InputError, "duplicates another screen"):
+            review_solar_minimum(data, self.source)
+        data["supplemental_review"]["other_screens"] = [{"screen": "D", "result": "pass", "evidence": "source"}]
+        with self.assertRaisesRegex(InputError, "must be A, B, C or E"):
+            review_solar_minimum(data, self.source)
+
     def test_dispatch_protects_workbook(self):
         source = self.source
 
@@ -82,7 +133,9 @@ class SolarReviewTests(unittest.TestCase):
                 pass
 
             async def read_file(self, path):
-                return source if path == "ami.xlsx" else yaml.safe_dump(example()).encode()
+                data = example()
+                data["supplemental_review"] = {"other_screens": []}
+                return source if path == "ami.xlsx" else yaml.safe_dump(data).encode()
 
             async def write_file(self, path, content):
                 self.writes[path] = content
@@ -93,7 +146,9 @@ class SolarReviewTests(unittest.TestCase):
         result = asyncio.run(agent.run_tool("review_solar_minimum",
                              {"input_path": "input.yaml", "output_path": "out.json"}))
         self.assertIn("Screen D: pass", result)
-        self.assertEqual(json.loads(session.writes["out.json"])["screen_d"]["minimum_load_kw"], 2400)
+        report = json.loads(session.writes["out.json"])
+        self.assertEqual(report["screen_d"]["minimum_load_kw"], 2400)
+        self.assertEqual(report["supplemental_review"]["assessment"], "screen_review_incomplete")
         result = asyncio.run(agent.run_tool("review_solar_minimum",
                              {"input_path": "input.yaml", "output_path": "./ami.xlsx"}))
         self.assertIn("output_path must differ", result)

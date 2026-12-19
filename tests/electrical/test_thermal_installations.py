@@ -99,6 +99,41 @@ class SharedThermalTests(unittest.TestCase):
         self.assertEqual(result["corrected_ampacity_a"], 0)
         self.assertEqual(result["comparison"], "fail")
 
+    def test_reported_bank_ampacity_uses_limiting_occupied_duct(self):
+        data = duct_config()
+        data["ducts"][1]["conductor"]["circuit"] = "F1"
+        data["ducts"][1]["conductor"]["operating_current_a"] = 0
+        data["ducts"][1]["conductor"]["termination_limit_a"] = 160
+        data["reported_ampacities"] = [{
+            "circuit": "F1", "ampacity_per_set_a": 150,
+            "tolerance_a": 0.01, "evidence": "synthetic schedule",
+        }]
+        result = check_duct_bank(data)
+        review = result["reported_ampacity_reviews"][0]
+        self.assertAlmostEqual(review["bank_limiting_ampacity_per_set_a"], 160)
+        self.assertEqual(review["limiting_ducts"], ["D2"])
+        self.assertEqual(review["comparison"], "below")
+        data["reported_ampacities"][0]["ampacity_per_set_a"] = 160.005
+        self.assertEqual(check_duct_bank(data)["reported_ampacity_reviews"][0]["comparison"], "matches")
+        data["reported_ampacities"][0]["ampacity_per_set_a"] = 161
+        self.assertEqual(check_duct_bank(data)["reported_ampacity_reviews"][0]["comparison"], "above")
+
+    def test_reported_bank_ampacity_rejects_unknown_or_duplicate_circuits(self):
+        data = duct_config()
+        row = {"circuit": "F3", "ampacity_per_set_a": 100, "tolerance_a": 0,
+               "evidence": "synthetic schedule"}
+        data["reported_ampacities"] = [row]
+        with self.assertRaisesRegex(InputError, "occupied"):
+            check_duct_bank(data)
+        row["circuit"] = "F1"
+        data["reported_ampacities"].append(dict(row))
+        with self.assertRaisesRegex(InputError, "duplicate"):
+            check_duct_bank(data)
+        data["reported_ampacities"].pop()
+        row["tolerance_a"] = -1
+        with self.assertRaises(InputError):
+            check_duct_bank(data)
+
     def test_tray_shared_loading_and_fill(self):
         data = tray_config()
         result = check_cable_tray(data)
@@ -141,8 +176,13 @@ class SharedThermalTests(unittest.TestCase):
                 self.writes[path] = data
                 return len(data)
 
+        bank = duct_config()
+        bank["reported_ampacities"] = [{
+            "circuit": "F1", "ampacity_per_set_a": 1,
+            "tolerance_a": 0, "evidence": "synthetic schedule",
+        }]
         for name, data, key in [
-            ("check_duct_bank", duct_config(), "ducts"),
+            ("check_duct_bank", bank, "ducts"),
             ("check_cable_tray", tray_config(), "circuits"),
         ]:
             session = FakeSession(copy.deepcopy(data))
@@ -150,7 +190,10 @@ class SharedThermalTests(unittest.TestCase):
                 name, {"input_path": "in.yaml", "output_path": "out.json"},
             ))
             self.assertIn("Checker status: partial", message)
-            self.assertEqual(len(json.loads(session.writes["out.json"])[key]), 2)
+            report = json.loads(session.writes["out.json"])
+            self.assertEqual(len(report[key]), 2)
+            if name == "check_duct_bank":
+                self.assertEqual(report["reported_ampacity_reviews"][0]["comparison"], "below")
 
 
 if __name__ == "__main__":

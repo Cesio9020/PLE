@@ -29,7 +29,7 @@ def check_duct_bank(data: object, *, _allow_empty: bool = False) -> dict[str, An
         "duct_resistivity_k_m_w", "air_resistance_k_m_w", "load_factor",
         "bank_center_depth_m", "envelope_width_m", "envelope_height_m", "ducts",
     }
-    check_keys(data, keys, keys, "input")
+    check_keys(data, keys, keys | {"reported_ampacities"}, "input")
     evidence = text(data["evidence"], "evidence")
     ambient = _temperature(data["earth_ambient_c"], "earth_ambient_c")
     rating = _temperature(data["conductor_rating_c"], "conductor_rating_c")
@@ -155,7 +155,7 @@ def check_duct_bank(data: object, *, _allow_empty: bool = False) -> dict[str, An
             "design_current_a": duct["design"],
             "comparison": "pass" if ampacity >= duct["design"] else "fail",
         })
-    return {
+    result = {
         "status": "partial", "evidence": evidence, "inputs": dict(data),
         "envelope_equivalent_diameter_m": envelope_diameter, "ducts": results,
         "limitations": (
@@ -166,6 +166,41 @@ def check_duct_bank(data: object, *, _allow_empty: bool = False) -> dict[str, An
             "construction clearance or overall design approval."
         ),
     }
+    if "reported_ampacities" in data:
+        reported_rows = sequence(data["reported_ampacities"], "reported_ampacities")
+        if len(reported_rows) > 500:
+            raise InputError("reported_ampacities must contain at most 500 entries")
+        reviews = []
+        seen_circuits = set()
+        for index, raw in enumerate(reported_rows):
+            label = f"reported_ampacities[{index}]"
+            row = mapping(raw, label)
+            fields = {"circuit", "ampacity_per_set_a", "tolerance_a", "evidence"}
+            check_keys(row, fields, fields, label)
+            circuit = text(row["circuit"], f"{label}.circuit")
+            if circuit in seen_circuits:
+                raise InputError(f"{label}.circuit duplicates another reported circuit")
+            seen_circuits.add(circuit)
+            matches = [duct for duct in results if duct["circuit"] == circuit]
+            if not matches:
+                raise InputError(f"{label}.circuit must identify an occupied circuit in this bank")
+            reported = number(row["ampacity_per_set_a"], f"{label}.ampacity_per_set_a", allow_zero=True)
+            tolerance = number(row["tolerance_a"], f"{label}.tolerance_a", allow_zero=True)
+            source = text(row["evidence"], f"{label}.evidence")
+            limiting = min(duct["corrected_ampacity_a"] for duct in matches)
+            comparison = (
+                "matches" if abs(reported - limiting) <= tolerance
+                else "below" if reported < limiting else "above"
+            )
+            reviews.append({
+                "circuit": circuit, "evidence": source,
+                "reported_ampacity_per_set_a": reported, "tolerance_a": tolerance,
+                "bank_limiting_ampacity_per_set_a": limiting,
+                "limiting_ducts": [duct["duct"] for duct in matches if duct["corrected_ampacity_a"] == limiting],
+                "comparison": comparison,
+            })
+        result["reported_ampacity_reviews"] = reviews
+    return result
 
 
 def check_cable_tray(data: object, *, _allow_empty: bool = False) -> dict[str, Any]:

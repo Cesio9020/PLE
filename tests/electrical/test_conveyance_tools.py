@@ -3,6 +3,7 @@
 import ast
 import asyncio
 from io import BytesIO, StringIO
+import json
 import math
 import operator
 import re
@@ -266,6 +267,35 @@ class ConveyanceTests(unittest.TestCase):
         report = review_conveyance_coverage({"workbook_path": "w.xlsx", "evidence": "synthetic"}, payload)
         self.assertEqual(report["comparison"], "selected_coverage_present", report["issues"])
 
+    def test_markdown_report_flags_placeholders_missing_types_and_tables(self):
+        workbook = create_conveyance_workbook(cost_input(), template())
+        data = {"workbook_path": "w.xlsx", "report_path": "report.md", "evidence": "synthetic"}
+        sections = []
+        for item in (f"C{n:02}" for n in range(1, 8)):
+            types = "RMC EMT TRAY-EN TRAY-LD" if item == "C05" else "CEDB UEDB DBC HDD OH"
+            sections.append(f"## {item}\n{types}\nLabor hours 5; rates $10; cost $20/LF.\n")
+        report = review_conveyance_coverage(data, workbook, "\n".join(sections).encode())
+        self.assertEqual(report["report_review"]["status"], "selected_signals_present_unverified")
+        self.assertEqual(report["report_review"]["issues"], [])
+        sections[1] = "## C02\nRecommended CEDB\n...\n"
+        report = review_conveyance_coverage(data, workbook, "\n".join(sections).encode())
+        problems = report["report_review"]["issues"]
+        self.assertTrue(any("C02" in issue and "placeholder" in issue for issue in problems))
+        self.assertTrue(any("C02" in issue and "UEDB" in issue for issue in problems))
+        self.assertTrue(any("C02" in issue and "labor hours" in issue for issue in problems))
+        self.assertTrue(any("C02" in issue and "cost per linear foot" in issue for issue in problems))
+        with self.assertRaisesRegex(InputError, "report bytes"):
+            review_conveyance_coverage(data, workbook)
+        with self.assertRaisesRegex(InputError, "UTF-8"):
+            review_conveyance_coverage(data, workbook, b"\xff")
+        with self.assertRaisesRegex(InputError, "Markdown"):
+            review_conveyance_coverage({**data, "report_path": "report.pdf"}, workbook, b"PDF")
+        report = review_conveyance_coverage(data, workbook, b"## C01\n...\n")
+        self.assertTrue(any("C02" in issue and "heading" in issue
+                            for issue in report["report_review"]["issues"]))
+        report = review_conveyance_coverage({"workbook_path": "w.xlsx", "evidence": "synthetic"}, workbook)
+        self.assertEqual(report["report_review"]["status"], "not_reviewed")
+
     def test_workbook_coverage_flags_text_markup_used_in_cost_arithmetic(self):
         workbook = load_workbook(BytesIO(create_conveyance_workbook(cost_input(), template())))
         workbook["Alternatives"]["T2"] = "=(Q2+R2+S2)*Markups!$B$9*Markups!$B$10"
@@ -389,6 +419,8 @@ class ConveyanceTests(unittest.TestCase):
 
     def test_geometry_and_coverage_dispatch(self):
         class FakeSession:
+            workdir = "/work"
+
             def __init__(self):
                 self.writes = {}
 
@@ -398,9 +430,12 @@ class ConveyanceTests(unittest.TestCase):
                 if path == "plan.dxf":
                     return drawing([(0, 0), (100, 0), (100, 100)])
                 if path == "coverage.yaml":
-                    return yaml.safe_dump({"workbook_path": "w.xlsx", "evidence": "synthetic"}).encode()
+                    return yaml.safe_dump({"workbook_path": "w.xlsx", "report_path": "report.md",
+                                           "evidence": "synthetic"}).encode()
                 if path == "w.xlsx":
                     return create_conveyance_workbook(cost_input(), template())
+                if path == "report.md":
+                    return b"## C01\n...\n"
                 raise ValueError(f"unexpected path {path}")
 
             async def write_file(self, path, value):
@@ -416,6 +451,12 @@ class ConveyanceTests(unittest.TestCase):
             message = asyncio.run(Agent(session).run_tool(name, {"input_path": input_path, "output_path": name}))
             self.assertIn("Checker status: partial", message)
             self.assertIn("limitations", session.writes[name])
+        report = json.loads(session.writes["review_conveyance_coverage"])
+        self.assertEqual(report["report_review"]["status"], "issues_found")
+        for path in ("coverage.yaml", "./w.xlsx", "/work/report.md"):
+            message = asyncio.run(Agent(session).run_tool(
+                "review_conveyance_coverage", {"input_path": "coverage.yaml", "output_path": path}))
+            self.assertIn("output_path must differ", message)
 
 
 if __name__ == "__main__":

@@ -39,12 +39,19 @@ def _route_line(value: object) -> LineString | None:
     return LineString(points)
 
 
-def review_conveyance_coverage(data: object, workbook_bytes: bytes) -> dict[str, Any]:
+def review_conveyance_coverage(
+    data: object, workbook_bytes: bytes, report_bytes: bytes | None = None
+) -> dict[str, Any]:
     data = mapping(data, "input")
     keys = {"workbook_path", "evidence"}
-    check_keys(data, keys, keys, "input")
+    check_keys(data, keys, keys | {"report_path"}, "input")
     path = text(data["workbook_path"], "workbook_path")
     evidence = text(data["evidence"], "evidence")
+    report_path = text(data["report_path"], "report_path") if "report_path" in data else None
+    if report_path is None and report_bytes is not None:
+        raise InputError("report_path is required when report bytes are supplied")
+    if report_path is not None and not isinstance(report_bytes, bytes):
+        raise InputError("report bytes are required when report_path is supplied")
     workbook = load_workbook(BytesIO(workbook_bytes), read_only=True, data_only=False)
     records: dict[str, list[dict[str, Any]]] = {}
     issues: list[str] = []
@@ -282,9 +289,47 @@ def review_conveyance_coverage(data: object, workbook_bytes: bytes) -> dict[str,
     for (item, typ) in alternatives:
         if item in required_types and typ not in required_types[item]:
             issues.append(f"{item}: unexpected alternative {typ!r}")
+    report_review: dict[str, Any] = {"status": "not_reviewed"}
+    if report_path is not None and report_bytes is not None:
+        if not report_path.lower().endswith(".md") or len(report_bytes) > 1_000_000:
+            raise InputError("report_path must identify a UTF-8 Markdown report no larger than 1 MB")
+        try:
+            report_text = report_bytes.decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise InputError("report must be UTF-8 Markdown") from exc
+        headings = list(re.finditer(r"(?im)^\s{0,3}#{1,6}\s+(C0[1-7])\b[^\n]*$", report_text))
+        sections: dict[str, list[str]] = defaultdict(list)
+        for index, heading in enumerate(headings):
+            end = headings[index + 1].start() if index + 1 < len(headings) else len(report_text)
+            sections[heading.group(1).upper()].append(report_text[heading.end():end])
+        report_issues = []
+        for item in item_ids:
+            if item not in sections:
+                report_issues.append(f"{item}: no Markdown item heading identified; review report manually")
+                continue
+            section = "\n".join(sections[item])
+            if re.search(r"(?im)^\s*(?:\.\.\.|…|TBD|TODO|TBC)\s*$", section):
+                report_issues.append(f"{item}: standalone placeholder found in report")
+            for typ in sorted(required_types[item]):
+                if not re.search(rf"(?<![A-Za-z0-9-]){re.escape(typ)}(?![A-Za-z0-9-])", section, re.IGNORECASE):
+                    report_issues.append(f"{item}: {typ} not identified in its report section")
+            if not (re.search(r"\blabou?r\b", section, re.IGNORECASE)
+                    and re.search(r"\b(?:hours?|mh)\b", section, re.IGNORECASE)):
+                report_issues.append(f"{item}: labor hours not identified in its report section")
+            if not re.search(r"\brates?\b", section, re.IGNORECASE):
+                report_issues.append(f"{item}: rates not identified in its report section")
+            if not re.search(r"\bper\s+(?:linear\s+)?(?:foot|ft|lf)\b|/\s*(?:lf|ft)\b|\bcost_per_lf\b",
+                             section, re.IGNORECASE):
+                report_issues.append(f"{item}: cost per linear foot not identified in its report section")
+        issues.extend(f"report: {issue}" for issue in report_issues)
+        report_review = {
+            "status": "issues_found" if report_issues else "selected_signals_present_unverified",
+            "source": {"path": report_path, "sha256": sha256(report_bytes).hexdigest()},
+            "issues": report_issues,
+        }
     return {"status": "partial", "comparison": "issues_found" if issues else "selected_coverage_present",
             "source": {"path": path, "sha256": sha256(workbook_bytes).hexdigest()},
-            "evidence": evidence, "issues": issues,
+            "evidence": evidence, "issues": issues, "report_review": report_review,
             "limitations": "Checks selected row and reference presence only. It cannot determine whether routes, "
             "structures, pulls, sources, quantities, calculations or findings are complete or correct; it does not "
             "evaluate formulas, verify all formula references or prove pull ordering matches the physical route. "
@@ -292,4 +337,6 @@ def review_conveyance_coverage(data: object, workbook_bytes: bytes) -> dict[str,
             "The manhole protection presence check uses the issued 8 ft excavation basis, but does not check "
             "slope suitability, shielding, soil or groundwater. "
             "Only direct multiplication/division by text-valued Markups cells is screened. Overhead pull chains are not checked. "
+            "Optional Markdown report review uses item headings and textual signals, not table parsing; "
+            "it can miss or misidentify content and does not verify its arithmetic or correspondence to the workbook. "
             "This is not engineering approval."}

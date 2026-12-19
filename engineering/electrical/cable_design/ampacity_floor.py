@@ -16,7 +16,7 @@ def check_ampacity_floor(data: object) -> dict[str, Any]:
         "device_rating_a", "device_floor_applies", "load_evidence",
         "device_evidence", "applicability_evidence",
     }
-    check_keys(data, keys, keys, "input")
+    check_keys(data, keys, keys | {"reported_design_current"}, "input")
     circuit = text(data["circuit"], "circuit")
     design = number(data["design_current_a"], "design_current_a")
     ampacity = number(data["corrected_ampacity_a"], "corrected_ampacity_a", allow_zero=True)
@@ -28,7 +28,7 @@ def check_ampacity_floor(data: object) -> dict[str, Any]:
     text(data["device_evidence"], "device_evidence")
     text(data["applicability_evidence"], "applicability_evidence")
     required = max(design, device) if applies else design
-    return {
+    result = {
         "status": "partial", "circuit": circuit, "inputs": dict(data),
         "required_ampacity_a": required,
         "load_comparison": "pass" if ampacity >= design else "fail",
@@ -43,6 +43,26 @@ def check_ampacity_floor(data: object) -> dict[str, Any]:
             "coordination, interrupting rating, fault duty or code compliance."
         ),
     }
+    if "reported_design_current" in data:
+        reported = mapping(data["reported_design_current"], "reported_design_current")
+        fields = {"value_a", "sets", "tolerance_a", "evidence"}
+        check_keys(reported, fields, fields, "reported_design_current")
+        value = number(reported["value_a"], "reported_design_current.value_a")
+        sets = _integer(reported["sets"], "reported_design_current.sets", 1, 1000)
+        tolerance = number(reported["tolerance_a"], "reported_design_current.tolerance_a", allow_zero=True)
+        evidence = text(reported["evidence"], "reported_design_current.evidence")
+
+        def compare(target: float) -> str:
+            if abs(value - target) <= tolerance:
+                return "matches"
+            return "below" if value < target else "above"
+
+        result["reported_design_current_review"] = {
+            "value_a": value, "sets": sets, "tolerance_a": tolerance, "evidence": evidence,
+            "load_comparison": compare(design), "required_comparison": compare(required),
+            "matches_load_per_set": sets > 1 and abs(value - design / sets) <= tolerance,
+        }
+    return result
 
 
 def review_cable_full_fault(data: object) -> dict[str, Any]:

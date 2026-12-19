@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import copy
+import importlib
 from io import BytesIO
 import json
 from pathlib import Path
@@ -15,7 +16,7 @@ import httpx2 as httpx
 import openai
 from PIL import Image
 
-from engineering.common.drawing_images import prepare_image_view
+from engineering.common.visual_geometry.drawing_images import prepare_image_view
 from engineering.common.validation import InputError
 from harness import Agent, Reply, response_input
 from tests.test_completion_checks import LocalSession
@@ -29,6 +30,20 @@ def image_bytes():
 
 
 class DrawingImageTests(unittest.TestCase):
+    def test_existing_shared_module_imports_remain_compatible(self):
+        names = {
+            "drawing_images": ("image_box", "inspect_image", "prepare_image_view"),
+            "drawing_observations": ("drawing_source_paths", "review_drawing_observations"),
+            "drawing_review": ("extract_review_markups", "trace_drawing_impacts"),
+            "ifc_geometry": ("check_ifc_geometry_candidates", "review_ifc_schema"),
+        }
+        for module, functions in names.items():
+            old = importlib.import_module(f"engineering.common.{module}")
+            new = importlib.import_module(f"engineering.common.visual_geometry.{module}")
+            for name in functions:
+                with self.subTest(module=module, name=name):
+                    self.assertIs(getattr(old, name), getattr(new, name))
+
     def test_crop_and_image_rejection(self):
         source = image_bytes()
         metadata, content = prepare_image_view(source, [20, 10, 70, 50])

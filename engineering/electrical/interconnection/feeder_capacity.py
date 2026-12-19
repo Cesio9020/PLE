@@ -6,7 +6,7 @@ from datetime import date
 import math
 from typing import Any
 
-from engineering.common.validation import InputError, check_keys, mapping, number, sequence, text
+from engineering.common.validation import InputError, check_keys, mapping, number, sequence, signed_number, text
 
 
 def _date(value: object, label: str) -> date:
@@ -27,7 +27,7 @@ def review_feeder_capacity(data: object) -> dict[str, Any]:
         "feeder", "review_date", "baseline", "queue", "requested_kw",
         "request_evidence", "projects",
     }
-    check_keys(data, fields, fields | {"adjustment_cutoff"}, "input")
+    check_keys(data, fields, fields | {"adjustment_cutoff", "reported_claim"}, "input")
     feeder = text(data["feeder"], "feeder")
     review_date = _date(data["review_date"], "review_date")
     requested_kw = number(data["requested_kw"], "requested_kw")
@@ -179,7 +179,7 @@ def review_feeder_capacity(data: object) -> dict[str, Any]:
     comparison = "inconclusive"
     if not issues:
         comparison = "within_candidate" if requested_kw <= candidate_kw else "above_candidate"
-    return {
+    result: dict[str, Any] = {
         "status": "partial", "feeder": feeder, "review_date": review_date.isoformat(),
         "baseline": {
             "capacity_kw": baseline_kw, "as_of": baseline_date.isoformat(),
@@ -201,3 +201,99 @@ def review_feeder_capacity(data: object) -> dict[str, Any]:
             "capacity, reserve capacity, or approve interconnection."
         ),
     }
+    if "reported_claim" in data:
+        claim = mapping(data["reported_claim"], "reported_claim")
+        required_claim = {"value_kw", "kind", "tolerance_kw", "evidence"}
+        check_keys(
+            claim, required_claim,
+            required_claim | {"baseline_kw", "baseline_scope_evidence", "deductions"}, "reported_claim",
+        )
+        value = signed_number(claim["value_kw"], "reported_claim.value_kw")
+        tolerance = number(claim["tolerance_kw"], "reported_claim.tolerance_kw", allow_zero=True)
+        kind = text(claim["kind"], "reported_claim.kind")
+        if kind not in {"conditional_candidate", "current_available", "upper_bound"}:
+            raise InputError("reported_claim.kind must be conditional_candidate, current_available or upper_bound")
+        claim_issues = []
+        if abs(value - candidate_kw) > tolerance:
+            claim_issues.append("differs_from_selected_candidate")
+        if kind in {"current_available", "upper_bound"}:
+            claim_issues.append("current_capacity_claim_not_established_by_screen")
+        elif comparison == "inconclusive":
+            claim_issues.append("candidate_comparison_inconclusive")
+        claim_result: dict[str, Any] = {
+            "value_kw": value, "kind": kind, "tolerance_kw": tolerance,
+            "evidence": text(claim["evidence"], "reported_claim.evidence"),
+            "selected_candidate_kw": candidate_kw,
+            "value_comparison": "matches_selected_candidate" if abs(value - candidate_kw) <= tolerance
+                                else "differs_from_selected_candidate",
+            "limitations": (
+                "Compares caller-transcribed claims with a conditional screening scenario, not the original "
+                "response or independently verified sources. A numerical match does not establish current "
+                "capacity, an upper bound or approval. Deductions from different baselines may both be valid; "
+                "their treatments are compared only when baseline values match and the caller "
+                "supplies evidence that their scopes match."
+            ),
+        }
+        same_baseline = None
+        if "baseline_kw" in claim:
+            reported_baseline = number(claim["baseline_kw"], "reported_claim.baseline_kw", allow_zero=True)
+            same_baseline = abs(reported_baseline - baseline_kw) <= tolerance
+            claim_result["baseline_kw"] = reported_baseline
+            claim_result["baseline_comparison"] = (
+                "matches_selected_baseline" if same_baseline else "different_baseline_requires_reconciliation"
+            )
+            if not same_baseline:
+                claim_issues.append("different_baseline_requires_reconciliation")
+        scope_confirmed = False
+        if "baseline_scope_evidence" in claim:
+            scope_evidence_claim = text(claim["baseline_scope_evidence"], "reported_claim.baseline_scope_evidence")
+            if same_baseline is not True:
+                raise InputError("reported_claim.baseline_scope_evidence requires matching baseline values")
+            claim_result["baseline_scope_evidence"] = scope_evidence_claim
+            scope_confirmed = True
+        if "deductions" in claim:
+            deductions_claim = sequence(claim["deductions"], "reported_claim.deductions")
+            if len(deductions_claim) > 10000:
+                raise InputError("reported_claim.deductions must contain at most 10000 entries")
+            by_project = {row["id"].casefold(): row for row in projects}
+            seen_deductions: set[str] = set()
+            reported_deductions = []
+            for index, raw in enumerate(deductions_claim):
+                label = f"reported_claim.deductions[{index}]"
+                item = mapping(raw, label)
+                check_keys(item, {"id", "evidence"}, {"id", "evidence"}, label)
+                ident = text(item["id"], f"{label}.id")
+                key = ident.casefold()
+                if key in seen_deductions:
+                    raise InputError(f"{label}.id duplicates another reported deduction")
+                seen_deductions.add(key)
+                project = by_project.get(key)
+                if project is None:
+                    deduction_comparison = "not_in_selected_review"
+                    claim_issues.append(f"{ident}: deduction not in selected review")
+                elif not scope_confirmed:
+                    deduction_comparison = "not_compared_baseline_scope_unconfirmed"
+                elif project["treatment"] == "deduct":
+                    deduction_comparison = "matches_selected_treatment"
+                elif project["treatment"] == "unresolved":
+                    deduction_comparison = "selected_treatment_unresolved"
+                    claim_issues.append(f"{ident}: selected treatment unresolved")
+                else:
+                    deduction_comparison = "incompatible_with_selected_treatment"
+                    claim_issues.append(f"{ident}: deduction incompatible with selected treatment")
+                reported_deductions.append({
+                    "id": ident, "evidence": text(item["evidence"], f"{label}.evidence"),
+                    "comparison": deduction_comparison,
+                })
+            missing = ([row["id"] for row in projects
+                        if row["treatment"] == "deduct" and row["id"].casefold() not in seen_deductions]
+                       if scope_confirmed else [])
+            if missing:
+                claim_issues.append("selected_deductions_not_reported")
+            if same_baseline is True and not scope_confirmed:
+                claim_issues.append("baseline_scope_unconfirmed")
+            claim_result["deductions"] = reported_deductions
+            claim_result["selected_deductions_not_reported"] = missing if scope_confirmed else None
+        claim_result["issues"] = claim_issues
+        result["reported_claim"] = claim_result
+    return result

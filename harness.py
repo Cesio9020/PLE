@@ -150,7 +150,9 @@ verify observations or ensure completeness. Keep uncertain or missing values exp
 - Before concluding that a named source file is missing, search the available task folders for its exact name; \
 do not assume it is in a particular subfolder.
 - Work in small, verified steps. Compute numbers with code rather than by hand, and check units.
-- For IFC deliverables, independently generate the final model and validate with EXPRESS rules; capture and \
+- For IFC deliverables, independently generate the final model and validate with EXPRESS rules; use \
+review_ifc_schema when the task container lacks IfcOpenShell; review its uncontained-element candidates \
+against the required spatial structure. Capture and \
 inspect validation messages rather than assuming a validator's return value means success. Check tessellated \
 world-coordinate dimensions, positions and representative overlaps against source dimensions. Raw IFC point \
 coordinates use project units; do not assume API placement-matrix units apply to raw points. \
@@ -177,6 +179,9 @@ Its project parameters and geometry must be verified; it does not establish a co
 coordinates, openings and uniform stiffness must be verified independently.
 - build_diaphragm_pier_springs calculates candidate springs from supplied panel and opening dimensions. \
 It does not extract or verify geometry, check panel capacity or resolve ambiguous mesh nodes without input.
+- For applicable NORDECK B-36 roof tasks, use review_roof_deck_zones on the final workbook or ZIP with \
+verified roof bounds and opening-edge zone IDs; resolve each flagged row. Use screen_roof_deck for \
+candidate-specific loads and capacities. Neither establishes coverage, complete load paths or design adequacy.
 - check_panel_connections screens supplied ASD panel shear against supplied embed, base and stability criteria. \
 It does not verify geometry, individual embeds, foundation, or complete connection design.
 - screen_panel_connection_batch and create_panel_connection_review_workbook map coincident spring reactions \
@@ -184,6 +189,13 @@ to explicitly supplied panels and can compare supplied weld-detail notation. Res
 design welds, and do not resolve station ties.
 - compare_diaphragm_mesh_reactions compares selected spring-group reactions across two explicitly supplied \
 models; it does not verify the physical equivalence of those models or establish full convergence.
+- For a final structural workbook, review_source_claims can reconcile explicitly selected component totals, compare coarse and fine \
+workbook values against a cited relative-change limit and selected demand magnitudes against a cited maximum. \
+Investigate mismatches and inconclusive results before submission; review formulas, missing labels and all \
+relevant cases independently. Check that the selected convergence quantity is the one the governing criteria \
+actually specifies, and reconcile the same case, line and mesh level across schedules. Verify required \
+scenario, wall and station combinations, and independently compare stated wind pressures with the governing \
+equation and sourced inputs. These comparisons do not verify model equivalence.
 - run_diaphragm_mesh_study reruns supplied mesh models and compares one selected spring-group reaction; \
 it does not establish that the models are physically equivalent or that the design is adequate.
 - summarize_diaphragm_results extracts specified wall reactions, station shears and bar forces from a \
@@ -192,8 +204,9 @@ semi-rigid report. Ambiguous ties remain inconclusive unless a caller selects a 
 review workbook, not a finished task deliverable.
 - review_diaphragm_response and create_diaphragm_response_workbook add signed wall-load aggregation and \
 support-relative drift from supplied matching reports; all inputs and the model require independent review.
-- review_submission_package compares an archive to a caller-supplied file, workbook-header and top-level JSON \
-field contract. Transcribe the required keys and types from the owner schema; it does not check nested JSON \
+- review_submission_package compares an archive to a caller-supplied file, workbook-header or key-value and top-level JSON \
+field contract. Use issued CSV schema columns and XLSX templates directly when available, or transcribe required \
+keys and types from the owner schema; it does not check nested JSON \
 schemas, evaluate engineering contents or prove task compliance.
 - create_review_document assembles an unsigned Word draft from authored sections and cited files with SHA-256 \
 hashes. It does not verify claims, issue approvals, sign documents or create external work packages.
@@ -302,19 +315,40 @@ and required retests without claiming authority to approve work.
 selected XLSX sheet, columns and rows, plus period, cadence, daytime boundary, capacity, and exclusion review evidence. \
 Do not infer spreadsheet units or use formula cells; verify the selected range against the source. Check for time-zone and daylight-saving \
 ambiguity independently. It cannot establish the governing rule, verify its inputs or approve interconnection.
+- For SRP-3 supplemental review, distinguish Screen D's computed minimum from the other applicable screens; \
+use review_solar_minimum's supplemental review to compare explicitly evidenced results and any draft disposition. \
+Do not treat unreviewed or inconclusive screens as passed, or assume passing D alone permits advancement without study.
 - For equipment-list reviews, check_equipment_list compares documented installed manufacturer/model identities with \
 explicitly selected XLSX listing ranges. Check later substitutions and the current edition and coverage of the selected \
 ranges. The tool does not verify firmware, every installed protective device, listing conditions, waiver eligibility or PTO.
+- For PTO or backfeed readiness, distinguish historical observations from conditions required at the actual \
+operation. Use review_interconnection_readiness with the applicable verification basis and prepare_handoff; \
+identify who must reconfirm and by when and review customer power and data dependencies separately. Carry \
+each selected pending item, its basis, owner and action into the requested letter and work package, distinguishing \
+unresolved questions from established violations. After drafting, review each deliverable's transcribed coverage \
+and compare the determination against the ledger. The checker does not verify creation or the wording. \
+Do not equate historical \
+telemetry with current valid points or conflate separately reviewed utility work with customer obligations.
 - For feeder-capacity screening, review_feeder_capacity compares a cited baseline with explicitly reconciled queue \
 projects. Check baseline membership, withdrawals, dates, source differences and complete inventory independently; \
-do not double-count projects or treat its arithmetic as a current feeder study or interconnection approval.
+do not double-count projects or treat its arithmetic as a current feeder study or interconnection approval. \
+Use optional reported_claim to compare a transcribed response, including its baseline and deductions when reviewed. \
+A numeric match does not establish current capacity; different baselines can legitimately use different deductions.
 - For a selected conductor in an interior raceway, check_raceway_circuit compares supplied ampacity and voltage-drop \
 criteria only when the project specifies the documented square-root ambient and grouping factors. Supply the distinct \
 design and voltage-drop currents, per-set reference and termination ampacities, impedance, length and upstream drop \
 with source evidence. It does not choose a cable or cover duct banks, tray, grounding or protection coordination.
+- Before finalizing a cable schedule, verify the code editions and adopting document against the issued code sheet, \
+and check that cited project filenames and revisions actually exist. Resolve conflicting and superseded sources \
+using the documented precedence. For duct-bank thermal inputs, distinguish native soil, surrounding backfill and \
+encasement, and use the medium specified for each term. Compare selected final workbook values with sourced criteria \
+using review_source_claims, including its ZIP workbook support; independently reconcile the design basis, schedule \
+and register. If a value or citation cannot be verified, identify it rather than inventing a source or a pass.
 - check_duct_bank and check_cable_tray calculate shared heating for explicitly supplied installations under their \
 documented simplified project models. Supply the complete occupied and reserved inventory, geometry, operating currents, \
-temperature-corrected AC resistances and evidence. These partial checks do not select cables or verify the source data.
+temperature-corrected AC resistances and evidence. check_duct_bank can compare a reported per-set ampacity \
+against the limiting supplied duct; it does not check other route sections. These partial checks do not select \
+cables or verify the source data.
 - check_cable_constraints compares a selected candidate with supplied terminal, grounding, parallel set and raceway \
 geometry criteria. All values and applicability require independent review; it does not select or approve a cable.
 - calculate_cable_cost totals a caller-supplied conductor, termination and raceway inventory with a specified \
@@ -338,7 +372,8 @@ both directions, including optional vertical straights and approximate vertical 
 populates a provided template with supplied records and live cost formulas; neither completes the study.
 - analyze_conveyance_geometry derives tangent and arc lengths for a selected plan polyline. \
 review_conveyance_coverage checks selected workbook coverage and source-reference signals.
-For conveyance studies use the workbook generator and coverage screen when applicable, but independently \
+For conveyance studies use the workbook generator and coverage screen when applicable; supply the final \
+Markdown report for placeholder and content signals, then independently \
 verify live formulas and all calculations; reconcile recommended alternative lengths with the selected route \
 and verify that structures and pulls follow it. Review the report itself: replace placeholders and include each \
 item's recommendation and the required alternative labor, rate and cost tables. Do not claim a complete \
@@ -348,9 +383,14 @@ lengths and termination allowances; it does not verify route selection or comple
 - check_route_coverage compares explicitly selected schedule rows, plan layers and riser callouts and \
 measures supported routes; its coverage is limited to the caller-selected sources.
 - calculate_device_bom prices supplied device assemblies using item-specific quantity bands, \
-spares and whole cartons; it does not count symbols or verify assembly suitability.
+spares and whole cartons. Include capability evidence and selected assembly requirements to screen \
+each pair; investigate dry-only boxes in damp locations and missing required accessories instead of \
+assuming the priced assembly is suitable. The tool does not verify listings or count symbols.
 - aggregate_device_observations aggregates manually reviewed legend and drawing observations, \
-including excluded and unresolved symbols; it does not recognize or validate them.
+including excluded and unresolved symbols; it does not recognize or validate them. After packaging, \
+reconcile selected reviewed type, sheet/type and type/condition counts against the final ZIP. \
+Use minimum mode for distinct but incomplete observations and exact mode only for fully reviewed \
+groups; match sheet names exactly. A match does not prove completeness or validate bay placement.
 - find_symbol_candidates searches one supplied PNG plan region for a supplied symbol crop; \
 its matches and nearby suppressed peaks are review candidates, not verified counts. \
 Review close symbols individually: a spacing filter can suppress distinct devices. Do not deduplicate \
@@ -376,7 +416,9 @@ rectangular rooms, layouts and LM-63 data. Do not claim lower fixture wattage wi
 without substantiating that the candela distribution applies to the proposed luminaire. These do not validate \
 inputs, completeness or engineering compliance.
 - extract_source_rows copies explicitly selected literal XLSX/CSV cells with provenance; it does not determine \
-design values. check_ampacity_floor compares supplied design current and an explicitly applicable device floor; \
+design values. check_ampacity_floor compares total corrected ampacity against supplied circuit-level design current \
+and an explicitly applicable device floor; optionally compare reported schedule current, including a possible \
+per-set-versus-total mismatch. Verify current basis and sources independently; \
 it does not check protective coordination or fault duty. Where sourced criteria require each parallel cable set \
 to withstand the full fault, review_cable_full_fault compares source and reported current, corrected total \
 ampacity and supplied fault ratings; it does not authenticate the current schedule or approve a cable. \
@@ -410,6 +452,13 @@ it does not establish equipment flow limits or project compliance.
 escalating water, and single-cost present-value factors. Verify the workbook, selections, escalation and dates.
 - calculate_federal_cooling_lcc prices SATURATED-EXIT annual scenario reports with supplied tariffs and \
 DOE/FEMP factors and compares listed alternatives. It does not establish feasibility or compliance.
+- Before comparing cooling alternatives, use review_source_claims requirements and workbook_claims to compare \
+each plant's final workbook design load with the transcribed governing load criterion in identical units. \
+Review missing cells, formulas and mismatches; these are not independently validated sources. Resolve discrepancies and \
+independently document weather and freeze assumptions; the LCC arithmetic does not validate these bases.
+- Use review_source_claims product_checks to screen reported condenser heat against the project-specific flow/range \
+relationship and minimum cooling load when applicable. Supply units, coefficient, tolerance and source; verify \
+the assumptions and do not treat a matching arithmetic check as a validated design.
 - check_cooling_plant_limits compares annual water and peak electrical demand plus a separately modelled \
 24-hour design-day water balance with supplied limits. It does not establish design compliance.
 - check_cooling_design checks coupled design-load and one-cell-out tower points and supplied average \
@@ -432,8 +481,29 @@ caller-selected dictionary rules. review_cfd_mesh and estimate_cfd_runtime scree
 assumptions, not physical validation or a guaranteed run. See engineering/mechanical/README.md.
 - review_mep_routes screens explicitly supplied orthogonal centerlines, entry-network connectivity, \
 plan-distance row coverage, elevation bands and AABB overlap candidates, plus optional CRAH, headroom, \
-separation, sprinkler and PDU screens. Verify geometry, source completeness, physical joints, solid \
+separation, sprinkler and PDU screens. Transcribe service entries independently from drawing marks and \
+compare them with centerlines from the final model; don't assume an entry or its elevation. The optional \
+drawing_entry compares supplied points without verifying the source. Verify geometry, source completeness, physical joints, solid \
 clashes, code and IFC separately.
+- In IFC mode, review_mep_routes extracts limited candidate axes from selected IFC flow segments and screens \
+3D geometric proximity and an optional drawing entry aligned with caller-supplied control points. \
+Use optional row_coverage for full supplied-row plan coverage of selected axes and, when port topology is \
+provided, separately of gap-screened reachable products; this does not establish physical service. \
+Use port_topology to inspect IFC port relationships and selected fittings or terminals; provide explicit \
+internal-path evidence, not assumed equipment connectivity. Optional contact_review screens selected local \
+coplanar mesh-face overlap; it does not prove sealed or pressure-rated physical joints. IFC grid controls can resolve supported \
+dimensioned grid intersections. Review unsupported items and candidate joints; none proves physical connectivity. \
+For a final MEP IFC, also run check_ifc_geometry_candidates with solid_intersections enabled on a reviewed \
+selection of routed services and relevant obstacles; inspect every hit. A partial selection or zero hits does \
+not prove a clash-free model.
+- When a requested MEP model needs connected systems, represent source-supported grids, ports and relationships \
+where compatible with its IFC contract. Validate the final model and port locations; never invent missing \
+drawing locations, internal equipment paths or system connections merely to satisfy a checker.
+- For drawing-based MEP entry reviews, inspect the issued image and detailed crops with view_image, \
+record source hashes, image boxes and uncertain observations, then use review_mep_routes drawing_observations \
+mode as documented. Derive drawing coordinates from cited dimensions and grid references, not from pixel \
+distances. Respect any prohibition on scaling. Cross-check views and notes; leave unreadable coordinates \
+and elevations missing rather than inventing them. Observation interpretation and model coordinates remain unverified.
 - screen_roof_beam compares simply supported beam actions and vertical reactions for explicitly supplied \
 load combinations against supplied capacities. It does not generate wind or seismic loads or design connections.
 - calculate_equipment_wind calculates forces and moments for caller-supplied wind coefficients, pressure \
@@ -565,6 +635,44 @@ def visible(text: str) -> str:
   return re.sub(r"<think>.*?(</think>|$)", "", text or "", flags=re.S).strip()
 
 
+def ifc_generator_deliverable(instruction: str) -> str | None:
+  """Recognize the explicit standalone IFC generator output contract."""
+  headings = list(re.finditer(
+      r"(?im)^[ \t]*(?:#{1,6}[ \t]*)?(?:\*\*)?"
+      r"(deliverables?|(?:required|expected)[ \t]+outputs?|outputs?|submission|inputs?|references?|source[ \t]+files?)"
+      r"(?:\*\*)?[ \t]*:?[ \t]*$",
+      instruction,
+  ))
+  matches = list(re.finditer(
+      r"\bone\s+self-contained\s+Python\s+script\s+at\s+[`\"']?"
+      r"(output/[\w.-]+\.py)(?=$|[\s`\"',;.!?)])",
+      instruction, re.I,
+  ))
+  unique = list(dict.fromkeys(
+      match.group(1) for match in matches
+      if re.search(
+          r"\bwrites?\b.{0,200}\bIFC4\b.{0,100}sys\.argv\[1\]",
+          instruction[match.end():match.end() + 400], re.I | re.S,
+      )
+      and any(heading.end() <= match.start() for heading in headings)
+      and re.fullmatch(
+          r"deliverables?|(?:required|expected)[ \t]+outputs?|outputs?|submission",
+          next(heading.group(1) for heading in reversed(headings) if heading.end() <= match.start()),
+          re.I,
+      )
+      and re.fullmatch(
+          r"\s*(?:(?:[-*]|\d+[.)])\s*)?(?:\*\*)?",
+          instruction[instruction.rfind("\n", 0, match.start()) + 1:match.start()],
+      )
+      and not re.search(
+          r"\b(?:as|for)\s+(?:an?\s+)?(?:input|reference)\b|\bis\s+(?:an?\s+)?(?:input|provided|existing)\b",
+          instruction[match.end():].split("\n", 1)[0],
+          re.I,
+      )
+  ))
+  return unique[0] if len(unique) == 1 else None
+
+
 def named_deliverables(instruction: str) -> list[str]:
   """Find unambiguously named output files in simple task instructions."""
   pattern = re.compile(
@@ -587,10 +695,19 @@ def named_deliverables(instruction: str) -> list[str]:
       r"(?=$|[\s`\"',;.!?)])",
       re.I,
   )
+  ifc_path = re.compile(
+      r"\b(?:submit|deliver|save|write)\s+[`\"']"
+      r"((?:/[\w.-]+|[\w.-]+)(?:/[\w.-]+)+\.ifc)[`\"']",
+      re.I,
+  )
   found = [(match.start(), match.group(1)) for match in pattern.finditer(instruction)]
   found += [(match.start(), match.group(1)) for match in archive_path.finditer(instruction)]
   found += [(match.start(), match.group(1)) for match in output_path.finditer(instruction)]
+  found += [(match.start(), match.group(1)) for match in ifc_path.finditer(instruction)]
   names = list(dict.fromkeys(value for _, value in sorted(found)))
+  generator = ifc_generator_deliverable(instruction)
+  if generator and generator not in names:
+    names.append(generator)
   return [
       name for name in names
       if not any(
@@ -681,6 +798,83 @@ except ValueError as exc:
 except OSError as exc:
     result = {"status": "unverified", "detail": str(exc)}
 print(json.dumps(result))
+"""
+
+IFC_GENERATOR_CHECK_SCRIPT = """\
+import json, os, selectors, stat, subprocess, sys, time
+
+script, directory, timeout = sys.argv[1], sys.argv[2], int(sys.argv[3])
+try:
+    output = os.path.join(directory, "model.ifc")
+    process = subprocess.Popen(
+        [sys.executable, "-B", script, output], cwd=directory,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    )
+    log = b""
+    timed_out = False
+    try:
+        deadline = time.monotonic() + timeout
+        with selectors.DefaultSelector() as selector:
+            selector.register(process.stdout, selectors.EVENT_READ)
+            while True:
+                for key, _ in selector.select(max(0, min(0.2, deadline - time.monotonic()))):
+                    chunk = os.read(key.fd, 8192)
+                    if chunk:
+                        log = (log + chunk)[-2000:]
+                    else:
+                        selector.unregister(key.fileobj)
+                if process.poll() is not None:
+                    break
+                if time.monotonic() >= deadline:
+                    timed_out = True
+                    process.kill()
+                    process.wait()
+                    break
+            for _ in range(32):
+                if not selector.select(0):
+                    break
+                chunk = os.read(process.stdout.fileno(), 8192)
+                if not chunk:
+                    break
+                log = (log + chunk)[-2000:]
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        process.stdout.close()
+    if timed_out:
+        result = {"status": "unverified", "detail": f"generator exceeded {timeout} seconds"}
+    elif process.returncode:
+        detail = log.decode("utf-8", errors="replace")
+        result = {"status": "invalid", "detail": f"generator exited {process.returncode}: {detail}"}
+    else:
+        try:
+            info = os.lstat(output)
+        except FileNotFoundError:
+            result = {"status": "invalid", "detail": "generator did not write the requested IFC"}
+        else:
+            if not stat.S_ISREG(info.st_mode) or info.st_size == 0:
+                result = {"status": "invalid", "detail": "generated IFC is not a nonempty regular file"}
+            elif info.st_size > 9_000_000:
+                result = {"status": "unverified", "detail": "generated IFC exceeds the 9 MB transfer limit"}
+            else:
+                result = {"status": "ok", "detail": ""}
+except OSError as exc:
+    result = {"status": "unverified", "detail": str(exc)}
+print(json.dumps(result))
+"""
+
+IFC_TEMP_CREATE_SCRIPT = """\
+import json, tempfile
+print(json.dumps({"directory": tempfile.mkdtemp(prefix="ple-ifc-check-")}))
+"""
+
+IFC_TEMP_CLEANUP_SCRIPT = """\
+import os, shutil, sys
+directory = sys.argv[1]
+if not os.path.isabs(directory) or not os.path.basename(directory).startswith("ple-ifc-check-"):
+    raise ValueError("invalid temporary directory")
+shutil.rmtree(directory)
 """
 
 ZIP_OUTPUT_CHECK_SCRIPT = """\
@@ -2050,7 +2244,7 @@ class Agent:
 
   async def view_image(self, path: str, crop_px: list[int] | None = None, zoom: int = 1) -> str:
     """Queue a bounded source-image view for the next model response."""
-    from engineering.common.drawing_images import prepare_image_view
+    from engineering.common.visual_geometry.drawing_images import prepare_image_view
     from engineering.common.validation import text
 
     path = text(path, "path")
@@ -2205,6 +2399,93 @@ class Agent:
             )
         except (taskbridge.TaskError, TypeError, ValueError) as exc:
           issues.append(f"{name}: DOCX verification failed: {exc}")
+    if not issues:
+      for name in names:
+        if "/" not in name or not name.lower().endswith(".ifc"):
+          continue
+        try:
+          from engineering.common.visual_geometry.ifc_geometry import review_ifc_schema
+
+          contents = await asyncio.wait_for(self.session.read_file(self.path(name)), timeout=20)
+          report = review_ifc_schema({"ifc_path": name, "evidence": "explicit IFC deliverable"}, contents)
+          if report["schema_issue_count"]:
+            detail = "; ".join(report["schema_issues"][:3])
+            issues.append(
+                f"{name}: IFC EXPRESS validation found {report['schema_issue_count']} issues: "
+                f"{clip(detail, 1500)}"
+            )
+        except TimeoutError:
+          issues.append(f"{name}: IFC validation timed out reading the file")
+        except (taskbridge.TaskError, ImportError, ValueError, RuntimeError) as exc:
+          issues.append(f"{name}: IFC validation failed: {exc}")
+    generator = ifc_generator_deliverable(self.session.instruction)
+    if not issues and generator in names:
+      left = self.session.time_left()
+      cap = int(getattr(self.session, "limits", {}).get("exec_timeout_sec") or taskbridge.MAX_TIMEOUT_SEC)
+      budget = min(300, cap - 5)
+      if left is not None:
+        budget = min(budget, int(left - self.finish_margin - 65))
+      if budget < 5:
+        issues.append(f"{generator}: IFC generator verification incomplete: insufficient time")
+      else:
+        directory = None
+        try:
+          create = await self.session.exec("python3 -c " + shlex.quote(IFC_TEMP_CREATE_SCRIPT), 20)
+          if create.get("exit_code") != 0 or create.get("timed_out") or create.get("truncated"):
+            raise ValueError("could not create temporary directory")
+          created = json.loads(create.get("output") or "")
+          directory = created["directory"]
+          if (not isinstance(directory, str) or not posixpath.isabs(directory)
+              or not posixpath.basename(directory).startswith("ple-ifc-check-")):
+            directory = None
+            raise ValueError("unexpected temporary directory")
+          command = (
+              "python3 -c " + shlex.quote(IFC_GENERATOR_CHECK_SCRIPT) + " "
+              + shlex.quote(self.path(generator)) + " " + shlex.quote(directory) + " " + str(budget)
+          )
+          result = await self.session.exec(command, budget + 5)
+          if result.get("exit_code") != 0 or result.get("timed_out") or result.get("truncated"):
+            raise ValueError("execution check failed, timed out or returned truncated output")
+          check = json.loads(result.get("output") or "")
+          if (not isinstance(check, dict) or check.get("status") not in {"ok", "invalid", "unverified"}
+              or not isinstance(check.get("detail"), str)):
+            raise ValueError("unexpected generator check response")
+          if check["status"] != "ok":
+            issues.append(f"{generator}: IFC generator {check['status']}: {check['detail']}")
+          else:
+            from engineering.common.visual_geometry.ifc_geometry import review_ifc_schema
+
+            contents = await asyncio.wait_for(self.session.read_file(posixpath.join(directory, "model.ifc")), timeout=20)
+            report = review_ifc_schema(
+                {"ifc_path": "temporary generated IFC", "evidence": "standalone generator verification"}, contents,
+            )
+            if report["schema_issue_count"]:
+              detail = "; ".join(report["schema_issues"][:3])
+              issues.append(
+                  f"{generator}: generated IFC EXPRESS validation found {report['schema_issue_count']} issues: "
+                  f"{clip(detail, 1500)}"
+              )
+            counts = report["spatial_containment"]["counts"]
+            unresolved = {key: counts[key] for key in ("uncontained", "ambiguous", "cyclic") if counts[key]}
+            if unresolved:
+              issues.append(
+                  f"{generator}: generated IFC has unresolved spatial containment candidates {unresolved}; "
+                  "review against the required spatial structure"
+              )
+        except TimeoutError:
+          issues.append(f"{generator}: IFC generator verification timed out reading the file")
+        except (taskbridge.TaskError, ImportError, KeyError, TypeError, ValueError, RuntimeError) as exc:
+          issues.append(f"{generator}: IFC generator verification failed: {exc}")
+        finally:
+          if directory:
+            try:
+              cleanup = await self.session.exec(
+                  "python3 -c " + shlex.quote(IFC_TEMP_CLEANUP_SCRIPT) + " " + shlex.quote(directory), 20,
+              )
+              if cleanup.get("exit_code") != 0 or cleanup.get("timed_out"):
+                raise ValueError(clip(str(cleanup.get("output") or "no output"), 1000))
+            except (taskbridge.TaskError, ValueError) as exc:
+              issues.append(f"{generator}: temporary IFC cleanup failed for {directory}: {exc}")
     if not issues:
       from engineering.structural.diaphragms.a2_package_contract import a2_package_contract
       from engineering.electrical.device_takeoff.package_contract import device_takeoff_package_contract

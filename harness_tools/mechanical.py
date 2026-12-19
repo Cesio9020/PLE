@@ -13,10 +13,15 @@ from harness_tools.definition import tool
 TOOLS = [
     tool(
         "review_mep_routes",
-        "Screen caller-supplied orthogonal MEP centerlines for entry connectivity, plan-distance row "
-        "coverage, elevation bands, candidate AABB overlaps and optional CRAH, headroom, "
-        "separation, PDU and sprinkler screens. "
-        "Not an IFC, solid-clash, code or complete routing check. See engineering/mechanical/README.md.",
+        "Screen caller-supplied orthogonal MEP centerlines, or limited candidate axes extracted from selected "
+        "IFC4 flow segments, for geometric connectivity candidates and optional independently "
+        "transcribed drawing-entry proximity with optional source-image observation records and selected IFC "
+        "port topology, optional selected port-face overlap screens, body vertical-envelope comparisons, and analytic plan-distance row coverage "
+        "in IFC mode; or row coverage, elevation bands, "
+        "candidate AABB overlaps and optional CRAH, headroom, separation, PDU and sprinkler screens "
+        "in caller-supplied centerline mode. "
+        "Inferred IFC axes and proximity do not prove joints or connectivity. "
+        "Not a solid-clash, code or complete routing check. See engineering/mechanical/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to MEP routing review YAML."},
         output_path={"type": "string", "description": "Path for partial JSON report."},
@@ -211,17 +216,60 @@ TOOLS = [
 
 async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..., str]) -> str:
     if name == "review_mep_routes":
-      from engineering.mechanical.mep_routing import review_mep_routes
+      from engineering.common.validation import mapping, text
 
-      if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
-          raise InputError("output_path must differ from input_path")
       raw = await self.session.read_file(args["input_path"])
-      report = review_mep_routes(yaml.safe_load(raw.decode("utf-8")))
+      data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
+      source = text(data["ifc_path"], "ifc_path") if "ifc_path" in data else None
+      output = posixpath.normpath(self.path(args["output_path"]))
+      protected = [args["input_path"]] + ([source] if source is not None else [])
+      observation_raw = None
+      image_paths = []
+      if "drawing_observations" in data:
+          if source is None:
+              raise InputError("drawing_observations requires IFC mode")
+          from engineering.common.visual_geometry.drawing_observations import drawing_source_paths
+
+          options = mapping(data["drawing_observations"], "drawing_observations")
+          observation_path = text(options.get("path"), "drawing_observations.path")
+          observation_raw = await self.session.read_file(observation_path)
+          image_paths = drawing_source_paths(yaml.safe_load(observation_raw.decode("utf-8")))
+          if len(image_paths) > 10:
+              raise InputError("drawing_observations supports at most 10 source images")
+          protected.extend([observation_path, *image_paths])
+      if output in {posixpath.normpath(self.path(path)) for path in protected}:
+          raise InputError("output_path must differ from the input and source paths")
+      if source is not None:
+          from engineering.mechanical.mep_ifc_routes import review_ifc_mep_routes
+          images = None
+          if observation_raw is not None:
+              images = {}
+              size = 0
+              for path in image_paths:
+                  image = await self.session.read_file(self.path(path))
+                  size += len(image)
+                  if size > 30_000_000:
+                      raise InputError("drawing observation images exceed the 30 MB combined limit")
+                  images[path] = image
+          report = review_ifc_mep_routes(data, await self.session.read_file(source), observation_raw, images)
+      else:
+          from engineering.mechanical.mep_routing import review_mep_routes
+          report = review_mep_routes(data)
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)
+      summary = "Checker status: partial; connectivity and clash candidates require independent review.\n"
+      if source is not None and report["port_topology"] is not None:
+          topology = report["port_topology"]
+          summary += (f"Port topology: {len(topology['ports'])} selected ports; "
+                      f"{len(topology['products_without_ports'])} selected products without ports; "
+                      f"{len(topology['connections'])} IFC port pairs.\n")
+          summary += f"Entry-port comparison: {report['entry_port_comparison']['status']}.\n"
+      if source is not None and report["drawing_observation_review"] is not None:
+          summary += f"Drawing observation review: {report['drawing_observation_review']['status']}.\n"
+      if source is not None and "vertical_envelope" in report:
+          summary += f"Vertical envelope comparison: {report['vertical_envelope']['comparison']}.\n"
       return clip(f"Wrote {size} bytes to {args['output_path']}\n"
-                  "Checker status: partial; connectivity and clash candidates require independent review.\n"
-                  f"{contents}")
+                  f"{summary}{contents}")
     if name in {"analyze_cfd_log", "review_cfd_configuration", "review_cfd_mesh", "estimate_cfd_runtime"}:
       from engineering.common.validation import mapping, text
       from engineering.mechanical.cfd_review import (

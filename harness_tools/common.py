@@ -33,7 +33,8 @@ TOOLS = [
     tool(
         "review_submission_package",
         "Review an explicitly supplied ZIP contract for required files, readable formats, workbook headers "
-        "and required top-level JSON field types. "
+        "or key-value sheets and required top-level JSON field types; optionally use supplied CSV schemas "
+        "and XLSX templates. "
         "Does not check engineering content; see engineering/common/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to package review YAML."},
@@ -41,9 +42,11 @@ TOOLS = [
     ),
     tool(
         "review_source_claims",
-        "Compare caller-transcribed numeric claims and source references across any discipline. "
-        "Reports missing, inconsistent, or unverified agreement; does not read documents, "
-        "verify revisions, convert units, or choose an authoritative source. "
+        "Compare caller-transcribed numeric claims and explicitly selected XLSX numeric cells, including workbooks in final ZIPs, "
+        "with each other and optional explicit "
+        "source-backed requirements, relative-change limits, selected component sums, or explicit products across any discipline. Reports discrepancies, missing values "
+        "and incomparable units; does not interpret documents, calculate formulas, verify revisions, convert units, or choose "
+        "an authoritative source. "
         "See engineering/common/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to source-claim YAML."},
@@ -65,6 +68,15 @@ TOOLS = [
         "it does not read drawing text or establish completeness. See engineering/common/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to drawing observations YAML."},
+        output_path={"type": "string", "description": "Path for partial JSON review."},
+    ),
+    tool(
+        "review_ifc_schema",
+        "Validate a final IFC4 model with EXPRESS rules and screen element spatial containment "
+        "without selecting geometry. Reports candidates, not task-specific correctness or compliance. "
+        "See engineering/common/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to IFC schema review YAML."},
         output_path={"type": "string", "description": "Path for partial JSON review."},
     ),
     tool(
@@ -115,7 +127,7 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
       return clip(f"Wrote {size} bytes to {args['output_path']}\n"
                   f"Partial review of {report['record_count']} records; summary: {report['summary']}\n" + contents)
     if name == "review_drawing_observations":
-      from engineering.common.drawing_observations import drawing_source_paths, review_drawing_observations
+      from engineering.common.visual_geometry.drawing_observations import drawing_source_paths, review_drawing_observations
 
       raw = await self.session.read_file(args["input_path"])
       data = yaml.safe_load(raw.decode("utf-8"))
@@ -164,7 +176,7 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
       return (f"Wrote {size} bytes to {args['output_path']}\n"
               "Unsigned draft; source claims, completeness and external actions require independent verification.")
     if name == "extract_review_markups":
-      from engineering.common.drawing_review import extract_review_markups
+      from engineering.common.visual_geometry.drawing_review import extract_review_markups
       from engineering.common.validation import mapping, sequence, text
 
       raw = await self.session.read_file(args["input_path"])
@@ -185,7 +197,7 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
                   "Checker status: partial; callouts and view ownership require review.\n"
                   f"{contents}")
     if name == "trace_drawing_impacts":
-      from engineering.common.drawing_review import trace_drawing_impacts
+      from engineering.common.visual_geometry.drawing_review import trace_drawing_impacts
 
       if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
         raise InputError("output_path must differ from input_path")
@@ -196,8 +208,27 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
       return clip(f"Wrote {size} bytes to {args['output_path']}\n"
                   "Checker status: partial; reference coverage is unverified.\n"
                   f"{contents}")
+    if name == "review_ifc_schema":
+      from engineering.common.visual_geometry.ifc_geometry import review_ifc_schema
+      from engineering.common.validation import mapping, text
+
+      raw = await self.session.read_file(args["input_path"])
+      data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
+      source_path = text(data.get("ifc_path"), "ifc_path")
+      output = posixpath.normpath(self.path(args["output_path"]))
+      if output in {posixpath.normpath(self.path(args["input_path"])),
+                    posixpath.normpath(self.path(source_path))}:
+        raise InputError("output_path must differ from the input and IFC paths")
+      source = await self.session.read_file(source_path)
+      report = review_ifc_schema(data, source)
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      containment = report["spatial_containment"]["counts"]
+      return clip(f"Wrote {size} bytes to {args['output_path']}\n"
+                  f"Checker status: partial; {report['schema_issue_count']} schema issues; "
+                  f"{containment['uncontained']} uncontained elements.\n{contents}")
     if name == "check_ifc_geometry_candidates":
-      from engineering.common.ifc_geometry import check_ifc_geometry_candidates
+      from engineering.common.visual_geometry.ifc_geometry import check_ifc_geometry_candidates
       from engineering.common.validation import mapping, text
 
       raw = await self.session.read_file(args["input_path"])
@@ -232,41 +263,71 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
           size_rows = [item for item in rows["regions"] if "size_counts_match" in item]
           if size_rows:
             inventory_summary += f" Row-size mismatches: {sum(not item['size_counts_match'] for item in size_rows)}."
+      intersections = report["solid_intersections"]
+      intersection_summary = (
+          f" IFC geometry-engine solid-intersection candidates: {len(intersections)}; review every hit."
+          f" Tessellated-bounds discrepancies: {sum(not item['tessellated_bounds_exceed_tolerance'] for item in intersections)}."
+          if intersections is not None else " IFC solid-intersection screening was not run."
+      )
       return clip(
           f"Wrote {size} bytes to {args['output_path']}\n"
           f"Checker status: partial; {len(report['candidate_pairs'])} bounding-box candidates; "
-          f"{report['schema_issue_count']} schema issues.{inventory_summary}\n{contents}"
+          f"{report['schema_issue_count']} schema issues.{intersection_summary}{inventory_summary}\n{contents}"
       )
     if name == "review_source_claims":
-      from engineering.common.source_claims import review_source_claims
+      from engineering.common.source_claims import review_source_claims, workbook_claim_paths
 
-      if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
-        raise InputError("output_path must differ from input_path")
       raw = await self.session.read_file(args["input_path"])
-      report = review_source_claims(yaml.safe_load(raw.decode("utf-8")))
+      data = yaml.safe_load(raw.decode("utf-8"))
+      paths = workbook_claim_paths(data)
+      output = posixpath.normpath(self.path(args["output_path"]))
+      if output in {posixpath.normpath(self.path(path)) for path in [args["input_path"], *paths]}:
+        raise InputError("output_path must differ from input_path and workbook paths")
+      sources = {path: await self.session.read_file(self.path(path)) for path in paths}
+      report = review_source_claims(data, sources)
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)
+      requirement_summary = report["requirement_summary"]
+      requirement_flags = sum(requirement_summary[key] for key in
+                              ("mismatches", "incomparable_units", "missing_claims", "incomplete"))
+      workbook_flags = sum(row["status"] != "read_unverified" for row in report.get("workbook_claims", []))
+      relative_flags = sum(row["comparison"] != "within_supplied_limit_unverified"
+                           for row in report.get("relative_checks", []))
+      sum_flags = sum(row["comparison"] != "within_tolerance_unverified" for row in report.get("sum_checks", []))
+      product_flags = sum(row["comparison"] != "within_tolerance_unverified" for row in report.get("product_checks", []))
       return clip(
           f"Wrote {size} bytes to {args['output_path']}\n"
-          "Checker status: partial; source references and applicability are unverified.\n"
+          f"Checker status: partial; {requirement_flags} requirement, {workbook_flags} workbook, "
+          f"{relative_flags} relative and {sum_flags} sum checks need review; "
+          f"{product_flags} product checks need review; "
+          "source references and applicability are unverified.\n"
           f"{contents}"
       )
     if name == "review_submission_package":
       from engineering.common.package_review import review_package
-      from engineering.common.validation import mapping, text
+      from engineering.common.validation import mapping, sequence, text
 
       raw = await self.session.read_file(args["input_path"])
       data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
       archive_path = text(data.get("archive_path"), "archive_path")
+      source_paths = set()
+      for raw_file in sequence(data.get("files"), "files"):
+        row = mapping(raw_file, "file")
+        for key in ("schema_path", "template_path"):
+          if key in row:
+            source_paths.add(text(row[key], key))
+      protected = {args["input_path"], archive_path, *source_paths}
       if posixpath.normpath(self.path(args["output_path"])) in {
-          posixpath.normpath(self.path(archive_path)), posixpath.normpath(self.path(args["input_path"]))
+          posixpath.normpath(self.path(path)) for path in protected
       }:
-        raise InputError("output_path must differ from the input and archive paths")
+        raise InputError("output_path must differ from the input, archive and contract source paths")
       source = await self.session.read_file(archive_path)
-      report = review_package(data, source)
+      contract_sources = {path: await self.session.read_file(path) for path in source_paths}
+      report = review_package(data, source, contract_sources)
       contents = (json.dumps(report, indent=2, allow_nan=False) + "\n").encode()
       size = await self.session.write_file(args["output_path"], contents)
       return (f"Wrote {size} bytes to {args['output_path']}\n"
               f"Checker status: partial; comparison: {report['comparison']}; "
+              f"{len(report['issues'])} issues; "
               "engineering contents not evaluated.\n" + clip(json.dumps(report["issues"]), 3000))
     raise ValueError(f"unregistered common tool: {name}")

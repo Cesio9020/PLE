@@ -61,6 +61,11 @@ fields. Do not populate someone else's signature.
 `validation.py` provides shared input-validation helpers.
 `economics/` contains the caller-supplied federal present-value factor
 workbook reader and factor-report utility.
+`visual_geometry/` contains the shared image preparation, drawing observations,
+PDF drawing review and IFC geometry implementations. Existing direct imports
+from the former `engineering.common` drawing and IFC module paths remain
+available; harness tool names are unchanged. These tools do not independently
+interpret drawings or establish model or engineering correctness.
 
 Use this area only for small helpers genuinely shared by multiple tested
 calculators, such as a consistent result structure or carefully tested unit
@@ -109,6 +114,14 @@ cannot overwrite the input. Example:
 ```yaml
 project_id: example
 required_parameters: [height, flow]
+requirements:
+  - parameter: height
+    value: 12
+    unit: ft
+    tolerance: 0.1
+    source_file: governing-criteria.pdf
+    locator: Table 2
+    revision: C
 claims:
   - parameter: height
     value: 12
@@ -127,10 +140,102 @@ claims:
 Each required parameter is reported as `missing`, `incomparable_units`,
 `different_values`, `single_source_unverified`, or `agree_unverified`.
 Comparisons use exact numeric values and identical unit strings; the tool does
-not convert units or apply tolerances. It does not read or authenticate
+not convert units or apply tolerances when comparing claims to each other.
+Optional `requirements` compare each matching claim with an explicitly
+transcribed criterion. Use the same unit label; `tolerance` is an optional
+absolute tolerance in that unit and defaults to zero. The optional `operator`
+is `equals` (default) or `at_most`; the latter compares the provided signed
+value, so supply a magnitude when the criterion governs magnitude. The report flags
+individual claims outside the criterion and missing or incomparable claims;
+even matching values remain unverified. It does not read or authenticate
 sources, verify revisions, determine authority or applicability, or resolve
 conflicts. The existing `review_structural_source_claims` tool remains
 available with its original schema and behavior.
+
+For explicitly selected workbook values, `review_source_claims` additionally
+accepts `workbook_claims` entries:
+
+```yaml
+workbook_claims:
+  - parameter: height
+    path: /filesystem/output/plant.xlsx
+    sheet: DesignPoint
+    label_cell: A2
+    expected_label: DesignHeight_ft
+    cell: B2
+    unit: ft
+    revision: draft
+```
+
+The tool reads literal numeric cells and records workbook SHA-256 values.
+To review a workbook inside the final ZIP, set `path` to the ZIP and add
+`archive_member: seismic_calculations.xlsx`; the member must be a root-level
+XLSX filename. The report records both ZIP and workbook hashes.
+Missing sheets, mismatched labels, blank or nonnumeric values, and formulas
+are reported as incomplete; formulas and cached results are not evaluated.
+Select the correct cells, units and label independently. Workbook contents and
+criteria remain unverified. Up to 50 cell claims across 10 workbooks are
+supported; output cannot normalize to any input workbook or archive path.
+
+For a selected coarse/fine result, provide distinct required parameters with
+exactly one complete claim each and add:
+
+```yaml
+relative_checks:
+  - name: selected shear change
+    coarse_parameter: coarse_shear
+    fine_parameter: fine_shear
+    reference: fine
+    relative_limit: 0.05
+    evidence: cited criterion and comparable cases
+```
+
+The change is `abs(fine - coarse) / abs(reference)`. Missing or multiple
+claims, unresolved workbook cells, differing unit labels and a zero
+reference are inconclusive. The selected values, case equivalence, mesh
+ordering, criterion and units require independent review; this is not proof of
+overall mesh convergence or design adequacy.
+
+For a selected reported total and its components, supply distinct parameters
+with exactly one complete claim each:
+
+```yaml
+sum_checks:
+  - name: selected weight total
+    components: [roof_weight, equipment_weight, wall_weight]
+    total: reported_weight
+    tolerance: 0.1
+    evidence: "Workbook description of included components"
+```
+
+The reported difference is `total - sum(components)`, compared with the
+absolute tolerance in the shared unit. Missing or multiple claims, unresolved
+cells, different unit labels and nonfinite arithmetic are inconclusive. The
+tool cannot establish that all components were included, that they belong in
+the sum, or that the values, units and selected engineering basis are correct.
+
+For an explicitly sourced product relationship, use distinct selected claims:
+
+```yaml
+product_checks:
+  - name: condenser water heat balance
+    factors:
+      - {parameter: flow, unit: gpm}
+      - {parameter: temperature_range, unit: deg F}
+    coefficient: 500
+    result_parameter: heat_rejection
+    result_unit: Btu/h
+    operator: equals
+    tolerance: 100
+    evidence: "Selected water properties and heat-balance basis"
+```
+
+The reported difference is `result - coefficient * product(factors)`;
+`operator: at_least` instead checks that the result is no lower than the
+product, within the absolute tolerance in the result unit. Missing, multiple,
+unreadable or unit-mismatched claims and nonfinite arithmetic are
+inconclusive. Units and the coefficient are caller-supplied; the tool does not
+perform dimensional analysis, evaluate formulas or validate the relationship.
 
 ## Drawing observation review
 
@@ -195,6 +300,19 @@ image says, or prove that supplied identities, regions, units or sources
 are correct. Review the source and resolve discrepancies independently
 before using values for design. Output path protection uses normalized paths,
 not symlink or hard-link alias detection.
+
+## IFC schema review
+
+`review_ifc_schema` validates an IFC4 file with IfcOpenShell EXPRESS rules
+without requiring a geometry selection. Supply `ifc_path` and `evidence` in
+the input YAML; the partial JSON report includes the source hash, issue count
+and up to 100 messages. It also reports direct and inherited spatial
+containment for IFC elements, with up to 200 uncontained, ambiguous or cyclic
+relationship candidates. Parent links follow IfcOpenShell's hierarchy; a
+reported container is not proof it is the one the task requires, and unusual
+relationships need manual review. Schema validity does not establish task-specific
+identity, geometry, connectivity or engineering compliance. The completion
+check also runs this review for explicitly identified IFC output paths.
 
 ## IFC geometry candidates
 
@@ -291,7 +409,11 @@ intersection. If the optional `solid_intersections` is true, the report also
 contains intersections returned by IfcOpenShell's geometry engine using the
 same tolerance in metres internally. The reported penetration and clash type
 are engine results, not an independent proof of exact geometry or equivalence
-to a particular task's clash rule. If omitted or false, this field is null.
+to a particular task's clash rule. Each hit also includes signed
+`tessellated_bounds_overlap_mm` and `tessellated_bounds_exceed_tolerance`;
+if these disagree with the engine result, investigate both rather than
+discarding the hit. Tessellated bounds are approximate. If omitted or false,
+the intersections field is null.
 The screen does not inspect unselected elements, verify
 connectivity or the task-specific IFC property schema, or establish engineering
 compliance. A report with no candidates is not an approval.
@@ -309,6 +431,9 @@ files:
     format: xlsx
     sheets:
       Schedule: [id, value]
+    key_value_sheets:
+      DesignPoint: {DesignLoad_tons: number, Method: string}
+    allow_extra_sheets: true
   - {name: plan.dxf, format: dxf}
   - {name: calculations.pdf, format: pdf}
   - {name: design_basis.md, format: markdown}
@@ -317,9 +442,18 @@ files:
     required_fields: {rig_count: integer, assignments: object, pads: array}
 ```
 
-List all required root-level files and, for each XLSX, every sheet and its
-first-row headers in order. For CSV use `format: csv` and `headers` as an
-ordered list. Filenames, sheets and columns not listed are flagged. XLSX,
+List all required root-level files and, for each XLSX, specify table sheet
+first-row headers in order in `sheets` and/or two-column sheets in
+`key_value_sheets`. The latter checks exact required keys in column A and
+finite numeric or nonempty string values in column B; missing and duplicate
+required keys are flagged. Formulas must have cached values. Extra keys are
+ignored. Alternatively, use `template_path` instead of both sheet
+specifications to read sheet names and first-row headers from a supplied XLSX
+template. Set `allow_extra_sheets: true` when the task permits extra sheets;
+the default flags them. For CSV use `format: csv` with either an ordered `headers` list or
+`schema_path` pointing to a JSON object with an ordered `columns` array. The
+report hashes these contract sources; their applicability still requires
+review. Filenames and table columns not listed are flagged. XLSX,
 CSV (UTF-8), text DXF (UTF-8), unencrypted PDF with at least one page,
 nonempty UTF-8 Markdown and JSON objects are opened with their respective parsers.
 JSON root fields in `required_fields` must exist and have the specified type:
@@ -331,10 +465,11 @@ Duplicate
 ZIP members and archives exceeding 10,000 members or 512 MiB uncompressed
 (including each XLSX) cannot pass this review. The harness protocol can
 impose a smaller file-transfer limit. The tool writes a partial JSON report
-with source hash and issues, and cannot overwrite its input or archive.
+with source hashes and issues, and cannot overwrite its input, archive or
+contract sources.
 
 `structure_matches` only means the supplied contract passed these checks.
-The tool does not verify the contract, nested JSON, data rows, contents of drawings or
+The tool does not verify the contract, nested JSON, other data rows, contents of drawings or
 calculations, engineering correctness or compliance. It does not run
 automatically for arbitrary tasks. The final-answer check invokes the same
 review automatically only for the specifically recognized Building A2 wind

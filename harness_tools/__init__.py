@@ -77,6 +77,7 @@ TOOL_ORDER = [
     'check_site_design',
     'check_site_layout',
     'create_site_ifc',
+    'review_ifc_schema',
     'review_submission_package',
     'screen_panel_connection_batch',
     'create_panel_connection_review_workbook',
@@ -194,6 +195,7 @@ TOOL_ORDER.append("review_cfd_mesh")
 TOOL_ORDER.append("estimate_cfd_runtime")
 TOOL_ORDER.append("review_mep_routes")
 TOOL_ORDER.append("review_cable_full_fault")
+TOOL_ORDER.append("review_roof_deck_zones")
 
 _GROUPS = (common, civil, electrical, mechanical, structural)
 _definitions = {item['function']['name']: item for item in BASE_TOOLS}

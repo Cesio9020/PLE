@@ -1,10 +1,15 @@
 """Tests for thermal grounding-baseline and ampacity-floor comparisons."""
 
+import asyncio
+import json
 import unittest
+
+import yaml
 
 from engineering.common.validation import InputError
 from engineering.electrical.cable_design.ampacity_floor import check_ampacity_floor
 from engineering.electrical.cable_design.grounding_baseline import check_grounding_baseline
+from harness import Agent
 from tests.electrical.test_thermal_installations import duct_config
 
 
@@ -81,6 +86,80 @@ class AmpacityFloorTests(unittest.TestCase):
         self.assertEqual(result["ampacity_comparison"], "pass")
         data["corrected_ampacity_a"] = 300
         self.assertEqual(check_ampacity_floor(data)["device_floor_comparison"], "not_applicable")
+
+    def test_reported_current_is_compared_to_circuit_load_and_device_floor(self):
+        data = {
+            "circuit": "F1", "design_current_a": 540, "corrected_ampacity_a": 650.64,
+            "device_rating_a": 600, "device_floor_applies": True,
+            "load_evidence": "synthetic load", "device_evidence": "synthetic device",
+            "applicability_evidence": "synthetic rule",
+            "reported_design_current": {
+                "value_a": 270, "sets": 2, "tolerance_a": 0.01,
+                "evidence": "synthetic schedule",
+            },
+        }
+        review = check_ampacity_floor(data)["reported_design_current_review"]
+        self.assertEqual(review["load_comparison"], "below")
+        self.assertEqual(review["required_comparison"], "below")
+        self.assertTrue(review["matches_load_per_set"])
+        data["reported_design_current"]["value_a"] = 600
+        review = check_ampacity_floor(data)["reported_design_current_review"]
+        self.assertEqual(review["load_comparison"], "above")
+        self.assertEqual(review["required_comparison"], "matches")
+        self.assertFalse(review["matches_load_per_set"])
+
+    def test_reported_current_tolerance_and_invalid_inputs(self):
+        data = {
+            "circuit": "F1", "design_current_a": 125, "corrected_ampacity_a": 140,
+            "device_rating_a": 200, "device_floor_applies": False,
+            "load_evidence": "synthetic load", "device_evidence": "synthetic device",
+            "applicability_evidence": "synthetic rule",
+            "reported_design_current": {
+                "value_a": 125.004, "sets": 1, "tolerance_a": 0.01,
+                "evidence": "synthetic schedule",
+            },
+        }
+        review = check_ampacity_floor(data)["reported_design_current_review"]
+        self.assertEqual(review["required_comparison"], "matches")
+        self.assertFalse(review["matches_load_per_set"])
+        data["reported_design_current"]["sets"] = 0
+        with self.assertRaises(InputError):
+            check_ampacity_floor(data)
+        data["reported_design_current"]["sets"] = 1
+        data["reported_design_current"]["tolerance_a"] = -1
+        with self.assertRaises(InputError):
+            check_ampacity_floor(data)
+
+    def test_reported_current_through_harness(self):
+        data = {
+            "circuit": "F1", "design_current_a": 540, "corrected_ampacity_a": 650.64,
+            "device_rating_a": 600, "device_floor_applies": True,
+            "load_evidence": "synthetic load", "device_evidence": "synthetic device",
+            "applicability_evidence": "synthetic rule",
+            "reported_design_current": {
+                "value_a": 270, "sets": 2, "tolerance_a": 0.01,
+                "evidence": "synthetic schedule",
+            },
+        }
+
+        class FakeSession:
+            async def log(self, _text):
+                pass
+
+            async def read_file(self, _path):
+                return yaml.safe_dump(data).encode()
+
+            async def write_file(self, _path, content):
+                self.content = content
+                return len(content)
+
+        session = FakeSession()
+        asyncio.run(Agent(session).run_tool(
+            "check_ampacity_floor", {"input_path": "in.yaml", "output_path": "out.json"},
+        ))
+        review = json.loads(session.content)["reported_design_current_review"]
+        self.assertEqual(review["required_comparison"], "below")
+        self.assertTrue(review["matches_load_per_set"])
 
 
 if __name__ == "__main__":

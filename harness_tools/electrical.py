@@ -60,8 +60,8 @@ TOOLS = [
     tool(
         "review_solar_minimum",
         "Apply explicitly selected SRP-3 Rev 3 Screen D to twelve complete calendar months "
-        "of XLSX AMI data and compare the prior memo's minimum. No other supplemental "
-        "screens or interconnection approval are evaluated; see engineering/electrical/README.md.",
+        "of XLSX AMI data and compare the prior memo's minimum. Optionally compare caller-transcribed "
+        "other screens and disposition; they are not independently evaluated. See engineering/electrical/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to solar minimum review YAML."},
         output_path={"type": "string", "description": "Path for partial JSON report."},
@@ -69,7 +69,8 @@ TOOLS = [
     tool(
         "review_interconnection_readiness",
         "Review caller-evidenced requirements for supplemental review, PTO or backfeed. "
-        "Separate out-of-scope reviews, blockers, unknowns and recorded deadline forecasts. "
+        "Separate out-of-scope reviews, blockers, unknowns, time-sensitive verification and recorded deadline forecasts; "
+        "optionally prepare a pending-item handoff and compare transcribed coverage in each deliverable. "
         "Does not authorize energization or verify inventory completeness; see engineering/electrical/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to operation-specific readiness YAML."},
@@ -106,6 +107,8 @@ TOOLS = [
         "adjustment_cutoff.excluded_through and a selected queue date on or before that date; it does not "
         "claim the project is in the baseline. Conflicting observations need review evidence. An incomplete inventory, "
         "stale queue snapshot, unresolved treatment or unreviewed differences makes the comparison inconclusive. "
+        "Optional reported_claim compares a transcribed response with the selected scenario; a numeric match "
+        "does not establish current capacity or an upper bound, and different baselines may have different deductions. "
         "The candidate is screening arithmetic only, not current hosting capacity or interconnection approval. "
         "See engineering/electrical/README.md.",
         ["input_path", "output_path"],
@@ -157,7 +160,8 @@ TOOLS = [
         "Compare occupied duct sets using the documented simplified image-method "
         "thermal model and caller-supplied dimensions, material properties, "
         "operating currents, temperature-corrected AC resistances, termination "
-        "limits and complete duct inventory. Read engineering/electrical/README.md "
+        "limits and complete duct inventory; optionally compare reported per-set "
+        "ampacities to the limiting duct in the supplied bank. Read engineering/electrical/README.md "
         "for the required YAML. Reserved ducts cannot be occupied. Does not verify "
         "inputs, check fill or select cable.",
         ["input_path", "output_path"],
@@ -281,7 +285,8 @@ TOOLS = [
     tool(
         "review_conveyance_coverage",
         "Check selected item, alternative, route, pull, takeoff and citation coverage in an issued "
-        "conveyance workbook. Read engineering/electrical/README.md for limitations.",
+        "conveyance workbook; optionally screen a Markdown report for placeholders and selected content. "
+        "Read engineering/electrical/README.md for limitations.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to coverage YAML."},
         output_path={"type": "string", "description": "Path for JSON report."},
@@ -406,7 +411,8 @@ TOOLS = [
     tool(
         "calculate_device_bom",
         "Calculate device assembly attribution and purchase quantities using "
-        "supplied price bands, spares and cartons. Read "
+        "supplied price bands, spares and cartons; optionally review selected "
+        "assembly requirements against supplied capability tags. Read "
         "engineering/electrical/README.md for inputs and limitations.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to device BOM YAML."},
@@ -415,7 +421,8 @@ TOOLS = [
     tool(
         "aggregate_device_observations",
         "Aggregate caller-reviewed legend and device observations into takeoff, "
-        "location and condition tables. Read engineering/electrical/README.md "
+        "location and condition tables, optionally reconciling selected type, "
+        "sheet/type and type/condition counts against the final ZIP. Read engineering/electrical/README.md "
         "for inputs and limitations; no automatic symbol recognition.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to reviewed device observations YAML."},
@@ -441,8 +448,8 @@ TOOLS = [
     ),
     tool(
         "check_ampacity_floor",
-        "Compare selected ampacity with documented design current and an explicitly "
-        "applicable device-rating floor. Does not determine protective coordination "
+        "Compare total corrected ampacity with documented circuit current and an explicitly "
+        "applicable device-rating floor; optionally review a reported schedule current. Does not determine protective coordination "
         "or code compliance. Read engineering/electrical/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to ampacity-floor YAML."},
@@ -496,9 +503,11 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
       report = review_solar_minimum(data, workbook)
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)
+      supplemental = (f"Supplemental: {report['supplemental_review']['assessment']}; other screens transcribed. "
+                      if "supplemental_review" in report else "Other screens not evaluated. ")
       return clip(f"Wrote {size} bytes to {args['output_path']}\n"
                   f"Checker status: partial; Screen D: {report['screen_d']['comparison']}; "
-                  "other screens and approval not evaluated.\n" + contents)
+                  f"{supplemental}No interconnection approval.\n" + contents)
     if name == "review_interconnection_readiness":
       from engineering.electrical.interconnection.readiness import review_interconnection_readiness
 
@@ -654,9 +663,18 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
       raw = await self.session.read_file(args["input_path"])
       data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
       source_key = "source_path" if name == "analyze_conveyance_geometry" else "workbook_path"
-      source = await self.session.read_file(text(data.get(source_key), source_key))
+      source_path = text(data.get(source_key), source_key)
+      report_path = (text(data["report_path"], "report_path")
+                     if name == "review_conveyance_coverage" and "report_path" in data else None)
+      protected = [args["input_path"], source_path] + ([report_path] if report_path else [])
+      if posixpath.normpath(self.path(args["output_path"])) in {
+          posixpath.normpath(self.path(path)) for path in protected
+      }:
+        raise InputError("output_path must differ from input and source paths")
+      source = await self.session.read_file(source_path)
+      report_source = await self.session.read_file(report_path) if report_path else None
       report = (analyze_conveyance_geometry(data, source) if name == "analyze_conveyance_geometry"
-                else review_conveyance_coverage(data, source))
+                else review_conveyance_coverage(data, source, report_source))
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)
       return clip(f"Wrote {size} bytes to {args['output_path']}\nChecker status: {report['status']}\n{contents}")
@@ -731,7 +749,25 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
       return (f"Wrote {size} bytes to {args['output_path']}\n"
               "Checker status: partial; supplied records and formulas require independent review, "
               "not a complete conveyance study.")
-    if name in ("check_duct_bank", "check_cable_tray", "check_cable_constraints", "calculate_cable_cost", "screen_raceway_candidates", "check_cable_project", "optimize_raceway_project", "optimize_shared_thermal_project", "check_voltage_drop_circuit", "check_common_cable_constraints", "check_ampacity_floor", "review_cable_full_fault", "check_grounding_baseline", "calculate_device_bom", "aggregate_device_observations", "review_device_assembly", "check_cable_pull", "check_conveyance_route"):
+    if name == "aggregate_device_observations":
+      from engineering.common.validation import mapping, text
+      raw = await self.session.read_file(args["input_path"])
+      data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
+      source_path = None
+      if "takeoff_reconciliation" in data:
+        config = mapping(data["takeoff_reconciliation"], "takeoff_reconciliation")
+        source_path = text(config.get("archive_path"), "takeoff_reconciliation.archive_path")
+      protected = [args["input_path"]] + ([source_path] if source_path else [])
+      if posixpath.normpath(self.path(args["output_path"])) in {
+          posixpath.normpath(self.path(path)) for path in protected
+      }:
+        raise InputError("output_path must differ from input and source paths")
+      source = await self.session.read_file(source_path) if source_path else None
+      report = aggregate_device_observations(data, source)
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(f"Wrote {size} bytes to {args['output_path']}\nChecker status: {report['status']}\n{contents}")
+    if name in ("check_duct_bank", "check_cable_tray", "check_cable_constraints", "calculate_cable_cost", "screen_raceway_candidates", "check_cable_project", "optimize_raceway_project", "optimize_shared_thermal_project", "check_voltage_drop_circuit", "check_common_cable_constraints", "check_ampacity_floor", "review_cable_full_fault", "check_grounding_baseline", "calculate_device_bom", "review_device_assembly", "check_cable_pull", "check_conveyance_route"):
       raw = await self.session.read_file(args["input_path"])
       data = yaml.safe_load(raw.decode("utf-8"))
       checks = {
@@ -751,14 +787,16 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
           "review_cable_full_fault": review_cable_full_fault,
           "check_grounding_baseline": check_grounding_baseline,
           "calculate_device_bom": calculate_device_bom,
-          "aggregate_device_observations": aggregate_device_observations,
           "review_device_assembly": review_device_assembly,
       }
       report = checks[name](data)
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)
+      review_summary = (f"Assembly review: {report['assembly_review_summary']['comparison']}; "
+                        f"issues: {report['assembly_review_summary']['issues']}\n"
+                        if name == "calculate_device_bom" else "")
       return clip(
           f"Wrote {size} bytes to {args['output_path']}\n"
-          f"Checker status: {report['status']}\n{contents}"
+          f"Checker status: {report['status']}\n{review_summary}{contents}"
       )
     raise ValueError(f"unregistered electrical tool: {name}")

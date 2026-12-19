@@ -133,8 +133,32 @@ value, `prior_memo_action` is `supersede_prior_screen_d`. Countersignature
 does not suppress that recommendation. Missing intervals or unconfirmed
 exclusions instead yield `recompute_review_required`. The tool does not
 authenticate earlier signatures, flag or cross-reference source documents,
-or file/sign the new memo. Screens A/B/C/E, other DIS-01 requirements and
-overall advancement remain unchecked.
+or file/sign the new memo.
+
+To compare the memo's disposition with Screen D and caller-reviewed results
+for the other SRP-3 screens, optionally add:
+
+```yaml
+supplemental_review:
+  other_screens:
+    - {screen: A, result: inconclusive, evidence: "reviewed feeder DER records"}
+    - {screen: B, result: pass, evidence: "reviewed voltage study"}
+  reported_disposition:
+    value: advance_without_study
+    evidence: "draft memo recommendation"
+```
+
+Other screen results are `pass`, `fail`, `inconclusive` or `not_applicable`;
+each needs evidence. Omitted screens are `not_reviewed`, not passes. Screen D
+comes from the interval calculation, not caller transcription. Under the
+selected procedure an inconclusive result or Screen E failure indicates a
+study; other screen failures are study candidates. A claimed
+`advance_without_study` is flagged if any screen fails, is inconclusive, or
+was not reviewed. Other supported reported values are `advance_to_study`,
+`return_for_deficiency` and `undetermined`. Other screen outcomes,
+applicability, the memo, and evidence are not independently verified. Even
+when all applicable screens pass, other DIS-01 requirements and overall
+interconnection approval remain unchecked.
 
 ### `review_interconnection_readiness`
 
@@ -180,12 +204,78 @@ alone. Forecasts never clear a blocker or establish actual completion.
 Unknown forecasts remain unknown; dates equal to the target are included.
 The tool does not compute dependencies, business-day leads or contingencies.
 
+For a satisfied in-scope requirement whose verification is time-sensitive,
+optionally add:
+
+```yaml
+    verification:
+      basis: at_operation
+      verified_through: "2025-07-08"
+      evidence: "Historical observation; criterion requires confirmation at issuance"
+    action: "Obtain required confirmation at issuance"
+```
+
+`at_operation` always requires reconfirmation: the tool has dates, not the
+actual operation time or its evidence. For `date_bound`, the selected
+`verified_through` date must cover the target date; `null` means coverage is
+unknown. The supplied date describes evidence coverage, not an inferred expiry
+or proof the condition failed. Reconfirmation requires an owner and action,
+keeps the result inconclusive, and may have a separately evidenced forecast.
+Omitting `verification` leaves timing unassessed; date-bound coverage is not
+proof that a condition remains true or is valid at a particular time of day.
+
 Known blockers return `blocked_on_record`. Unresolved requirements or an
 incomplete inventory return `inconclusive` when no blocker is recorded.
 Only a complete, caller-confirmed inventory with no pending in-scope rows
 returns `documented_requirements_satisfied`, still with `status: partial`.
 An incomplete inventory always prevents a positive overall deadline
 assessment; individual row forecasts remain visible.
+
+To compare an explicitly transcribed memo conclusion with the ledger, add:
+
+```yaml
+reported_determination:
+  decision: ready
+  no_outstanding_items: true
+  evidence: "memo recommendation and outstanding-matters section"
+  addressed_requirements:
+    - {id: customer-inspection, evidence: "memo inspection paragraph"}
+```
+
+`decision` is `ready`, `conditional`, `hold` or `uncertain`; `no_outstanding_items` is a
+boolean or null when the memo makes no such assertion. A ready claim is
+flagged when the selected ledger is blocked or inconclusive. A no-outstanding
+claim is flagged when selected in-scope items remain pending, including
+operation-time reconfirmation. Optionally list the ledger IDs explicitly
+addressed in the memo, with document locators; the report lists selected
+pending in-scope IDs not included. Omit `addressed_requirements` to skip this
+comparison, or supply an empty list if no requirements are addressed.
+This does not predict whether a future operation will fail. It does not read
+the memo, judge whether its discussion is adequate, or verify the caller's
+transcription; no flags do not prove the memo or readiness determination is correct.
+
+For a letter and work-package handoff, set `prepare_handoff: true`. The report
+then includes each selected pending in-scope item, its stated basis, owner,
+action, verification and deadline information. Use this list to draft both
+deliverables, preserving uncertainty and separating proposed from confirmed
+owners. To compare each deliverable independently, transcribe its reviewed
+coverage:
+
+```yaml
+deliverable_reviews:
+  - id: letter
+    evidence: "letter draft and reviewed paragraphs"
+    addressed_requirements:
+      - {id: customer-inspection, evidence: "letter inspection paragraph"}
+  - id: work-package
+    evidence: "work-package description as retrieved from service"
+    addressed_requirements: []
+```
+
+An empty list means no selected items were transcribed as addressed. These
+checks do not read either deliverable, assess the discussion, confirm creation,
+or create an external work package. Check the actual service response and
+identifier independently; a local draft is not a created work package.
 
 This is a review ledger, not a source parser, engineering-compliance engine,
 authorization, signature or OpenProject client. Retain the configuration
@@ -609,6 +699,32 @@ date, unresolved treatment or unreviewed difference makes the comparison
 only a comparison with **caller-supplied screening arithmetic**. The candidate
 may be negative and is not clipped to zero.
 
+Optionally add a manually transcribed `reported_claim` to compare a response
+against the selected scenario:
+
+```yaml
+reported_claim:
+  value_kw: 800
+  kind: upper_bound # conditional_candidate, current_available, or upper_bound
+  tolerance_kw: 0 # caller-chosen absolute tolerance, in kW
+  evidence: "response, page 1"
+  baseline_kw: 1800
+  baseline_scope_evidence: "response and selected baseline use the same study and scope"
+  deductions: # complete list of deductions explicitly reported in the response
+    - id: "B"
+      evidence: "response, page 1"
+```
+
+`baseline_kw`, `baseline_scope_evidence`, and `deductions` are optional.
+Omit `deductions` when the response's deductions have not been fully reviewed;
+an empty list asserts that none were reported. The tool compares deduction
+treatments only if baseline values match within the chosen tolerance and the
+caller cites evidence that their scopes match. Different baselines may yield
+the same candidate through valid different deductions, so those treatments
+are not compared. A match in numbers alone does not establish current capacity
+or an upper bound; such claims are flagged as unverified by this screen. The
+checker does not read or authenticate the response, sources, or scope evidence.
+
 The tool cannot verify source evidence, completeness, dates, source precedence
 or baseline scope; it cannot resolve policy, changes within the baseline,
 network thermal, voltage or protection limitations, or capacity reservations.
@@ -825,6 +941,34 @@ counted. Legend marks without counted observations appear with zero quantity.
 **not** read drawings, identify symbols, verify conditions or establish that
 the observations are complete.
 
+After producing the final ZIP, optionally compare selected marks with its
+root-level `takeoff.csv` by adding:
+
+```yaml
+takeoff_reconciliation:
+  archive_path: "/filesystem/project/output/submission.zip"
+  checks:
+    - {type_mark: R1, mode: minimum}
+  location_checks:
+    - {type_mark: R1, sheet: E-201, mode: minimum}
+    - {type_mark: R1, condition: DRY-STUD, mode: exact}
+```
+
+`minimum` flags a reported quantity below the caller-reviewed counted
+observations; use it only when those observations are distinct devices.
+`exact` flags any difference and is appropriate only after a complete review
+of the selected type or group. Location checks compare `locations.csv`
+totals for the selected (sheet, type mark), across bays and conditions, or
+(type mark, condition), across sheets and bays. Specify exactly one of `sheet`
+and `condition` per check; `checks` may be empty when location checks are
+present. Sheet, mark and condition values must match after surrounding
+whitespace is stripped; filenames and sheet IDs are not treated as aliases.
+An absent group is compared as zero and separately reported as absent. The
+report hashes the ZIP and each CSV read, and rejects duplicate type marks,
+duplicate full location keys or malformed quantities. A matching result does
+not verify the observations, bay distribution, other device types, BOM, or
+overall package completeness.
+
 `calculate_device_bom` prices supplied assemblies by each item's combined
 required quantity, then calculates the whole-carton purchase including the
 specified spare fraction. For example, with synthetic counts:
@@ -861,6 +1005,28 @@ attribution rows; the separate purchase total is informational. Price
 selection uses the combined **required** quantity, not the purchased
 quantity. The supplied spare fraction applies to every item, including labour:
 independently determine whether that rule is appropriate to the task.
+
+For an optional assembly screen, add `capabilities` and `capability_evidence`
+to every item in the assembly, and add `review` to the assembly. It uses the
+same requirement and forbidden-token format as `review_device_assembly`:
+
+```yaml
+review:
+  requirements:
+    - id: damp-box
+      all_of: [BOX, DAMP]
+      minimum_per_device: 1
+      evidence: "reviewed box requirement"
+  forbidden: []
+```
+
+The report includes each selected review and a summary of reviewed pairs and
+missing or forbidden capabilities. Unreviewed pairs stay unreviewed, and a
+match only reflects caller-supplied tags and requirements. Missing tags mean
+not demonstrated, not proof of failure; verify product listings and the
+applicable requirements. Pricing is unchanged, even if an assembly has issues.
+For example, a dry-only box must not be assumed suitable for a damp location,
+and an unavailable required hood must be identified rather than invented.
 
 For the data-hall task, the manual's pricing method and price list describe
 item-specific bands, while clause E-20 also states uniform bands. This
@@ -1004,6 +1170,11 @@ ducts:
     outside_diameter_m: 0.09
     occupied: false
     reserved: true
+reported_ampacities:
+  - circuit: "F1"
+    ampacity_per_set_a: 180
+    tolerance_a: 0.01
+    evidence: "synthetic schedule; value represents this bank"
 ```
 
 Coordinates are metres, with `x_m` measured from the encasement centreline and
@@ -1028,7 +1199,12 @@ reference ambient and appropriate termination temperature, with no ambient
 correction. Different conductor temperature ratings require separate analysis;
 this tool assumes a common rating for all ducts. It reports thermal headroom,
 mutual rise, and per-set ampacity, including termination cap. A nonpositive
-headroom fails the comparison. The model does not verify operating currents,
+headroom fails the comparison. Optionally, `reported_ampacities` compares a
+reported per-set value with the lowest corrected ampacity among that circuit's
+supplied ducts in this bank; omit it if the reported value represents the
+minimum across other route sections rather than this bank. Differences are
+comparisons, not proof of an error: inputs, set coverage and value scope
+must be independently verified. The model does not verify operating currents,
 inventory completeness, thermal-model validity, fill, protection, grounding,
 voltage drop, or overall compliance.
 
@@ -1460,8 +1636,13 @@ and flags direct multiplication or division by nonnumeric text in a Markups
 value. This is a limited static screen: it does not calculate the workbook or
 check other bad references or arithmetic. Even `selected_coverage_present`
 does not verify row values, formula results, source applicability, omitted
-structures or engineering correctness. Review the report separately for every
-item's recommendation and required alternatives, hours, rates and costs.
+structures or engineering correctness. Optionally supply `report_path` for a
+UTF-8 Markdown report (up to 1 MB). The screen looks for C01–C07 Markdown
+headings, standalone placeholders, and textual signals for each required
+alternative, labor hours, rates, and cost per linear foot within each section.
+Other report formats are unsupported. Shared tables or other layouts may not
+be recognized; text signals do not verify tables, values, recommendations, or
+consistency with the workbook. Review the complete report independently.
 
 ## Segmented voltage-drop cases
 
@@ -1575,6 +1756,16 @@ budgets, quantity-break coupling, protective coordination and all other
 requirements not included in this screen.
 
 ## Project size count and voltage-drop paths
+
+Before using the cable tools, verify code editions and the adopting document
+against the issued project records and reconcile superseded criteria. Cite
+actual source filenames and revisions. For duct banks, independently identify
+the specified materials for native soil, surrounding backfill and encasement;
+their thermal resistivities are not interchangeable. `review_source_claims`
+can compare selected values from the final workbook (including one in a ZIP)
+against caller-transcribed source criteria. It does not read or authenticate
+the criteria, resolve their authority, or prove that the calculation used the
+values. Reconcile the schedule, basis and register independently.
 
 `check_cable_project` compares a supplied circuit inventory with a supplied
 size-count threshold and set limit, and accumulates explicit ordered paths:
@@ -1994,7 +2185,9 @@ Review the source, selected rows and meaning of each value before use.
 
 `check_ampacity_floor` compares a supplied corrected ampacity to design
 current and, only when `device_floor_applies` is true, the supplied device
-rating. For example:
+rating. Both `design_current_a` and `corrected_ampacity_a` are **circuit
+totals**, not per-set values. Multiply an independently checked per-set
+ampacity by the number of equal sets before supplying it. For example:
 
 ```yaml
 circuit: F1
@@ -2005,11 +2198,21 @@ device_floor_applies: true
 load_evidence: "synthetic load"
 device_evidence: "synthetic device"
 applicability_evidence: "synthetic rule"
+reported_design_current:
+  value_a: 62.5
+  sets: 2
+  tolerance_a: 0.01
+  evidence: "synthetic schedule"
 ```
 
 These are synthetic values, not project evidence. The caller must determine
 and cite whether the device floor applies; a device rating is not automatically
-the correct floor for every load. This is not a protective coordination,
+the correct floor for every load. The optional reported-current review compares
+the reported value separately with the supplied load-based design current and
+the applicable combined floor; it also notes whether it matches the load-based
+current per set. A match does not establish why a value was reported or which
+basis the deliverable requires. Omit the mapping to preserve the original
+ampacity-only review. This is not a protective coordination,
 interrupting-rating, fault-duty or overall code-compliance check. A service
 bus requirement, if applicable, must be separately established.
 

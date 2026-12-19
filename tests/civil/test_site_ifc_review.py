@@ -56,6 +56,14 @@ class SiteIFCReviewTests(unittest.TestCase):
         report = check_site_ifc(layout, model.to_string().encode())
         self.assertIn("layout property types differ from required types", report["buildings"][0]["issues"])
 
+    def test_detects_missing_building_placement_express_rule(self):
+        layout = example()
+        model = ifcopenshell.file.from_string(create_site_ifc(layout))
+        model.by_type("IfcBuilding")[0].ObjectPlacement = None
+        report = check_site_ifc(layout, model.to_string().encode())
+        self.assertEqual(report["comparison"], "fail")
+        self.assertGreater(report["schema_validation_issue_count"], 0)
+
     def test_harness_dispatch_reads_model(self):
         layout = example()
         model = create_site_ifc(layout).encode()

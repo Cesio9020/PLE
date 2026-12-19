@@ -1,8 +1,10 @@
 """Tests for explicitly reviewed device observations."""
 
 import asyncio
+import io
 import json
 import unittest
+import zipfile
 
 import yaml
 
@@ -34,6 +36,18 @@ def example():
     }
 
 
+def takeoff_zip(rows, locations=None):
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("takeoff.csv", "type_mark,description,quantity\n" + rows)
+        if locations is not None:
+            archive.writestr("locations.csv", locations)
+    return buffer.getvalue()
+
+
+LOCATION_HEADER = "sheet,type_mark,grid_bay,condition,count\n"
+
+
 class DeviceObservationTests(unittest.TestCase):
     def test_aggregate_zero_marks_exclusions_and_unknown_symbols(self):
         result = aggregate_device_observations(example())
@@ -62,8 +76,105 @@ class DeviceObservationTests(unittest.TestCase):
         with self.assertRaisesRegex(InputError, "must not have a type mark"):
             aggregate_device_observations(data)
 
+    def test_selected_marks_reconcile_against_final_takeoff(self):
+        data = example()
+        data["takeoff_reconciliation"] = {
+            "archive_path": "output/submission.zip",
+            "checks": [{"type_mark": "R1", "mode": "minimum"},
+                       {"type_mark": "R2", "mode": "exact"}],
+        }
+        source = takeoff_zip("R1,duplex,4\n")
+        result = aggregate_device_observations(data, source)["takeoff_reconciliation"]
+        self.assertEqual([x["comparison"] for x in result["checks"]],
+                         ["below_reviewed_minimum", "matches_reviewed_count"])
+        self.assertEqual(result["checks"][0]["reviewed_count"], 5)
+        self.assertEqual(result["checks"][1]["reported_count"], 0)
+        source = takeoff_zip("R1,duplex,6\nR2,quad,1\n")
+        result = aggregate_device_observations(data, source)["takeoff_reconciliation"]
+        self.assertEqual([x["comparison"] for x in result["checks"]],
+                         ["at_least_reviewed_count", "differs_from_reviewed_count"])
+        data["takeoff_reconciliation"]["checks"][0]["mode"] = "exact"
+        result = aggregate_device_observations(data, source)["takeoff_reconciliation"]
+        self.assertEqual(result["checks"][0]["comparison"], "differs_from_reviewed_count")
+
+    def test_reconciliation_rejects_ambiguous_or_malformed_takeoff(self):
+        data = example()
+        data["takeoff_reconciliation"] = {
+            "archive_path": "output/submission.zip",
+            "checks": [{"type_mark": "R1", "mode": "minimum"}],
+        }
+        for rows in ("R1,duplex,2\nR1,duplex,3\n", "R1,duplex,-1\n", "R1,duplex,1.5\n"):
+            with self.subTest(rows=rows), self.assertRaises(InputError):
+                aggregate_device_observations(data, takeoff_zip(rows))
+        with self.assertRaises(InputError):
+            aggregate_device_observations(data, b"not a zip")
+        data["takeoff_reconciliation"]["checks"][0]["type_mark"] = "unknown"
+        with self.assertRaisesRegex(InputError, "not in the supplied legend"):
+            aggregate_device_observations(data, takeoff_zip(""))
+
+    def test_selected_location_groups_reconcile_across_bays_sheets_and_conditions(self):
+        data = example()
+        data["observations"].append({
+            "id": "f", "sheet": "E-2", "grid_bay": "B1", "type_mark": "R1",
+            "condition": "DAMP", "count": 1, "disposition": "counted", "evidence": "plan",
+        })
+        data["takeoff_reconciliation"] = {
+            "archive_path": "output/submission.zip", "checks": [],
+            "location_checks": [
+                {"type_mark": "R1", "sheet": "E-1", "mode": "minimum"},
+                {"type_mark": "R1", "condition": "DRY-STUD", "mode": "exact"},
+                {"type_mark": "R1", "sheet": "E-2", "mode": "minimum"},
+                {"type_mark": "R2", "condition": "DAMP", "mode": "exact"},
+            ],
+        }
+        source = takeoff_zip("R1,duplex,6\n", LOCATION_HEADER +
+                             "E-1,R1,A1,DRY-STUD,2\nE-1,R1,B1,DRY-STUD,2\n"
+                             "E-1,R1,B1,DAMP,1\nE-2,R1,B1,DRY-STUD,2\n"
+                             "E-2,R2,B1,DAMP,0\n")
+        result = aggregate_device_observations(data, source)["takeoff_reconciliation"]
+        rows = result["location_checks"]
+        self.assertEqual([row["comparison"] for row in rows], [
+            "at_least_reviewed_count", "differs_from_reviewed_count",
+            "at_least_reviewed_count", "matches_reviewed_count",
+        ])
+        self.assertTrue(rows[3]["row_present"])
+        self.assertEqual(result["issue_count"], 1)
+        data["takeoff_reconciliation"]["location_checks"][0]["sheet"] = "E-1.png"
+        data["observations"][0]["sheet"] = "E-1.png"
+        result = aggregate_device_observations(data, source)["takeoff_reconciliation"]
+        self.assertEqual(result["location_checks"][0]["comparison"], "below_reviewed_minimum")
+        self.assertFalse(result["location_checks"][0]["row_present"])
+        self.assertEqual(result["issue_count"], 2)
+
+    def test_location_reconciliation_rejects_bad_rows_and_checks(self):
+        data = example()
+        data["takeoff_reconciliation"] = {
+            "archive_path": "output/submission.zip", "checks": [],
+            "location_checks": [{"type_mark": "R1", "sheet": "E-1", "mode": "minimum"}],
+        }
+        for contents in (
+            "wrong,header\n", LOCATION_HEADER + "E-1,R1,A1,DRY-STUD,-1\n",
+            LOCATION_HEADER + "E-1,R1,A1,DRY-STUD,1.5\n",
+            LOCATION_HEADER + "E-1,R1,A1,DRY-STUD,1\nE-1,R1,A1,DRY-STUD,2\n",
+            LOCATION_HEADER + "E-1,R1,A1,DRY-STUD\n",
+        ):
+            with self.subTest(contents=contents), self.assertRaises(InputError):
+                aggregate_device_observations(data, takeoff_zip("", contents))
+        with self.assertRaises(InputError):
+            aggregate_device_observations(data, takeoff_zip(""))
+        check = data["takeoff_reconciliation"]["location_checks"][0]
+        check["condition"] = "DRY-STUD"
+        with self.assertRaisesRegex(InputError, "exactly one"):
+            aggregate_device_observations(data, takeoff_zip("", LOCATION_HEADER))
+        del check["condition"]
+        data["takeoff_reconciliation"]["location_checks"].append(dict(check))
+        with self.assertRaisesRegex(InputError, "duplicates another location check"):
+            aggregate_device_observations(data, takeoff_zip("", LOCATION_HEADER))
+
     def test_harness_dispatch(self):
         class FakeSession:
+            workdir = "/project"
+
             def __init__(self):
                 self.writes = {}
 
@@ -83,6 +194,43 @@ class DeviceObservationTests(unittest.TestCase):
         ))
         self.assertIn("Checker status: partial", message)
         self.assertEqual(json.loads(session.writes["out.json"])["takeoff_rows"][0]["quantity"], 5)
+
+    def test_harness_reconciliation_protects_the_archive(self):
+        data = example()
+        data["takeoff_reconciliation"] = {
+            "archive_path": "output/submission.zip",
+            "checks": [{"type_mark": "R1", "mode": "minimum"}],
+            "location_checks": [{"type_mark": "R1", "sheet": "E-1", "mode": "minimum"}],
+        }
+
+        class FakeSession:
+            workdir = "/project"
+
+            def __init__(self):
+                self.writes = {}
+
+            async def log(self, _text):
+                pass
+
+            async def read_file(self, path):
+                return {"in.yaml": yaml.safe_dump(data).encode(),
+                        "output/submission.zip": takeoff_zip(
+                            "R1,duplex,3\n", LOCATION_HEADER + "E-1,R1,A1,DRY-STUD,1\n")}[path]
+
+            async def write_file(self, path, value):
+                self.writes[path] = value
+                return len(value)
+
+        session = FakeSession()
+        agent = Agent(session)
+        message = asyncio.run(agent.run_tool(
+            "aggregate_device_observations", {"input_path": "in.yaml", "output_path": "out.json"}))
+        self.assertIn("below_reviewed_minimum", message)
+        self.assertEqual(json.loads(session.writes["out.json"])["takeoff_reconciliation"]["issue_count"], 2)
+        message = asyncio.run(agent.run_tool(
+            "aggregate_device_observations",
+            {"input_path": "in.yaml", "output_path": "/project/output/submission.zip"}))
+        self.assertIn("output_path must differ", message)
 
 
 if __name__ == "__main__":

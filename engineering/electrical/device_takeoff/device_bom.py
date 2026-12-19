@@ -39,7 +39,9 @@ def calculate_device_bom(data: object) -> dict[str, Any]:
         label = f"items[{index}]"
         item = mapping(raw, label)
         item_fields = {"line_item", "description", "unit", "carton", "price_evidence", "bands"}
-        check_keys(item, item_fields, item_fields, label)
+        check_keys(item, item_fields, item_fields | {"capabilities", "capability_evidence"}, label)
+        if ("capabilities" in item) != ("capability_evidence" in item):
+            raise InputError(f"{label} must provide both capabilities and capability_evidence")
         ident = text(item["line_item"], f"{label}.line_item")
         if ident in items:
             raise InputError(f"{label}.line_item duplicates another item")
@@ -74,18 +76,25 @@ def calculate_device_bom(data: object) -> dict[str, Any]:
             "price_evidence": text(item["price_evidence"], f"{label}.price_evidence"),
             "bands": bands,
         }
+        if "capabilities" in item:
+            from engineering.electrical.device_takeoff.assembly_review import _tokens
+
+            items[ident]["capabilities"] = sorted(_tokens(item["capabilities"], f"{label}.capabilities",
+                                                          allow_empty=True))
+            items[ident]["capability_evidence"] = text(item["capability_evidence"], f"{label}.capability_evidence")
 
     raw_assemblies = sequence(data["assemblies"], "assemblies")
     if not raw_assemblies or len(raw_assemblies) > 10000:
         raise InputError("assemblies must contain between 1 and 10000 entries")
     requirements: dict[str, int] = defaultdict(int)
     attribution = []
+    assembly_reviews = []
     seen_pairs: set[tuple[str, str]] = set()
     for index, raw in enumerate(raw_assemblies):
         label = f"assemblies[{index}]"
         assembly = mapping(raw, label)
         af = {"type_mark", "condition", "device_count", "evidence", "items"}
-        check_keys(assembly, af, af, label)
+        check_keys(assembly, af, af | {"review"}, label)
         mark = text(assembly["type_mark"], f"{label}.type_mark")
         condition = text(assembly["condition"], f"{label}.condition")
         if mark == "(PURCHASE)" or condition == "(STOCK)":
@@ -100,6 +109,7 @@ def calculate_device_bom(data: object) -> dict[str, Any]:
         if not parts or len(parts) > 10000:
             raise InputError(f"{label}.items must contain between 1 and 10000 entries")
         seen_parts = set()
+        review_items = []
         for part_index, raw_part in enumerate(parts):
             part_label = f"{label}.items[{part_index}]"
             part = mapping(raw_part, part_label)
@@ -117,6 +127,23 @@ def calculate_device_bom(data: object) -> dict[str, Any]:
                 raise InputError(f"required quantity for {ident!r} exceeds the supported range")
             attribution.append({"line_item": ident, "type_mark": mark, "condition": condition,
                                 "quantity": quantity, "assembly_evidence": source})
+            if "review" in assembly:
+                if "capabilities" not in items[ident]:
+                    raise InputError(f"{part_label}: item capabilities and evidence are required for assembly review")
+                review_items.append({
+                    "line_item": ident, "per_device": part["per_device"],
+                    "capabilities": items[ident]["capabilities"],
+                    "evidence": items[ident]["capability_evidence"],
+                })
+        if "review" in assembly:
+            from engineering.electrical.device_takeoff.assembly_review import review_device_assembly
+
+            review = mapping(assembly["review"], f"{label}.review")
+            check_keys(review, {"requirements", "forbidden"}, {"requirements", "forbidden"}, f"{label}.review")
+            assembly_reviews.append(review_device_assembly({
+                "type_mark": mark, "condition": condition, "evidence": source,
+                "items": review_items, "requirements": review["requirements"], "forbidden": review["forbidden"],
+            }))
 
     rates: dict[str, Decimal] = {}
     details = []
@@ -151,16 +178,32 @@ def calculate_device_bom(data: object) -> dict[str, Any]:
                      for detail in details]
     basket = sum((Decimal(part["extended_price"]) for part in attribution_rows), Decimal(0))
     purchase_total = sum((Decimal(part["extended_price"]) for part in purchase_rows), Decimal(0))
+    review_issues = sum(
+        sum(check["comparison"] == "not_demonstrated" for check in review["requirements"])
+        + sum(check["comparison"] == "present" for check in review["forbidden"])
+        for review in assembly_reviews
+    )
     return {
         "status": "partial", "evidence": evidence, "spare_fraction": str(spare),
         "spare_evidence": spare_evidence, "assembly_requirements": attribution,
         "item_totals": details, "bom_rows": attribution_rows + purchase_rows,
         "basket_total_usd": f"{basket:.2f}", "purchase_total_usd": f"{purchase_total:.2f}",
+        "assembly_reviews": assembly_reviews,
+        "assembly_review_summary": {
+            "reviewed_pairs": len(assembly_reviews), "total_pairs": len(raw_assemblies),
+            "issues": review_issues,
+            "comparison": ("issues_found" if review_issues else
+                           "not_reviewed" if not assembly_reviews else
+                           "partially_reviewed" if len(assembly_reviews) < len(raw_assemblies) else
+                           "selected_requirements_matched_unverified"),
+        },
         "limitations": (
             "Arithmetic only: device counts, condition assignments, assembly selections, item "
             "multiplicities, applicable spare rules, source evidence and price bands are supplied "
             "by the caller and not verified. The same spare fraction is applied to every listed "
-            "item, including any labour item. No drawing takeoff, catalogue applicability, code "
+            "item, including any labour item. Optional assembly reviews compare only supplied "
+            "capability tags and selected requirements; missing tags are not proof of failure. "
+            "No drawing takeoff, catalogue applicability, code "
             "compliance, completeness or minimum-cost selection is established."
         ),
     }

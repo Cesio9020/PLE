@@ -33,6 +33,10 @@ services:
   - id: tray
     entry_mm: [0, 1000, 2900]
     evidence: entry and route plan
+    drawing_entry:
+      point_mm: [0, 1000]
+      tolerance_mm: 100
+      evidence: drawing sheet, revision, marked entry and coordinate basis
     segments:
       - id: main
         start_mm: [0, 1000, 2900]
@@ -73,6 +77,287 @@ between floor and the supplied clear height, and at or above that height;
 vertical segments are divided at the boundaries. They are sums of supplied
 segment lengths, so duplicate routes count twice. They do not measure actual
 occupied volume or establish headroom.
+
+An optional `drawing_entry` compares a separately transcribed source point
+against the supplied `entry_mm` and route centerlines. Supply a 2D plan point
+when elevation is not established, or a 3D point when it is, plus a tolerance
+and evidence. The report gives distances to the supplied entry, nearest
+centerline and nearest endpoint. A 2D match ignores elevation; a centerline
+can pass a point without terminating there. Transcribe the route from the
+final model separately, and verify drawing interpretation, coordinate
+transforms, actual entry geometry and source applicability. The tool does not
+read the drawing or IFC, and an omitted source point is reported as null.
+
+### IFC route candidates and drawing registration
+
+The same `review_mep_routes` tool also accepts an IFC-mode YAML input:
+
+```yaml
+ifc_path: /filesystem/output/model.ifc
+ifc_class: IfcCableCarrierSegment
+evidence: selected cable-tray model and service identification
+connection_tolerance_mm: 1
+drawing_entry:
+  point: [5, 5]
+  evidence: M-101 revision A, entry callout and coordinate basis
+  tolerance_mm: 10
+  max_control_residual_mm: 1
+  controls:
+    - {drawing_point: [0, 0], model_point_mm: [-5, 55], evidence: grid A1}
+    - {drawing_point: [1000, 0], model_point_mm: [-5, -945], evidence: grid A2}
+    - {drawing_point: [0, 1000], model_point_mm: [995, 55], evidence: grid B1}
+```
+
+This example is synthetic; tolerances and control-point correspondences must
+come from the actual review. Instead of `ifc_class`, provide `product_ids` to
+select specific IFC GlobalIds. `object_type` optionally filters a class; select
+one service, because the tool does not verify system assignments. The IFC
+must declare its length unit. The tool reads up to 300 selected
+`IfcFlowSegment` products and 500 resulting line segments. It transforms
+explicit 3D `IfcPolyline` Axis representations through local placements, or
+infers a candidate axis from the longest dimension of a single rectangular
+extrusion or along a single solid or hollow circular extrusion longer than its diameter.
+Hollow profiles require a positive wall thickness smaller than the outer radius;
+their bounds use the outer radius and do not include separate insulation.
+These are heuristics, not modeled flow axes. Unsupported extrusion directions remain unverified. Ambiguous
+dimensions, unsupported representations and unsupported placements are listed
+instead of guessed.
+
+The report contains separate 3D proximity graphs for axes and for
+world-aligned bounding boxes of supported rectangular and circular bodies. Bounding boxes
+can flag touching bodies whose centerlines do not meet, but can include empty
+space, particularly after rotation. Neither graph proves a physical joint or
+system connectivity; absent candidates do not prove disconnection. Bounding
+boxes are unavailable for Axis-only polylines. Unsupported products, fittings,
+ports, terminals and omitted elements are not traced. Candidate pair lists
+are limited to 2,000, with total counts and truncation flags. Run
+`review_ifc_schema` separately; this route screen does not validate IFC schema.
+
+For a caller-established vertical interval, optionally add:
+
+```yaml
+vertical_envelope:
+  lower_z_mm: -600
+  upper_z_mm: -55
+  tolerance_mm: 0
+  evidence: reviewed section and model elevation datum
+```
+
+The report compares each selected product's available world-aligned body
+bounds with that interval. Products with explicit Axis representations
+(even if they also have a Body) and unsupported products are inconclusive.
+The interval, datum, selection, insulation and
+other constraints require independent verification; this is not a general
+plenum, clash or compliance check.
+
+Optionally add the following to IFC-mode input to check the **whole** supplied
+row line against the union of selected route-axis projections:
+
+```yaml
+row_coverage:
+  reach_mm: 2500
+  minimum_fraction: 0.8
+  rows:
+    - {id: A, start_mm: [0, 0], end_mm: [10000, 0], evidence: reviewed plan and schedule}
+```
+
+Rows must be nonzero axis-aligned plan lines in model-world millimetres. The
+analytical 2D screen reports the covered fraction of each full line, not point
+samples. Non-orthogonal plan axes and unsupported products are listed and
+make the threshold result inconclusive. The `extracted_axes` result includes
+all selected supported axes, including disconnected axes. If `port_topology`
+supplies an entry and gap limit, `gap_screened_axes` includes only products
+whose ports are all reachable under the supplied internal-path assertions.
+This is not proof of physical connections or actual service. These checks do
+not verify row extents, source interpretation, elevations, obstructions, IFC
+completeness or code compliance.
+
+The optional entry uses at least three non-collinear caller-transcribed
+control-point pairs to fit a 2D affine drawing-to-model transform. Drawing
+points must share one coordinate basis; model points are in IFC world
+millimetres. Control residuals must meet the caller's supplied limit.
+Three points can fit exactly without independently validating the
+registration. For a known elevation, supply both `model_elevation_mm` and
+`elevation_evidence`; otherwise entry matching is explicitly 2D and ignores
+height. The report separately lists entry proximity to axes and body bounds
+and their candidate reachable segments. A route passing near an entry is not
+proof that it terminates or connects there. Drawing interpretation, source
+revision, controls, tolerances, coordinate basis and service identity remain
+unverified; inspect the drawing and final model independently. Use the
+existing drawing-observation tool to record image hashes and observations.
+The output path must not normalize to the YAML or IFC path; aliases are not
+detected. IFC transfer is subject to the task bridge's 10 MB read limit.
+
+### Source-linked drawing entry workflow
+
+The vision-capable agent can use `view_image` to inspect the full image and
+detailed crops, then record observations in the YAML format in
+[Drawing observation review](../common/README.md#drawing-observation-review).
+Use the returned source SHA-256, original-image pixel boxes and sheet/revision
+identities. Record relevant dimensions, grid markers, entry symbols, notes and
+conflicting views; use `missing` or `unreadable` instead of guessing. For
+observations that should be compared, use the same entity, property and
+location identifiers. The agent's readings are unverified.
+
+For IFC mode, replace `drawing_entry` with `drawing_observations` to link a
+draft entry and control points to those records. The following **synthetic**
+excerpt assumes `observations.yaml` contains observations named `entry`,
+`grid-a`, `grid-b`, and `grid-c` on the same image:
+
+```yaml
+ifc_path: /filesystem/output/model.ifc
+ifc_class: IfcCableCarrierSegment
+evidence: selected cable-tray model and service identification
+connection_tolerance_mm: 1
+drawing_observations:
+  path: /filesystem/observations.yaml
+  tolerance_mm: 10
+  max_control_residual_mm: 1
+  allow_reflection: false
+  entry:
+    observation_id: entry
+    point_px: [10, 10]
+    drawing_point_mm: [0, 50]
+    coordinate_evidence: dimension chain to entry on plan
+  controls:
+    - observation_id: grid-a
+      point_px: [20, 20]
+      drawing_point_mm: [0, 0]
+      coordinate_evidence: dimensioned drawing grid A
+      model_point_mm: [0, 0]
+      model_evidence: IFC grid A coordinate
+    - observation_id: grid-b
+      point_px: [100, 20]
+      drawing_point_mm: [1000, 0]
+      coordinate_evidence: dimensioned drawing grid B
+      model_point_mm: [1000, 0]
+      model_evidence: IFC grid B coordinate
+    - observation_id: grid-c
+      point_px: [20, 100]
+      drawing_point_mm: [0, 1000]
+      coordinate_evidence: dimensioned drawing grid C
+      model_point_mm: [0, 1000]
+      model_evidence: IFC grid C coordinate
+```
+
+`point_px` identifies the observed marker and must lie within its original
+image box; it is **not** used to measure drawing distances. Derive
+`drawing_point_mm` independently from cited dimensions and a stated coordinate
+basis, not from pixel scaling; respect drawing instructions such as “do not
+scale.” Supply model control coordinates and evidence separately, and choose
+tolerances from the review basis rather than treating this example's values as
+requirements. Entry and controls must use the same image, with at least three
+non-collinear dimensioned controls. Registration is a rigid 2D fit in
+millimetres; it does not silently scale or shear coordinates. Set
+`allow_reflection` only if a reflected coordinate basis is justified.
+
+Optionally add `elevation: {observation_id, model_elevation_mm,
+model_evidence}` referring to an observed elevation and a documented
+conversion to the model datum. Otherwise the report flags missing elevation
+and uses only 2D. Unreadable observations, missing points, conflicting
+matched observations and failed registration are reported; when plan
+evidence is incomplete or conflicting, no entry comparison is made. Use
+`null` for unknown points or evidence, and resolve the flagged issues
+instead of filling them by assumption. The tool reads and hashes the
+observation YAML and checks image hashes and marker bounds; these checks do
+not verify what the drawing says, the dimension chain, the model datum or
+the chosen tolerances. Up to 10 source images and 30 MB combined are accepted.
+Output-path protection includes the observation YAML and source images, but
+does not detect filesystem aliases.
+
+Instead of supplying a `model_point_mm` in a drawing control, the control can
+reference an intersection in the IFC:
+
+```yaml
+    - observation_id: grid-a
+      point_px: [20, 20]
+      drawing_point_mm: [0, 0]
+      coordinate_evidence: dimensioned drawing grid A-1
+      ifc_grid: {grid_id: IFC_GRID_GLOBAL_ID, u_axis: A, v_axis: "1"}
+      model_evidence: drawing grid A-1 corresponds to the selected IFC grid
+```
+
+The grid ID and tags are exact, caller-selected identifiers. The tool resolves
+the intersection only when both axes are uniquely named two-point 2D
+`IfcPolyline` curves on a horizontal `IfcLocalPlacement`, and intersect
+within their represented extents. It uses IFC length units and placement
+coordinates. Missing, duplicate, curved, parallel or unsupported axes block
+the entry comparison; they are not extrapolated. A grid intersection in the
+IFC does not establish that the agent matched it to the correct drawing grid,
+that the drawing point was derived correctly, or that the IFC itself is
+correct.
+
+### Explicit IFC port topology
+
+Add `port_topology: {}` to IFC-mode input to inventory ports on the selected
+route segments. To include selected fittings, terminals or other distribution
+elements and trace a particular model path, supply their IFC GlobalIds and
+explicit internal-path evidence:
+
+```yaml
+port_topology:
+  additional_product_ids: [IFC_FITTING_GLOBAL_ID, IFC_TERMINAL_GLOBAL_ID]
+  entry_port_id: IFC_ENTRY_PORT_GLOBAL_ID
+  target_port_ids: [IFC_TERMINAL_PORT_GLOBAL_ID]
+  max_port_gap_mm: 2
+  internal_connections:
+    - port_ids: [IFC_PORT_A_GLOBAL_ID, IFC_PORT_B_GLOBAL_ID]
+      evidence: reviewed connection inside the selected component
+```
+
+Each internal pair must belong to one unambiguously owned selected element.
+The tool **never assumes** that every port on an element connects internally;
+include only pairs supported by reviewed evidence, including pairs on ordinary
+segments when needed for a path. Explicit `IfcRelConnectsPorts` relationships
+are read in either direction and reciprocal records are grouped. Ports and
+relationships at the selection boundary are reported. Missing ports,
+ambiguous ownership, multiple peers, inconsistent realizing elements and
+unselected realizing elements are flagged; ambiguous edges are not traversed.
+Port coordinates use IFC local placements and units. When
+`max_port_gap_mm` is supplied, a separate path screen requires every
+**external** traversed port pair to have positions within that tolerance;
+internal pairs remain caller assertions. Without a threshold or positions,
+external gaps are unverified. A path is limited to selected products and
+does not check flow direction or trace other IFC connection relationship
+types. Failure to find a path is not proof of a real
+disconnection, and an IFC relationship or small gap is not proof of a real
+joint, engineering adequacy or drawing compliance. Validate IFC schema
+separately. The screen accepts at most 300 selected and additional elements,
+2,000 selected ports, 2,000 internal assertions, 10,000 relevant port pairs
+and 50,000 total port/nesting relationships.
+
+For selected modeled port pairs, an optional `contact_review` can additionally
+measure local projected overlap of tessellated faces:
+
+```yaml
+port_topology:
+  additional_product_ids: [IFC_FITTING_GLOBAL_ID]
+  contact_review:
+    plane_tolerance_mm: 0.1
+    max_port_gap_mm: 0.1
+    joints:
+      - port_ids: [IFC_PIPE_PORT_GLOBAL_ID, IFC_FITTING_PORT_GLOBAL_ID]
+        plane_axis: x
+        window_radius_mm: 100
+        minimum_area_mm2: 10000
+        evidence: reviewed joint axis and assumed screening threshold
+```
+
+The example values are illustrative, not acceptance criteria. For each
+selected relationship, the tool intersects mesh triangles lying within the
+supplied tolerance of the port-centered, axis-aligned plane, clipped to a
+square window. It reports the projected intersection area; unresolved port
+ownership, excessive gap or unavailable geometry gives an inconclusive result.
+Up to 100 selected joints and 20,000 triangles per product are supported.
+Oblique joints are not assessed. The test does not prove actual contact,
+continuity of hollow pipe, pressure rating, sealing or constructibility; a
+threshold pass is only a geometry candidate and does not change path status.
+
+When both a drawing entry and an entry port are supplied, the report also
+compares their positions using the drawing-entry tolerance. A plan-only
+observation checks only two coordinates; missing evidence or a missing port
+placement is unverified. Even a match is only a candidate, not confirmation
+that the selected port or drawing interpretation is correct.
 
 Optional `coordination` checks can be added to the same input:
 
@@ -122,8 +407,11 @@ These optional checks are conservative geometric screens of supplied
 approximations, not verified clearances or proof of service. The tool does
 not generate or inspect IFC, verify model coordinates, source accuracy or
 inventory, or establish code compliance. Use `check_ifc_geometry_candidates`
-for separate IFC screening and independently review solids and the
-project-specific modelling contract.
+for separate IFC screening; enable its `solid_intersections: true` option on a
+reviewed selection containing routes and relevant obstacles, and inspect every
+geometry-engine hit. Zero hits on a partial selection do not prove a
+clash-free model. Independently review solid geometry and the project-specific
+modelling contract.
 
 # CFD solver, configuration, mesh and runtime review
 

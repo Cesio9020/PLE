@@ -67,6 +67,30 @@ def _coverage(row: dict[str, Any], segments: list[dict[str, Any]], reach: float)
     return covered
 
 
+def _parse_rows(raw: object) -> list[dict[str, Any]]:
+    rows = []
+    row_ids = set()
+    for i, raw_row in enumerate(sequence(raw, "rows")):
+        label = f"rows[{i}]"
+        item = mapping(raw_row, label)
+        check_keys(item, {"id", "start_mm", "end_mm", "evidence"},
+                   {"id", "start_mm", "end_mm", "evidence"}, label)
+        ident = text(item["id"], f"{label}.id")
+        if ident.casefold() in row_ids:
+            raise InputError(f"{label}.id duplicates another row")
+        row_ids.add(ident.casefold())
+        start, end = _point(item["start_mm"], 2, label), _point(item["end_mm"], 2, label)
+        axes = [axis for axis in range(2) if start[axis] != end[axis]]
+        if len(axes) != 1:
+            raise InputError(f"{label} must be a nonzero axis-aligned row")
+        rows.append({"id": ident, "start": start, "end": end, "axis": axes[0],
+                     "length": abs(end[axes[0]] - start[axes[0]]),
+                     "evidence": text(item["evidence"], f"{label}.evidence")})
+    if not 1 <= len(rows) <= 1000:
+        raise InputError("rows must contain 1 to 1000 entries")
+    return rows
+
+
 def _bands(segment: dict[str, Any], floor: float, clear_height: float) -> dict[str, float]:
     length = segment["length"]
     z0, z1 = segment["start"][2], segment["end"][2]
@@ -246,26 +270,7 @@ def review_mep_routes(data: object) -> dict[str, Any]:
     clear_height = number(data["clear_height_mm"], "clear_height_mm")
     if any(value > 10_000_000 for value in (connection_tolerance, overlap_tolerance, reach, clear_height)):
         raise InputError("distances must be at most 10,000,000 mm")
-    rows = []
-    row_ids = set()
-    for i, raw in enumerate(sequence(data["rows"], "rows")):
-        label = f"rows[{i}]"
-        item = mapping(raw, label)
-        check_keys(item, {"id", "start_mm", "end_mm", "evidence"},
-                   {"id", "start_mm", "end_mm", "evidence"}, label)
-        ident = text(item["id"], f"{label}.id")
-        if ident.casefold() in row_ids:
-            raise InputError(f"{label}.id duplicates another row")
-        row_ids.add(ident.casefold())
-        start, end = _point(item["start_mm"], 2, label), _point(item["end_mm"], 2, label)
-        axes = [axis for axis in range(2) if start[axis] != end[axis]]
-        if len(axes) != 1:
-            raise InputError(f"{label} must be a nonzero axis-aligned row")
-        rows.append({"id": ident, "start": start, "end": end, "axis": axes[0],
-                     "length": abs(end[axes[0]] - start[axes[0]]),
-                     "evidence": text(item["evidence"], f"{label}.evidence")})
-    if not 1 <= len(rows) <= 1000:
-        raise InputError("rows must contain 1 to 1000 entries")
+    rows = _parse_rows(data["rows"])
     obstacles = []
     obstacle_ids = set()
     for i, raw in enumerate(sequence(data["obstacles"], "obstacles")):
@@ -294,12 +299,28 @@ def review_mep_routes(data: object) -> dict[str, Any]:
         label = f"services[{i}]"
         item = mapping(raw, label)
         check_keys(item, {"id", "entry_mm", "segments", "evidence"},
-                   {"id", "entry_mm", "segments", "evidence"}, label)
+                   {"id", "entry_mm", "segments", "evidence", "drawing_entry"}, label)
         ident = text(item["id"], f"{label}.id")
         if ident.casefold() in service_ids:
             raise InputError(f"{label}.id duplicates another service")
         service_ids.add(ident.casefold())
         entry = _point(item["entry_mm"], 3, f"{label}.entry_mm")
+        drawing_entry = None
+        if "drawing_entry" in item:
+            observation = mapping(item["drawing_entry"], f"{label}.drawing_entry")
+            fields = {"point_mm", "tolerance_mm", "evidence"}
+            check_keys(observation, fields, fields, f"{label}.drawing_entry")
+            coords = sequence(observation["point_mm"], f"{label}.drawing_entry.point_mm")
+            if len(coords) not in (2, 3):
+                raise InputError(f"{label}.drawing_entry.point_mm must contain 2 or 3 coordinates in mm")
+            point = _point(coords, len(coords), f"{label}.drawing_entry.point_mm")
+            tolerance = number(observation["tolerance_mm"], f"{label}.drawing_entry.tolerance_mm", allow_zero=True)
+            if tolerance > 10_000_000:
+                raise InputError(f"{label}.drawing_entry.tolerance_mm is out of range")
+            drawing_entry = {
+                "point_mm": point, "tolerance_mm": tolerance,
+                "evidence": text(observation["evidence"], f"{label}.drawing_entry.evidence"),
+            }
         segments = []
         segment_ids = set()
         for j, raw_segment in enumerate(sequence(item["segments"], f"{label}.segments")):
@@ -329,7 +350,7 @@ def review_mep_routes(data: object) -> dict[str, Any]:
             all_segments.append(parsed)
         if not segments:
             raise InputError(f"{label}.segments must not be empty")
-        services.append({"id": ident, "entry": entry, "segments": segments,
+        services.append({"id": ident, "entry": entry, "segments": segments, "drawing_entry": drawing_entry,
                          "evidence": text(item["evidence"], f"{label}.evidence")})
     if len(all_segments) > 1000:
         raise InputError("services must contain at most 1000 segments in total")
@@ -337,6 +358,34 @@ def review_mep_routes(data: object) -> dict[str, Any]:
     reports = []
     for service in services:
         segments = service["segments"]
+        drawing_report = None
+        if service["drawing_entry"] is not None:
+            observation = service["drawing_entry"]
+            point = observation["point_mm"]
+            dimensions = len(point)
+            route_distance, nearest_segment = min(
+                (math.hypot(*(
+                    _gap(point[axis], point[axis], min(segment["start"][axis], segment["end"][axis]),
+                         max(segment["start"][axis], segment["end"][axis]))
+                    for axis in range(dimensions)
+                )), segment["id"])
+                for segment in segments
+            )
+            endpoint_distance, endpoint_segment, endpoint_side = min(
+                (math.dist(point, segment[side][:dimensions]), segment["id"], side)
+                for segment in segments for side in ("start", "end")
+            )
+            entry_distance = math.dist(point, service["entry"][:dimensions])
+            tolerance = observation["tolerance_mm"]
+            drawing_report = {
+                **observation, "dimensions_checked": dimensions,
+                "entry_distance_mm": entry_distance,
+                "entry_within_tolerance": entry_distance <= tolerance,
+                "nearest_segment": nearest_segment, "route_distance_mm": route_distance,
+                "route_within_tolerance": route_distance <= tolerance,
+                "nearest_endpoint": {"segment": endpoint_segment, "side": endpoint_side,
+                                     "distance_mm": endpoint_distance},
+            }
         point_segment = {"start": service["entry"], "end": service["entry"]}
         connected = {i for i, seg in enumerate(segments)
                      if _segment_distance(point_segment, seg) <= connection_tolerance}
@@ -364,6 +413,7 @@ def review_mep_routes(data: object) -> dict[str, Any]:
                 bands[key] += value
         reports.append({"id": service["id"], "evidence": service["evidence"],
                         "entry_mm": service["entry"],
+                        "drawing_entry": drawing_report,
                         "entry_attached": bool(connected), "segment_count": len(segments),
                         "segments": [{"id": segment["id"], "start_mm": segment["start"],
                                       "end_mm": segment["end"], "half_extents_mm": segment["half_extents"],
@@ -409,7 +459,8 @@ def review_mep_routes(data: object) -> dict[str, Any]:
             "service_candidates": service_candidates, "service_candidate_count": service_count,
             "candidates_truncated": obstacle_count > len(candidates) or service_count > len(service_candidates),
             "coordination": coordination,
-            "limitations": "All inputs, source selection, dimensions and inventories are caller-supplied. "
+            "limitations":             "All inputs, drawing observations, source selection, dimensions and inventories are caller-supplied "
+            "and unverified. A two-dimensional entry check ignores elevation. "
             "Centerline proximity within the connection tolerance is not proof of a physical joint. "
             "Row coverage uses 2D Euclidean plan distance to centerlines and ignores elevation and barriers. "
             "AABB overlaps are candidates, not solid clash tests; same-service overlaps are excluded. "
