@@ -24,7 +24,7 @@ def config():
     }
 
 
-def drawing(*, units=2, bulge=0, closed=False, extra=False):
+def drawing(*, units=2, bulge=0, closed=False, extra=False, second=False):
     doc = ezdxf.new()
     doc.header["$INSUNITS"] = units
     model = doc.modelspace()
@@ -32,12 +32,57 @@ def drawing(*, units=2, bulge=0, closed=False, extra=False):
                          format="xyb", close=closed, dxfattribs={"layer": "E-RTE-F1"})
     if extra:
         model.add_line((0, 0), (1, 0), dxfattribs={"layer": "E-RTE-F1"})
+    if second:
+        model.add_lwpolyline([(0, 0), (0, 4)], dxfattribs={"layer": "E-RTE-F2"})
     out = StringIO()
     doc.write(out)
     return out.getvalue().encode()
 
 
 class RouteLengthTests(unittest.TestCase):
+    def test_missing_rise_preserves_other_route_and_measured_segments(self):
+        data = config()
+        del data["routes"][0]["vertical_ft"]
+        data["routes"][0]["vertical_evidence"] = None
+        data["routes"].append({"circuit": "F2", "layer": "E-RTE-F2",
+                               "vertical_ft": 0, "vertical_evidence": "no rise"})
+        result = measure_dxf_routes(data, drawing(second=True))
+        first, second = result["routes"]
+        self.assertEqual(first["horizontal_ft"], 7)
+        self.assertEqual(first["termination_allowance_total_ft"], 16)
+        self.assertIsNone(first["unrounded_length_ft"])
+        self.assertIsNone(first["length_ft_rounded_up"])
+        self.assertIn("routes[0].vertical_ft", result["missing_inputs"])
+        self.assertIn("routes[0].vertical_evidence", result["missing_inputs"])
+        self.assertEqual(second["length_ft_rounded_up"], 20)
+        data["routes"][0]["vertical_ft"] = -1
+        with self.assertRaises(InputError):
+            measure_dxf_routes(data, drawing(second=True))
+
+    def test_missing_allowance_or_evidence_withholds_complete_length(self):
+        data = config()
+        del data["termination_allowance_each_ft"]
+        result = measure_dxf_routes(data, drawing())
+        self.assertEqual(result["routes"][0]["horizontal_ft"], 7)
+        self.assertIsNone(result["routes"][0]["termination_allowance_total_ft"])
+        self.assertIsNone(result["routes"][0]["length_ft_rounded_up"])
+        self.assertIn("termination_allowance_each_ft", result["missing_inputs"])
+        data["termination_allowance_each_ft"] = 8
+        data["allowance_evidence"] = None
+        result = measure_dxf_routes(data, drawing())
+        self.assertEqual(result["routes"][0]["termination_allowance_total_ft"], 16)
+        self.assertIsNone(result["routes"][0]["length_ft_rounded_up"])
+        data["allowance_evidence"] = "standard"
+        data["routes"][0]["vertical_evidence"] = None
+        self.assertIsNone(measure_dxf_routes(data, drawing())["routes"][0]["unrounded_length_ft"])
+        data["allowance_evidence"] = ""
+        with self.assertRaises(InputError):
+            measure_dxf_routes(data, drawing())
+        data["allowance_evidence"] = "standard"
+        data["termination_allowance_each_ft"] = 1e308
+        with self.assertRaisesRegex(InputError, "supported numeric range"):
+            measure_dxf_routes(data, drawing())
+
     def test_measure_diagonal_segments_rise_and_allowances(self):
         result = measure_dxf_routes(config(), drawing())
         route = result["routes"][0]

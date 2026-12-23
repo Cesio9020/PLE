@@ -37,6 +37,80 @@ def _point_distance(point: np.ndarray, start: np.ndarray, end: np.ndarray) -> fl
     return float(np.linalg.norm(point - start - fraction * direction))
 
 
+def _port_axis_review(raw: object, extracted: dict[str, Any], topology: dict[str, Any]) -> dict[str, Any]:
+    data = mapping(raw, "port_axis_review")
+    fields = {"tolerance_mm", "evidence"}
+    check_keys(data, fields, fields, "port_axis_review")
+    tolerance = number(data["tolerance_mm"], "port_axis_review.tolerance_mm", allow_zero=True)
+    if tolerance > 10_000_000:
+        raise InputError("port_axis_review.tolerance_mm must be within 10,000,000 mm")
+    evidence = text(data["evidence"], "port_axis_review.evidence")
+    by_product: dict[str, list[dict[str, Any]]] = {}
+    for segment in extracted["segments"]:
+        by_product.setdefault(segment["product_id"], []).append(segment)
+    ports_by_owner: dict[str, list[dict[str, Any]]] = {}
+    for port in topology["ports"]:
+        for owner in port["owner_ids"]:
+            ports_by_owner.setdefault(owner, []).append(port)
+    unsupported = {item["id"]: item["reason"] for item in extracted["unsupported"]}
+    reports = []
+    for ident in extracted["selected_product_ids"]:
+        segments = by_product.get(ident, [])
+        ports = ports_by_owner.get(ident, [])
+        if not segments:
+            reports.append({"product_id": ident, "status": "inconclusive",
+                            "reason": unsupported.get(ident, "route axis unavailable"),
+                            "endpoints": [], "ports": [
+                                {"id": port["id"], "ownership_ambiguous": port["ownership_ambiguous"],
+                                 "position_mm": port["position_mm"], "endpoint_distances_mm": None,
+                                 "distance_to_axis_mm": None, "candidate_endpoint_indices": []}
+                                for port in ports
+                            ]})
+            continue
+        endpoints = [np.array(segments[0]["start_mm"]), np.array(segments[-1]["end_mm"])]
+        closed = float(np.linalg.norm(endpoints[0] - endpoints[1])) <= tolerance
+        port_rows = []
+        for port in ports:
+            if port["position_mm"] is None:
+                distances = None
+                axis_distance = None
+            else:
+                point = np.array(port["position_mm"])
+                distances = [float(np.linalg.norm(point - endpoint)) for endpoint in endpoints]
+                axis_distance = min(_point_distance(point, np.array(segment["start_mm"]),
+                                                    np.array(segment["end_mm"])) for segment in segments)
+            port_rows.append({
+                "id": port["id"], "ownership_ambiguous": port["ownership_ambiguous"],
+                "position_mm": port["position_mm"], "endpoint_distances_mm": distances,
+                "distance_to_axis_mm": axis_distance,
+                "candidate_endpoint_indices": (
+                    [index for index, distance in enumerate(distances) if distance <= tolerance]
+                    if distances is not None else []
+                ),
+            })
+        endpoint_rows = []
+        for index, endpoint in enumerate(endpoints):
+            matches = [port["id"] for port in port_rows if index in port["candidate_endpoint_indices"]]
+            endpoint_rows.append({"index": index, "position_mm": endpoint.tolist(), "candidate_port_ids": matches})
+        unresolved = closed or any(port["ownership_ambiguous"] or port["position_mm"] is None for port in port_rows)
+        candidates = [row["candidate_port_ids"] for row in endpoint_rows]
+        unique = (all(len(values) == 1 for values in candidates)
+                  and candidates[0][0] != candidates[1][0]
+                  and all(len(port["candidate_endpoint_indices"]) == 1 for port in port_rows))
+        status = "inconclusive" if unresolved else "aligned_candidates" if unique else "review_required"
+        reports.append({
+            "product_id": ident, "status": status, "closed_or_short_axis": closed,
+            "axis_method": segments[0]["method"], "endpoints": endpoint_rows, "ports": port_rows,
+        })
+    return {
+        "tolerance_mm": tolerance, "evidence": evidence, "products": reports,
+        "limitations": "Checks selected flow-segment port placements against extracted axis endpoints only. "
+        "Midspan taps, extra ports, ambiguous axes, missing geometry and intentionally unported segments require "
+        "review, not automatic repair. Inferred body axes may not be flow axes. Alignment is not proof of "
+        "a connection, fitting geometry, direction, pressure integrity, insulation or code compliance.",
+    }
+
+
 def _row_coverage(raw: object, segments: list[dict[str, Any]], unsupported: list[dict[str, Any]],
                   topology: dict[str, Any] | None) -> dict[str, Any]:
     data = mapping(raw, "row_coverage")
@@ -379,7 +453,7 @@ def review_ifc_mep_routes(data: object, source: bytes, observation_source: bytes
     required = {"ifc_path", "evidence", "connection_tolerance_mm"}
     check_keys(data, required, required | {"ifc_class", "product_ids", "object_type", "drawing_entry",
                                          "drawing_observations", "port_topology", "row_coverage",
-                                         "vertical_envelope"}, "input")
+                                         "vertical_envelope", "port_axis_review"}, "input")
     if "drawing_entry" in data and "drawing_observations" in data:
         raise InputError("provide drawing_entry or drawing_observations, not both")
     if ("ifc_class" in data) == ("product_ids" in data):
@@ -420,6 +494,8 @@ def review_ifc_mep_routes(data: object, source: bytes, observation_source: bytes
         from engineering.mechanical.ifc_port_topology import review_ifc_port_topology
 
         port_topology = review_ifc_port_topology(model, extracted["selected_product_ids"], data["port_topology"])
+    if "port_axis_review" in data and port_topology is None:
+        raise InputError("port_axis_review requires port_topology")
     segments = extracted["segments"]
     points = [(np.array(item["start_mm"]), np.array(item["end_mm"])) for item in segments]
     parent = list(range(len(segments)))
@@ -549,4 +625,6 @@ def review_ifc_mep_routes(data: object, source: bytes, observation_source: bytes
                                                 port_topology)
     if "vertical_envelope" in data:
         result["vertical_envelope"] = _vertical_envelope(data["vertical_envelope"], extracted)
+    if "port_axis_review" in data:
+        result["port_axis_review"] = _port_axis_review(data["port_axis_review"], extracted, port_topology)
     return result

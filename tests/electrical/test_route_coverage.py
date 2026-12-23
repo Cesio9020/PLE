@@ -78,7 +78,36 @@ class RouteCoverageTests(unittest.TestCase):
         self.assertIn("found 0", result["circuits"][1]["issues"][0])
         self.assertTrue(any("Unrecognized" in issue for issue in result["global_issues"]))
         self.assertTrue(any("without a selected schedule" in issue for issue in result["global_issues"]))
-        self.assertTrue(all(row["measurement"] is None for row in result["circuits"]))
+        self.assertTrue(all(row["measurement"]["horizontal_ft"] == 5 for row in result["circuits"]))
+        self.assertTrue(all(row["measurement"]["unrounded_length_ft"] is None for row in result["circuits"]))
+
+    def test_missing_allowance_preserves_coverage_and_riser_measurement(self):
+        data = config()
+        del data["termination_allowance_each_ft"]
+        data["allowance_evidence"] = None
+        result = check_route_coverage(data, sources())
+        self.assertEqual(result["coverage"], "complete_within_selected_sources")
+        self.assertIn("termination_allowance_each_ft", result["missing_inputs"])
+        self.assertIn("allowance_evidence", result["missing_inputs"])
+        self.assertEqual(result["circuits"][0]["measurement"]["horizontal_ft"], 5)
+        self.assertEqual(result["circuits"][0]["measurement"]["vertical_ft"], 12)
+        self.assertIsNone(result["circuits"][0]["measurement"]["length_ft_rounded_up"])
+        data["termination_allowance_each_ft"] = -1
+        with self.assertRaises(InputError):
+            check_route_coverage(data, sources())
+        data["termination_allowance_each_ft"] = 1e308
+        with self.assertRaisesRegex(InputError, "supported numeric range"):
+            check_route_coverage(data, sources())
+
+    def test_one_missing_riser_does_not_block_another_circuit(self):
+        src = sources()
+        src["riser.dxf"] = dxf(labels=("F-01 RISE 2.5'",))
+        result = check_route_coverage(config(), src)
+        first, second = result["circuits"]
+        self.assertEqual(result["coverage"], "incomplete")
+        self.assertEqual(first["measurement"]["horizontal_ft"], 5)
+        self.assertIsNone(first["measurement"]["length_ft_rounded_up"])
+        self.assertEqual(second["measurement"]["length_ft_rounded_up"], 24)
 
     def test_duplicate_schedule_wrong_sheet_and_missing_route(self):
         src = sources()

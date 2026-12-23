@@ -38,6 +38,20 @@ def example():
 
 
 class SymbolCandidateTests(unittest.TestCase):
+    def test_missing_symbol_identity_and_source_evidence_keeps_candidates(self):
+        data, template, plan = example()
+        del data["symbol_label"]
+        data["template_evidence"] = None
+        data["plan_evidence"] = None
+        result = find_symbol_candidates(data, template, plan)
+        self.assertIsNone(result["symbol_label"])
+        self.assertEqual(result["missing_inputs"], ["template_evidence", "plan_evidence", "symbol_label"])
+        self.assertEqual({tuple(row["box_px"]) for row in result["candidates"]},
+                         {(7, 5, 15, 13), (30, 20, 38, 28)})
+        data["template_evidence"] = ""
+        with self.assertRaises(InputError):
+            find_symbol_candidates(data, template, plan)
+
     def test_exact_candidates_and_selected_region(self):
         data, template, plan = example()
         result = find_symbol_candidates(data, template, plan)

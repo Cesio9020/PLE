@@ -60,8 +60,9 @@ class ReadinessTests(unittest.TestCase):
         row["verification"]["verified_through"] = None
         self.assertEqual(review_interconnection_readiness(data)["pending_requirement_ids"], ["inspection"])
         row["action"] = None
-        with self.assertRaisesRegex(InputError, "action must be"):
-            review_interconnection_readiness(data)
+        result = review_interconnection_readiness(data)
+        self.assertIn("requirements[0].action", result["missing_inputs"])
+        self.assertEqual(result["comparison"], "inconclusive")
         row["action"] = "Reconfirm condition"
         row["verification"]["verified_through"] = "2025-07-13"
         with self.assertRaisesRegex(InputError, "precedes the record date"):
@@ -79,6 +80,29 @@ class ReadinessTests(unittest.TestCase):
         self.assertEqual(review_interconnection_readiness(data)["deadline_comparison"], "forecast_by_target")
         data["requirements"][0]["forecast_date"] = "2025-07-30"
         self.assertEqual(review_interconnection_readiness(data)["deadline_comparison"], "forecast_after_target")
+
+    def test_partial_forecast_preserves_blocker_without_an_unsupported_deadline(self):
+        data = example()
+        row = data["requirements"][0]
+        del row["forecast_evidence"]
+        report = review_interconnection_readiness(data)
+        self.assertEqual(report["comparison"], "blocked_on_record")
+        self.assertEqual(report["requirements"][0]["forecast_date"], "2025-07-24")
+        self.assertEqual(report["deadline_comparison"], "unknown")
+        self.assertIn("requirements[0].forecast_evidence", report["missing_inputs"])
+        row["forecast_evidence"] = "recorded forecast"
+        self.assertEqual(review_interconnection_readiness(data)["deadline_comparison"], "forecast_by_target")
+        row["forecast_date"] = None
+        report = review_interconnection_readiness(data)
+        self.assertEqual(report["deadline_comparison"], "unknown")
+        self.assertIn("requirements[0].forecast_date", report["missing_inputs"])
+        row["forecast_evidence"] = ""
+        with self.assertRaises(InputError):
+            review_interconnection_readiness(data)
+        row["forecast_date"] = "2025-07-13"
+        row["forecast_evidence"] = None
+        with self.assertRaises(InputError):
+            review_interconnection_readiness(data)
 
     def test_incomplete_inventory_and_separate_reviews_cannot_grant_clearance(self):
         data = example()
@@ -102,11 +126,51 @@ class ReadinessTests(unittest.TestCase):
         row.update(state="unresolved", forecast_date=None, forecast_evidence=None)
         self.assertEqual(review_interconnection_readiness(data)["deadline_comparison"], "unknown")
         row["action"] = None
-        with self.assertRaisesRegex(InputError, "action must be"):
-            review_interconnection_readiness(data)
+        self.assertIn("requirements[0].action", review_interconnection_readiness(data)["missing_inputs"])
         row["action"] = "Review record"
         row["record_date"] = "2025-07-15"
         with self.assertRaisesRegex(InputError, "after the review date"):
+            review_interconnection_readiness(data)
+
+    def test_unknown_inventory_and_missing_handoff_details_preserve_blockers(self):
+        data = example()
+        del data["inventory_complete"]
+        data["inventory_evidence"] = None
+        del data["requirements"][0]["owner"]
+        data["requirements"][0]["action"] = None
+        data["prepare_handoff"] = True
+        result = review_interconnection_readiness(data)
+        self.assertEqual(result["comparison"], "blocked_on_record")
+        self.assertEqual(result["deadline_comparison"], "not_established_unknown_inventory")
+        self.assertEqual(result["requirements"][0]["deadline_comparison"], "forecast_by_target")
+        self.assertEqual(result["missing_inputs"], [
+            "inventory_complete", "inventory_evidence", "requirements[0].owner", "requirements[0].action",
+        ])
+        self.assertIsNone(result["pending_handoff"][0]["owner"])
+        self.assertIsNone(result["pending_handoff"][0]["action"])
+        data["inventory_complete"] = False
+        self.assertEqual(review_interconnection_readiness(data)["deadline_comparison"],
+                         "not_established_incomplete_inventory")
+        data["inventory_complete"] = "yes"
+        with self.assertRaisesRegex(InputError, "boolean or null"):
+            review_interconnection_readiness(data)
+
+    def test_missing_inventory_evidence_or_in_scope_owner_cannot_produce_a_pass(self):
+        data = example()
+        data["requirements"][0].update(state="satisfied", action=None, forecast_date=None, forecast_evidence=None)
+        del data["inventory_evidence"]
+        result = review_interconnection_readiness(data)
+        self.assertEqual(result["comparison"], "inconclusive")
+        self.assertEqual(result["deadline_comparison"], "not_established_missing_inventory_evidence")
+        data["inventory_evidence"] = "inventory"
+        data["requirements"][0]["owner"] = None
+        result = review_interconnection_readiness(data)
+        self.assertEqual(result["comparison"], "inconclusive")
+        self.assertEqual(result["deadline_comparison"], "not_established_missing_inputs")
+        data["requirements"][0]["owner"] = "customer"
+        self.assertEqual(review_interconnection_readiness(data)["comparison"], "documented_requirements_satisfied")
+        data["requirements"][0]["owner"] = ""
+        with self.assertRaisesRegex(InputError, "owner must be"):
             review_interconnection_readiness(data)
 
     def test_reported_ready_and_no_pending_are_checked_against_selected_ledger(self):

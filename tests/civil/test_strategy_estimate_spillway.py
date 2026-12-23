@@ -74,6 +74,61 @@ class WallFootingStabilityTests(unittest.TestCase):
             with self.subTest(section=section, key=key), self.assertRaises(InputError):
                 review_wall_footing_stability(data)
 
+    def test_missing_case_and_inputs_preserve_independent_results(self):
+        data = wall_stability_input()
+        del data["sliding"]["available_passive_force_kip"]
+        data["uplift"] = None
+        data["width_ft"] = None
+        result = review_wall_footing_stability(data)
+        self.assertEqual(result["missing_inputs"], [
+            {
+                "path": "sliding.available_passive_force_kip",
+                "state": "omitted",
+                "required_for": "sliding_passive_credit_and_resistance",
+            },
+            {"path": "uplift", "state": "null", "required_for": "uplift_case"},
+            {
+                "path": "width_ft",
+                "state": "null",
+                "required_for": "eccentricity_limit_and_comparison",
+            },
+        ])
+        self.assertAlmostEqual(result["sliding"]["friction_resistance_kip"], 100)
+        self.assertIsNone(result["sliding"]["resistance_kip"])
+        self.assertEqual(result["sliding"]["comparison"], "not_evaluated")
+        self.assertEqual(result["uplift"]["comparison"], "not_evaluated")
+        self.assertEqual(result["eccentricity"]["eccentricity_ft"], 2)
+        self.assertEqual(result["eccentricity"]["comparison"], "not_evaluated")
+        data["sliding"]["horizontal_force_kip"] = 0
+        self.assertEqual(review_wall_footing_stability(data)["sliding"]["comparison"], "no_supplied_demand")
+        data["sliding"]["horizontal_force_kip"] = 50
+        data["sliding"]["available_passive_force_kip"] = 100
+        data["uplift"] = wall_stability_input()["uplift"]
+        data["width_ft"] = 12
+        result = review_wall_footing_stability(data)
+        self.assertEqual(result["missing_inputs"], [])
+        self.assertEqual(result["sliding"]["comparison"], "meets_supplied_minimum")
+        self.assertEqual(result["uplift"]["comparison"], "meets_supplied_minimum")
+        self.assertEqual(result["eccentricity"]["comparison"], "meets_supplied_limit")
+        data["sliding"]["available_passive_force_kip"] = "unknown"
+        with self.assertRaises(InputError):
+            review_wall_footing_stability(data)
+
+    def test_partial_resistance_subtotals_do_not_become_complete_resistance(self):
+        data = wall_stability_input()
+        del data["sliding"]["available_passive_force_kip"]
+        del data["uplift"]["soil_weight_kip"]
+
+        result = review_wall_footing_stability(data)
+
+        self.assertAlmostEqual(result["sliding"]["known_resistance_subtotal_kip"], 100)
+        self.assertIsNone(result["sliding"]["resistance_kip"])
+        self.assertIsNone(result["sliding"]["factor_of_safety"])
+        self.assertAlmostEqual(result["uplift"]["known_resistance_subtotal_kip"], 84)
+        self.assertIsNone(result["uplift"]["resistance_kip"])
+        self.assertIsNone(result["uplift"]["factor_of_safety"])
+        self.assertEqual(result["uplift"]["comparison"], "not_evaluated")
+
 
 def settlement_input():
     return {
@@ -160,6 +215,9 @@ class StrategyEstimateSpillwayTests(unittest.TestCase):
         result = review_layered_settlement(data)
         self.assertIsNone(result["footings"][0]["settlement_in"])
         self.assertIsNone(result["footings"][0]["improvement"]["lower_zone_settlement_in"])
+        self.assertGreater(result["footings"][0]["improvement"]["lower_zone_settlement_lower_bound_in"], 0)
+        self.assertGreater(result["footings"][0]["settlement_lower_bound_in"],
+                           result["footings"][0]["improvement"]["upper_zone_settlement_in"])
         self.assertEqual(result["pairs"][0]["comparison"], "inconclusive")
         for field, value in (("pier_count", True), ("pier_count", 0), ("treatment_depth_ft", 3),
                              ("minimum_area_ratio", 1.1), ("pier_diameter_in", 1000),
@@ -200,6 +258,102 @@ class StrategyEstimateSpillwayTests(unittest.TestCase):
         self.assertAlmostEqual(result["footings"][0]["settlement_in"], expected)
         self.assertAlmostEqual(result["pairs"][0]["angular_distortion"], expected / 120)
         self.assertEqual(result["pairs"][0]["comparison"], "exceeds_supplied_limit")
+
+    def test_missing_settlement_and_distortion_limits_preserve_calculations(self):
+        baseline = review_layered_settlement(settlement_input())
+        data = settlement_input()
+        del data["settlement_limit_in"]
+        data["angular_distortion_limit"] = None
+        report = review_layered_settlement(data)
+        self.assertEqual(report["missing_inputs"], ["angular_distortion_limit", "settlement_limit_in"])
+        self.assertEqual(report["footings"][0]["settlement_in"], baseline["footings"][0]["settlement_in"])
+        self.assertEqual(report["pairs"][0]["angular_distortion"], baseline["pairs"][0]["angular_distortion"])
+        self.assertEqual(report["footings"][0]["comparison"], "not_evaluated_missing_limit")
+        self.assertEqual(report["pairs"][0]["comparison"], "not_evaluated_missing_limit")
+
+        data["angular_distortion_limit"] = 0.002
+        report = review_layered_settlement(data)
+        self.assertEqual(report["pairs"][0]["comparison"], baseline["pairs"][0]["comparison"])
+        data["footings"][0]["layers"].pop()
+        report = review_layered_settlement(data)
+        self.assertIsNone(report["footings"][0]["settlement_in"])
+        self.assertGreater(report["footings"][0]["settlement_lower_bound_in"], 0)
+        self.assertEqual(report["footings"][0]["comparison"], "not_evaluated_missing_limit")
+        self.assertEqual(report["pairs"][0]["comparison"], "inconclusive")
+        data["settlement_limit_in"] = -1
+        with self.assertRaises(InputError):
+            review_layered_settlement(data)
+
+    def test_missing_pier_criteria_preserve_independent_results(self):
+        data = settlement_input()
+        improvement = {
+            "pier_count": 2, "pier_diameter_in": 12, "treatment_depth_ft": 1,
+            "stress_concentration_ratio": 10, "stiffness_pci": 100,
+            "minimum_area_ratio": 0, "maximum_pier_stress_psf": 18000,
+            "evidence": "synthetic",
+        }
+        data["footings"][0]["improvement"] = improvement
+        baseline = review_layered_settlement(data)["footings"][0]
+        del improvement["minimum_area_ratio"]
+        improvement["maximum_pier_stress_psf"] = None
+        report = review_layered_settlement(data)
+        footing = report["footings"][0]
+        self.assertEqual(report["missing_inputs"], [
+            "footings[0].improvement.maximum_pier_stress_psf",
+            "footings[0].improvement.minimum_area_ratio",
+        ])
+        self.assertEqual(footing["settlement_in"], baseline["settlement_in"])
+        self.assertEqual(footing["improvement"]["top_of_pier_stress_psf"],
+                         baseline["improvement"]["top_of_pier_stress_psf"])
+        self.assertEqual(footing["improvement"]["area_comparison"], "not_evaluated_missing_limit")
+        self.assertEqual(footing["improvement"]["stress_comparison"], "not_evaluated_missing_limit")
+        self.assertEqual(footing["comparison"], baseline["comparison"])
+        improvement["minimum_area_ratio"] = 0
+        report = review_layered_settlement(data)
+        self.assertEqual(report["footings"][0]["improvement"]["area_comparison"], "meets_supplied_minimum")
+        self.assertEqual(report["footings"][0]["improvement"]["stress_comparison"], "not_evaluated_missing_limit")
+        self.assertNotIn("footings[0].improvement.minimum_area_ratio", report["missing_inputs"])
+        improvement["maximum_pier_stress_psf"] = -1
+        with self.assertRaises(InputError):
+            review_layered_settlement(data)
+
+    def test_missing_one_footing_load_preserves_other_settlements(self):
+        data = settlement_input()
+        baseline = review_layered_settlement(data)
+        improvement = {
+            "pier_count": 2, "pier_diameter_in": 12, "treatment_depth_ft": 1,
+            "stress_concentration_ratio": 10, "stiffness_pci": 100,
+            "minimum_area_ratio": 0.1, "maximum_pier_stress_psf": 20000,
+            "evidence": "synthetic",
+        }
+        data["footings"][0]["improvement"] = improvement
+        data["footings"][0]["net_service_load_kip"] = None
+        third = copy.deepcopy(data["footings"][1])
+        third.update(id="F3", net_service_load_kip=50)
+        data["footings"].append(third)
+        data["pairs"].append(
+            {"first": "F2", "second": "F3", "spacing_ft": 10, "evidence": "synthetic"}
+        )
+
+        report = review_layered_settlement(data)
+        first, second, third_result = report["footings"]
+        self.assertEqual(report["missing_inputs"], ["footings[0].net_service_load_kip"])
+        self.assertIsNone(first["settlement_in"])
+        self.assertIsNone(first["settlement_lower_bound_in"])
+        self.assertTrue(all(layer["integrated_settlement_in"] is None for layer in first["layers"]))
+        self.assertEqual(first["comparison"], "inconclusive_missing_inputs")
+        self.assertEqual(first["improvement"]["area_comparison"], "meets_supplied_minimum")
+        self.assertIsNone(first["improvement"]["top_of_pier_stress_psf"])
+        self.assertEqual(first["improvement"]["stress_comparison"], "not_evaluated_missing_input")
+        self.assertEqual(second["settlement_in"], baseline["footings"][1]["settlement_in"])
+        self.assertGreater(third_result["settlement_in"], 0)
+        self.assertEqual(report["pairs"][0]["comparison"], "inconclusive")
+        self.assertIsNotNone(report["pairs"][1]["angular_distortion"])
+        self.assertNotEqual(report["pairs"][1]["comparison"], "inconclusive")
+
+        data["footings"][0]["net_service_load_kip"] = -1
+        with self.assertRaises(InputError):
+            review_layered_settlement(data)
 
     def test_integration_splits_steps_at_layer_boundaries(self):
         data = settlement_input()
@@ -247,7 +401,13 @@ class StrategyEstimateSpillwayTests(unittest.TestCase):
         data["footings"][0]["layers"].pop()
         result = review_layered_settlement(data)
         self.assertIsNone(result["footings"][0]["settlement_in"])
+        self.assertGreater(result["footings"][0]["settlement_lower_bound_in"], 0)
+        self.assertEqual(result["footings"][0]["comparison_basis"], "known_lower_bound")
         self.assertEqual(result["pairs"][0]["comparison"], "inconclusive")
+        data["settlement_limit_in"] = 0.1
+        result = review_layered_settlement(data)
+        self.assertEqual(result["footings"][0]["comparison"], "exceeds_supplied_limit")
+        self.assertEqual(result["footings"][0]["comparison_basis"], "known_lower_bound")
         for field, value in (("step_ft", 0), ("minimum_depth_ft", float("inf"))):
             data = settlement_input()
             data[field] = value
@@ -318,9 +478,50 @@ class StrategyEstimateSpillwayTests(unittest.TestCase):
         self.assertIsNone(result["known_amounts_subtotal"])
         self.assertIsNone(result["reconciled_subtotal"])
 
+    def test_estimate_missing_unit_rate_preserves_known_rows(self):
+        data = estimate_input()
+        del data["rows"][0]["scheduled_unit_price"]
+        report = review_estimate(data)
+        self.assertEqual(report["unresolved_row_ids"], ["pipe"])
+        self.assertEqual(report["missing_unit_rate_row_ids"], ["pipe"])
+        self.assertEqual(report["rows"][0]["reconciled_quantity"], "101")
+        self.assertIsNone(report["rows"][0]["reconciled_amount"])
+        self.assertEqual(report["known_amounts_subtotal"], "350.0")
+        self.assertIsNone(report["reconciled_subtotal"])
+        self.assertIsNone(report["bond"]["unrounded"])
+        self.assertEqual(report["status"], "incomplete")
+        data["rows"][0]["scheduled_unit_price"] = None
+        self.assertEqual(review_estimate(data)["missing_unit_rate_row_ids"], ["pipe"])
+        data["rows"][0]["scheduled_unit_price"] = 0
+        report = review_estimate(data)
+        self.assertEqual(report["unresolved_row_ids"], [])
+        self.assertEqual(report["missing_unit_rate_row_ids"], [])
+        self.assertEqual(report["rows"][0]["reconciled_amount"], "0.00")
+        data["rows"][0]["scheduled_unit_price"] = "unknown"
+        with self.assertRaises(InputError):
+            review_estimate(data)
+
+    def test_estimate_missing_bond_inputs_preserve_independent_results(self):
+        data = estimate_input()
+        del data["bond"]["rounding_increment"]
+        data["bond"]["rounding"] = None
+        report = review_estimate(data)
+        self.assertEqual(report["reconciled_subtotal"], "1562.00")
+        self.assertEqual(report["bond"]["unrounded"], "7218.200")
+        self.assertIsNone(report["bond"]["rounded"])
+        self.assertEqual(report["missing_bond_inputs"], ["bond.rounding", "bond.rounding_increment"])
+        self.assertEqual(report["status"], "incomplete")
+        data["bond"]["multiplier"] = None
+        report = review_estimate(data)
+        self.assertIsNone(report["bond"]["unrounded"])
+        self.assertEqual(report["reconciled_subtotal"], "1562.00")
+        data["bond"]["rounding_increment"] = -1
+        with self.assertRaises(InputError):
+            review_estimate(data)
+
     def test_estimate_rejects_bad_price_or_quantity_mode(self):
         data = estimate_input()
-        data["rows"][0]["scheduled_unit_price"] = None
+        data["rows"][1]["scheduled_unit_price"] = 10
         with self.assertRaises(InputError):
             review_estimate(data)
         data = estimate_input()
@@ -363,6 +564,28 @@ class StrategyEstimateSpillwayTests(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(InputError):
                 review_spillway(data)
 
+    def test_spillway_missing_limits_do_not_block_independent_stage_geometry(self):
+        data = spillway_input()
+        del data["weir_coefficient"]
+        data["required_freeboard_ft"] = None
+        report = review_spillway(data)
+        self.assertEqual(report["missing_inputs"], [
+            {"path": "required_freeboard_ft", "state": "null", "required_for": "freeboard_comparison"},
+            {"path": "weir_coefficient", "state": "omitted",
+             "required_for": "conditional_weir_capacity_cfs"},
+        ])
+        self.assertEqual(report["available_freeboard_ft"], 1)
+        self.assertEqual(report["routed_head_ft"], 1)
+        self.assertIsNone(report["conditional_weir_capacity_cfs"])
+        self.assertIsNone(report["positive_flow_freeboard_possible"])
+        self.assertEqual(report["freeboard_comparison"], "inconclusive_missing_freeboard_requirement")
+        self.assertEqual(report["flow_comparison"], "inconclusive")
+        data["weir_coefficient"] = 3
+        data["required_freeboard_ft"] = 1
+        report = review_spillway(data)
+        self.assertEqual(report["missing_inputs"], [])
+        self.assertEqual(report["flow_comparison"], "meets_supplied_flow_at_stage")
+
     def test_spillway_does_not_compare_basin_inflow_as_spillway_discharge(self):
         data = spillway_input()
         data["flow_basis"] = "basin_inflow"
@@ -373,6 +596,35 @@ class StrategyEstimateSpillwayTests(unittest.TestCase):
         self.assertEqual(result["conditional_weir_capacity_cfs"], 60)
         self.assertEqual(result["flow_comparison"], "inconclusive_flow_basis_not_spillway_discharge")
         self.assertEqual(result["flow_basis"], "basin_inflow")
+
+    def test_partial_flow_basis_preserves_capacity_but_withholds_comparison(self):
+        data = spillway_input()
+        del data["flow_basis_evidence"]
+        report = review_spillway(data)
+        self.assertIn({
+            "path": "flow_basis_evidence", "state": "omitted", "required_for": "flow_comparison",
+        }, report["missing_inputs"])
+        self.assertEqual(report["conditional_weir_capacity_cfs"], 60)
+        self.assertEqual(report["flow_comparison"], "inconclusive_missing_flow_basis_evidence")
+
+        data = spillway_input()
+        del data["flow_basis"]
+        report = review_spillway(data)
+        self.assertIn({
+            "path": "flow_basis", "state": "omitted", "required_for": "flow_comparison",
+        }, report["missing_inputs"])
+        self.assertEqual(report["flow_basis"], "unknown")
+        self.assertEqual(report["flow_comparison"], "inconclusive_flow_basis_not_spillway_discharge")
+
+        data = spillway_input()
+        data["flow_basis"] = None
+        data["flow_basis_evidence"] = None
+        report = review_spillway(data)
+        self.assertEqual(report["missing_inputs"], [
+            {"path": "flow_basis", "state": "null", "required_for": "flow_comparison"},
+            {"path": "flow_basis_evidence", "state": "null", "required_for": "flow_comparison"},
+        ])
+        self.assertEqual(report["flow_comparison"], "inconclusive_flow_basis_not_spillway_discharge")
 
     def test_inflow_above_weir_capacity_does_not_establish_overtopping(self):
         data = spillway_input()
@@ -395,8 +647,11 @@ class StrategyEstimateSpillwayTests(unittest.TestCase):
         self.assertEqual(review_spillway(data)["flow_comparison"],
                          "inconclusive_flow_basis_not_spillway_discharge")
         data["flow_basis"] = "spillway_discharge"
-        with self.assertRaisesRegex(InputError, "flow_basis_evidence"):
-            review_spillway(data)
+        report = review_spillway(data)
+        self.assertIn({
+            "path": "flow_basis_evidence", "state": "omitted", "required_for": "flow_comparison",
+        }, report["missing_inputs"])
+        self.assertEqual(report["flow_comparison"], "inconclusive_missing_flow_basis_evidence")
         data["flow_basis_evidence"] = "synthetic"
         data["flow_basis"] = "unsupported"
         with self.assertRaisesRegex(InputError, "flow_basis"):
@@ -427,10 +682,16 @@ class StrategyEstimateSpillwayTests(unittest.TestCase):
             "minimum_area_ratio": 0.2, "maximum_pier_stress_psf": 18000,
             "evidence": "synthetic",
         }
+        partial_wall = wall_stability_input()
+        partial_wall["uplift"] = None
+        partial_spillway = spillway_input()
+        del partial_spillway["weir_coefficient"]
         for name, data in (("review_layered_settlement", settlement_input()),
                            ("review_layered_settlement", treated),
                            ("review_wall_footing_stability", wall_stability_input()),
-                           ("review_estimate", estimate_input()), ("review_spillway", spillway_input())):
+                           ("review_wall_footing_stability", partial_wall),
+                           ("review_estimate", estimate_input()), ("review_spillway", spillway_input()),
+                           ("review_spillway", partial_spillway)):
             with self.subTest(name=name):
                 session = Session(data)
                 agent = Agent(session)
@@ -440,6 +701,18 @@ class StrategyEstimateSpillwayTests(unittest.TestCase):
                 self.assertEqual(report["status"], "partial")
                 if data is treated:
                     self.assertGreater(report["footings"][0]["improvement"]["top_of_pier_stress_psf"], 18000)
+                if data is partial_wall:
+                    self.assertEqual(report["missing_inputs"], [
+                        {"path": "uplift", "state": "null", "required_for": "uplift_case"},
+                    ])
+                    self.assertEqual(report["uplift"]["comparison"], "not_evaluated")
+                if data is partial_spillway:
+                    self.assertEqual(report["missing_inputs"], [{
+                        "path": "weir_coefficient",
+                        "state": "omitted",
+                        "required_for": "conditional_weir_capacity_cfs",
+                    }])
+                    self.assertIsNone(report["conditional_weir_capacity_cfs"])
                 result = asyncio.run(agent.run_tool(name, {"input_path": "in.yaml", "output_path": "./in.yaml"}))
                 self.assertIn("must differ", result)
 

@@ -81,6 +81,58 @@ class DependencyReviewTests(unittest.TestCase):
         data["nodes"][1]["backup_hours"] = None
         self.assertEqual(by_id(review_power_data_dependencies(data), "telemetry")["latest_loss_hours"], 3)
 
+    def test_missing_node_inputs_are_flagged_and_known_results_still_calculate(self):
+        data = example()
+        del data["nodes"][0]["state"]
+        data["nodes"][1]["backup_hours"] = None
+        del data["nodes"][2]["backup_hours"]
+        report = review_power_data_dependencies(data)
+        self.assertEqual(report["comparison"], "inconclusive")
+        self.assertEqual(report["missing_inputs"], [
+            {"node_id": "poi", "field": "state"},
+            {"node_id": "ups", "field": "backup_hours"},
+            {"node_id": "inverter", "field": "backup_hours"},
+        ])
+        self.assertEqual(by_id(report, "poi")["state"], "unknown")
+        self.assertEqual(by_id(report, "ups")["earliest_loss_hours"], 0)
+        self.assertEqual(by_id(report, "telemetry")["comparison"], "inconclusive")
+        data["nodes"][0]["state"] = "unavailable"
+        data["nodes"][2]["backup_hours"] = 0
+        report = review_power_data_dependencies(data)
+        self.assertEqual(report["comparison"], "modeled_loss_by_horizon")
+        self.assertEqual(report["missing_inputs"], [{"node_id": "ups", "field": "backup_hours"}])
+        data["nodes"][1]["backup_hours"] = 5.5
+        self.assertEqual(review_power_data_dependencies(data)["missing_inputs"], [])
+
+    def test_missing_inventory_confirmation_preserves_conditional_node_results(self):
+        data = example()
+        data["required_nodes"] = ["ups"]
+        data["horizon_hours"] = 5
+        del data["inventory_complete"]
+        data["inventory_evidence"] = None
+        report = review_power_data_dependencies(data)
+        self.assertEqual(by_id(report, "ups")["earliest_loss_hours"], 5.5)
+        self.assertEqual(by_id(report, "ups")["comparison"], "modeled_available_at_horizon")
+        self.assertEqual(report["comparison"], "inconclusive")
+        self.assertEqual(report["missing_inputs"], [
+            {"node_id": None, "field": "inventory_complete"},
+            {"node_id": None, "field": "inventory_evidence"},
+        ])
+        data["inventory_complete"] = True
+        self.assertEqual(review_power_data_dependencies(data)["comparison"], "inconclusive")
+        data["inventory_evidence"] = "reviewed graph"
+        self.assertEqual(review_power_data_dependencies(data)["comparison"], "modeled_available_at_horizon")
+        data["inventory_evidence"] = None
+        data["horizon_hours"] = 6
+        self.assertEqual(review_power_data_dependencies(data)["comparison"], "modeled_loss_by_horizon")
+        data["inventory_evidence"] = ""
+        with self.assertRaises(InputError):
+            review_power_data_dependencies(data)
+        data["inventory_evidence"] = "review"
+        data["inventory_complete"] = "yes"
+        with self.assertRaises(InputError):
+            review_power_data_dependencies(data)
+
     def test_rejects_cycles_unknown_edges_and_duplicate_dependencies(self):
         data = example()
         data["nodes"][1]["dependencies"][0]["node"] = "telemetry"

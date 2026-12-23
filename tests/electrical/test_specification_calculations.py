@@ -1,6 +1,7 @@
 """Independent examples for the issued fault and photometric methods."""
 
 import asyncio
+import json
 import math
 import unittest
 
@@ -77,6 +78,60 @@ class SpecificationCalculationTests(unittest.TestCase):
         self.assertIsNone(result["buses"][0]["specified_rating_ka"])
         self.assertTrue(result["issues"])
 
+    def test_missing_motor_and_rating_do_not_block_independent_buses(self):
+        data = faults()
+        del data["buses"][1]["motor_fla_a"]
+        data["buses"][2]["standard_ratings_ka"] = None
+        report = calculate_short_circuit(data)
+        buses = {row["bus"]: row for row in report["buses"]}
+        self.assertEqual(report["missing_inputs"], [
+            {"bus": "B", "field": "motor_fla_a"}, {"bus": "C", "field": "standard_ratings_ka"},
+        ])
+        self.assertEqual(buses["A"]["missing_motor_buses"], ["B"])
+        self.assertAlmostEqual(buses["A"]["known_motor_contribution_ka"], 0.04)
+        self.assertGreater(buses["A"]["utility_fault_ka"], 0)
+        self.assertIsNone(buses["A"]["available_fault_ka"])
+        self.assertEqual(buses["A"]["rating_status"], "not_evaluated")
+        self.assertEqual(buses["C"]["missing_motor_buses"], [])
+        self.assertGreater(buses["C"]["available_fault_ka"], 0)
+        self.assertEqual(buses["C"]["rating_status"], "not_evaluated")
+        data["buses"][1]["motor_fla_a"] = 20
+        data["buses"][2]["standard_ratings_ka"] = [2, 5, 10]
+        report = calculate_short_circuit(data)
+        self.assertEqual(report["missing_inputs"], [])
+        self.assertEqual(report["buses"][1]["specified_rating_ka"], 5)
+        data["buses"][1]["motor_fla_a"] = -1
+        with self.assertRaises(InputError):
+            calculate_short_circuit(data)
+
+    def test_fault_harness_reports_unknown_motor(self):
+        class FakeSession:
+            workdir = "/filesystem"
+
+            def __init__(self):
+                data = faults()
+                data["buses"][1]["motor_fla_a"] = None
+                self.data = yaml.safe_dump(data).encode()
+                self.output = ""
+
+            async def read_file(self, _path):
+                return self.data
+
+            async def write_file(self, _path, value):
+                self.output = value
+                return len(value)
+
+            async def log(self, _value):
+                pass
+
+        session = FakeSession()
+        result = asyncio.run(Agent(session).run_tool("calculate_short_circuit",
+                            {"input_path": "calc.yaml", "output_path": "result.json"}))
+        self.assertIn("Wrote", result)
+        report = json.loads(session.output)
+        self.assertEqual(report["buses"][0]["missing_motor_buses"], ["B"])
+        self.assertIsNone(report["buses"][0]["available_fault_ka"])
+
     def test_zonal_flux_direct_and_bilinear_interpolation(self):
         data = _ies(photometry((0, 90), [100, 200]))
         self.assertAlmostEqual(data["flux_lumens"], 2 * math.pi * 150)
@@ -139,6 +194,101 @@ class SpecificationCalculationTests(unittest.TestCase):
         with self.assertRaisesRegex(InputError, "duplicate additional load"):
             calculate_photometric_project(project, {"test.ies": photometry()})
 
+    def test_missing_power_and_targets_preserve_illumination_without_lpd_pass(self):
+        data = room()
+        del data["input_watts"]
+        report = calculate_photometric_room(data, photometry())
+        self.assertAlmostEqual(report["avg_maintained_fc"], 1)
+        self.assertEqual(report["missing_inputs"], ["input_watts"])
+        self.assertIsNone(report["lpd_w_ft2"])
+        self.assertEqual(report["photometry_watts_comparison"], "not_evaluated_missing_input")
+        project = {
+            "rooms": [{"calculation": data, "minimum_average_fc": None, "max_uniformity": 1,
+                       "criteria_evidence": "test"}],
+            "inventory_evidence": "test", "inventory_complete": True,
+            "building_lpd_limit_w_ft2": 25, "building_limit_evidence": "test",
+            "additional_loads": [{"id": "exit", "quantity": 1, "input_watts": None, "evidence": "test"}],
+        }
+        report = calculate_photometric_project(project, {"test.ies": photometry()})
+        self.assertAlmostEqual(report["rooms"][0]["avg_maintained_fc"], 1)
+        self.assertIsNone(report["rooms"][0]["average_within_margin"])
+        self.assertTrue(report["rooms"][0]["uniformity_within_margin"])
+        self.assertIsNone(report["room_watts"])
+        self.assertIsNone(report["additional_watts"])
+        self.assertIsNone(report["building_lpd_w_ft2"])
+        self.assertEqual(report["building_lpd_comparison"], "inconclusive")
+        self.assertIn("additional_loads[exit].input_watts", report["missing_inputs"])
+        data["input_watts"] = 20
+        project["rooms"][0]["minimum_average_fc"] = 1
+        project["additional_loads"][0]["input_watts"] = 2
+        report = calculate_photometric_project(project, {"test.ies": photometry()})
+        self.assertEqual(report["missing_inputs"], [])
+        self.assertEqual(report["building_lpd_w_ft2"], 22)
+        self.assertEqual(report["building_lpd_comparison"], "within_limit")
+        project["additional_loads"] = None
+        report = calculate_photometric_project(project, {"test.ies": photometry()})
+        self.assertIsNone(report["additional_watts"])
+        self.assertIsNone(report["building_lpd_w_ft2"])
+        self.assertIn("additional_loads", report["missing_inputs"])
+        data["input_watts"] = -1
+        with self.assertRaises(InputError):
+            calculate_photometric_room(data, photometry())
+
+    def test_missing_watt_evidence_retains_room_illumination_and_conditional_lpd(self):
+        data = room()
+        del data["watts_evidence"]
+        report = calculate_photometric_room(data, photometry())
+        self.assertAlmostEqual(report["avg_maintained_fc"], 1)
+        self.assertEqual(report["lpd_w_ft2"], 20)
+        self.assertEqual(report["missing_inputs"], ["watts_evidence"])
+        self.assertEqual(report["photometry_watts_comparison"], "not_evaluated_missing_evidence")
+        data["watts_evidence"] = None
+        self.assertEqual(calculate_photometric_room(data, photometry())["missing_inputs"], ["watts_evidence"])
+        project = {
+            "rooms": [{"calculation": data, "minimum_average_fc": 1, "max_uniformity": 1,
+                       "criteria_evidence": "test"}],
+            "inventory_evidence": "test", "inventory_complete": True,
+            "building_lpd_limit_w_ft2": 25, "building_limit_evidence": "test", "additional_loads": [],
+        }
+        report = calculate_photometric_project(project, {"test.ies": photometry()})
+        self.assertEqual(report["building_lpd_w_ft2"], 20)
+        self.assertEqual(report["building_lpd_comparison"], "inconclusive")
+        self.assertIn("rooms[R1].calculation.watts_evidence", report["missing_inputs"])
+        data["watts_evidence"] = "test"
+        self.assertEqual(calculate_photometric_project(project, {"test.ies": photometry()})
+                         ["building_lpd_comparison"], "within_limit")
+        data["watts_evidence"] = ""
+        with self.assertRaises(InputError):
+            calculate_photometric_room(data, photometry())
+
+    def test_missing_project_criteria_evidence_does_not_block_independent_calculations(self):
+        project = {
+            "rooms": [{"calculation": room(), "minimum_average_fc": 1, "max_uniformity": 1}],
+            "inventory_evidence": "test", "inventory_complete": True,
+            "building_lpd_limit_w_ft2": 25, "building_limit_evidence": None, "additional_loads": [],
+        }
+        report = calculate_photometric_project(project, {"test.ies": photometry()})
+        self.assertEqual(report["missing_inputs"], ["building_limit_evidence", "rooms[R1].criteria_evidence"])
+        self.assertAlmostEqual(report["rooms"][0]["avg_maintained_fc"], 1)
+        self.assertIsNone(report["rooms"][0]["average_within_margin"])
+        self.assertIsNone(report["rooms"][0]["uniformity_within_margin"])
+        self.assertEqual(report["building_lpd_w_ft2"], 20)
+        self.assertEqual(report["building_lpd_comparison"], "inconclusive")
+        project["building_limit_evidence"] = "test"
+        report = calculate_photometric_project(project, {"test.ies": photometry()})
+        self.assertEqual(report["building_lpd_comparison"], "within_limit")
+        self.assertIsNone(report["rooms"][0]["average_within_margin"])
+        project["rooms"][0]["criteria_evidence"] = "test"
+        self.assertTrue(calculate_photometric_project(project, {"test.ies": photometry()})
+                        ["rooms"][0]["average_within_margin"])
+        project["rooms"][0]["criteria_evidence"] = ""
+        with self.assertRaises(InputError):
+            calculate_photometric_project(project, {"test.ies": photometry()})
+        project["rooms"][0]["criteria_evidence"] = None
+        project["building_limit_evidence"] = ""
+        with self.assertRaises(InputError):
+            calculate_photometric_project(project, {"test.ies": photometry()})
+
     def test_changed_watts_require_photometry_reconciliation(self):
         data = room()
         data["input_watts"] = 19
@@ -186,6 +336,24 @@ class SpecificationCalculationTests(unittest.TestCase):
                             {"input_path": "calc.yaml", "output_path": "result.json"}))
         self.assertIn("Wrote", result)
         self.assertIn("avg_maintained_fc", session.output)
+        incomplete = room()
+        incomplete["input_watts"] = None
+        session.files["calc.yaml"] = yaml.safe_dump(incomplete).encode()
+        result = asyncio.run(Agent(session).run_tool("calculate_photometric_room",
+                            {"input_path": "calc.yaml", "output_path": "result.json"}))
+        self.assertIn("Wrote", result)
+        self.assertEqual(json.loads(session.output)["missing_inputs"], ["input_watts"])
+        project = {
+            "rooms": [{"calculation": incomplete, "minimum_average_fc": 1, "max_uniformity": 1,
+                       "criteria_evidence": "test"}],
+            "inventory_evidence": "test", "inventory_complete": True,
+            "building_lpd_limit_w_ft2": 25, "building_limit_evidence": "test", "additional_loads": [],
+        }
+        session.files["project.yaml"] = yaml.safe_dump(project).encode()
+        result = asyncio.run(Agent(session).run_tool("calculate_photometric_project",
+                            {"input_path": "project.yaml", "output_path": "result.json"}))
+        self.assertIn("Wrote", result)
+        self.assertEqual(json.loads(session.output)["building_lpd_comparison"], "inconclusive")
 
 
 if __name__ == "__main__":

@@ -75,6 +75,7 @@ def review_feeder_capacity(data: object) -> dict[str, Any]:
     projects: list[dict[str, Any]] = []
     seen_projects: set[str] = set()
     deductions: list[float] = []
+    missing_inputs: list[dict[str, str]] = []
     issues: list[str] = []
     if not complete:
         issues.append("Queue inventory has not been confirmed complete.")
@@ -111,7 +112,7 @@ def review_feeder_capacity(data: object) -> dict[str, Any]:
             obs_label = f"{label}.observations[{obs_index}]"
             obs = mapping(raw_obs, obs_label)
             obs_fields = {"id", "as_of", "queue_date", "feeder", "capacity_kw", "status", "evidence"}
-            check_keys(obs, obs_fields, obs_fields, obs_label)
+            check_keys(obs, obs_fields - {"capacity_kw"}, obs_fields, obs_label)
             obs_id = text(obs["id"], f"{obs_label}.id")
             if obs_id.casefold() in seen_observations:
                 raise InputError(f"{obs_label}.id duplicates another observation")
@@ -125,7 +126,7 @@ def review_feeder_capacity(data: object) -> dict[str, Any]:
                 if entry_date > obs_date:
                     raise InputError(f"{obs_label}.queue_date must not be after observation as_of")
                 queue_entry = entry_date.isoformat()
-            capacity = obs["capacity_kw"]
+            capacity = obs.get("capacity_kw")
             if capacity is not None:
                 capacity = number(capacity, f"{obs_label}.capacity_kw")
             observations.append({
@@ -159,8 +160,11 @@ def review_feeder_capacity(data: object) -> dict[str, Any]:
             if selected["feeder"].casefold() != feeder.casefold():
                 raise InputError(f"{label} selects a different feeder for deduction")
             if selected["capacity_kw"] is None:
-                raise InputError(f"{label} needs a selected capacity for deduction")
-            deductions.append(selected["capacity_kw"])
+                missing_inputs.append({"project_id": project_id, "observation_id": selected_id,
+                                       "field": "capacity_kw"})
+                issues.append(f"{project_id}: selected capacity is missing for deduction.")
+            else:
+                deductions.append(selected["capacity_kw"])
         projects.append({
             "id": project_id, "treatment": treatment,
             "treatment_evidence": treatment_evidence,
@@ -170,14 +174,15 @@ def review_feeder_capacity(data: object) -> dict[str, Any]:
         })
 
     try:
-        deducted_kw = math.fsum(deductions)
-        candidate_kw = baseline_kw - deducted_kw
+        known_deductions_kw = math.fsum(deductions)
+        deducted_kw = known_deductions_kw if not missing_inputs else None
+        candidate_kw = baseline_kw - deducted_kw if deducted_kw is not None else None
     except OverflowError as exc:
         raise InputError("queue deductions exceed the supported numeric range") from exc
-    if not math.isfinite(candidate_kw):
+    if not math.isfinite(known_deductions_kw) or (candidate_kw is not None and not math.isfinite(candidate_kw)):
         raise InputError("candidate capacity exceeds the supported numeric range")
     comparison = "inconclusive"
-    if not issues:
+    if not issues and candidate_kw is not None:
         comparison = "within_candidate" if requested_kw <= candidate_kw else "above_candidate"
     result: dict[str, Any] = {
         "status": "partial", "feeder": feeder, "review_date": review_date.isoformat(),
@@ -191,7 +196,8 @@ def review_feeder_capacity(data: object) -> dict[str, Any]:
             "inventory_complete": complete, "inventory_evidence": inventory_evidence,
         },
         "requested_kw": requested_kw, "request_evidence": request_evidence,
-        "projects": projects, "deducted_kw": deducted_kw,
+        "projects": projects, "deducted_kw": deducted_kw, "known_deductions_kw": known_deductions_kw,
+        "missing_inputs": missing_inputs,
         "candidate_kw": candidate_kw, "comparison": comparison, "issues": issues,
         "limitations": (
             "Candidate arithmetic uses caller-selected treatments and observations; "
@@ -214,7 +220,7 @@ def review_feeder_capacity(data: object) -> dict[str, Any]:
         if kind not in {"conditional_candidate", "current_available", "upper_bound"}:
             raise InputError("reported_claim.kind must be conditional_candidate, current_available or upper_bound")
         claim_issues = []
-        if abs(value - candidate_kw) > tolerance:
+        if candidate_kw is not None and abs(value - candidate_kw) > tolerance:
             claim_issues.append("differs_from_selected_candidate")
         if kind in {"current_available", "upper_bound"}:
             claim_issues.append("current_capacity_claim_not_established_by_screen")
@@ -224,8 +230,9 @@ def review_feeder_capacity(data: object) -> dict[str, Any]:
             "value_kw": value, "kind": kind, "tolerance_kw": tolerance,
             "evidence": text(claim["evidence"], "reported_claim.evidence"),
             "selected_candidate_kw": candidate_kw,
-            "value_comparison": "matches_selected_candidate" if abs(value - candidate_kw) <= tolerance
-                                else "differs_from_selected_candidate",
+            "value_comparison": ("not_evaluated_missing_capacity" if candidate_kw is None else
+                                 "matches_selected_candidate" if abs(value - candidate_kw) <= tolerance
+                                 else "differs_from_selected_candidate"),
             "limitations": (
                 "Compares caller-transcribed claims with a conditional screening scenario, not the original "
                 "response or independently verified sources. A numerical match does not establish current "

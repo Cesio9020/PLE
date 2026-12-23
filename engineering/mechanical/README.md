@@ -359,6 +359,28 @@ observation checks only two coordinates; missing evidence or a missing port
 placement is unverified. Even a match is only a candidate, not confirmation
 that the selected port or drawing interpretation is correct.
 
+For selected flow segments, `port_axis_review` can additionally compare
+their modeled port positions to the two endpoints of the extracted axis:
+
+```yaml
+port_axis_review:
+  tolerance_mm: 2
+  evidence: reviewed segment geometry and port placement tolerance
+```
+
+This requires `port_topology`. Each selected product reports endpoint-to-port
+candidates, each port's distance to the axis and endpoints, and an
+`aligned_candidates`, `review_required` or `inconclusive` status. Both axis
+endpoints must have exactly one distinct matching port and every owned port
+must match exactly one endpoint for `aligned_candidates`. Missing placements,
+ambiguous ownership and closed or very short axes are inconclusive; missing,
+duplicate, off-axis and midspan ports require review. The report includes
+unsupported selected products rather than treating them as aligned.
+Midspan taps or intentionally unported segments may be valid but must be
+reviewed separately. Inferred axes are not necessarily actual flow axes;
+alignment does not establish a physical connection, contact, flow direction,
+operating suitability or compliance.
+
 Optional `coordination` checks can be added to the same input:
 
 ```yaml
@@ -443,7 +465,12 @@ period_source: identified monitor record
 log's `Time` labels. `window_start` uses that basis. The coefficient is in
 Hz sqrt(m); the output includes predicted frequency in Hz, period in seconds,
 and signed observed-period difference as a percentage of predicted period.
-Supply `observed_period_s` and `period_source` together, or omit both. The
+Omitted or null window, diameter, or coefficient values appear in
+`missing_inputs`; the clock and independent residual or period results
+remain available. Without a window the residual summaries are not evaluated.
+If an observed period is supplied, its `period_source` is required. An
+explicitly incomplete observed-period entry is flagged without inventing a
+value or a comparison. The
 tool does not extract a period from sparse residual samples, interpret
 pseudo-time as physical seconds, or prove a plateau, convergence or its
 cause. It reports missing selected fields rather than assuming success.
@@ -465,7 +492,9 @@ rules:
 `equals` compares exact strings; quote YAML values such as `'yes'` and
 numeric strings. `at_most` and `at_least` compare finite numeric scalars
 against nonnegative numeric limits. Missing entries and nonnumeric values
-are reported separately. Only top-level scalar entries and caller-listed
+are reported separately. A rule with an omitted or null operator or expected
+value is flagged in `missing_inputs`, retains the dictionary value if present,
+and is not evaluated; complete rules still run. Only top-level scalar entries and caller-listed
 rules are checked. Nested blocks are skipped; includes, macros, quotes and
 complex top-level entries are rejected instead of being silently expanded.
 It does not check other dictionaries, runtime overrides, time-series
@@ -509,6 +538,11 @@ convergence and source reliability remain unverified. The tool does not
 calculate a RANS grid convergence index, verify geometry, or validate physics.
 `index_within_supplied_band` is only an arithmetic comparison with the
 caller-supplied band, not an overall mesh acceptance.
+If `index_min` or `index_max` is omitted or null, the tool retains computed
+indices but leaves all band comparisons null. Within a supplied `resolved_tke`
+mapping, omitted or null numeric inputs are flagged in `missing_inputs`; the
+fraction and sampling-window comparisons remain independent and are null
+when their own inputs are incomplete.
 
 The following optional fields can be added to the same mesh-review input:
 
@@ -582,6 +616,13 @@ time_step: {observed: 0.003, limit: 0.01, source: benchmark log}
 courant: {observed: 0.89, limit: 0.9, source: benchmark log}
 ```
 
+Missing or null benchmark durations, target duration or case count are
+reported in `missing_inputs`; the per-case or matrix estimate is null when its
+own inputs are incomplete. A supplied time-step or Courant check can likewise
+omit an observation or limit, leaving that comparison unevaluated. An
+incomplete supplied check makes the applicability basis unknown unless
+another supplied condition or check is already not met.
+
 Conditions are caller-assessed as `met`, `not_met` or `unknown`, with
 evidence. Optional `time_step` (s) and dimensionless `courant` compare an
 observed value with its supplied upper limit. Any condition marked `not_met`
@@ -634,8 +675,12 @@ columns at each crossing use linear interpolation; sample brackets are
 reported. At an exact sample the crossing time is that sample's time. A
 first sample already at or above the threshold is left-censored, with no
 invented crossing time or governing criterion. An unreached limit has a null
-crossing; it is not extrapolated. `governing_criteria` lists all tied earliest
-observed crossings only when no criterion is left-censored. Interpolation can
+crossing; it is not extrapolated. A missing or null criterion column, baseline,
+or limit is listed in `missing_inputs` and leaves that crossing unevaluated;
+other complete criteria still run. A named but absent CSV column is an error.
+`governing_criteria` lists all tied earliest observed crossings only when no
+criterion is incomplete or left-censored; `governing_criteria_status` explains
+when governance cannot be established. Interpolation can
 miss unobserved between-sample excursions. Review sampling, baseline,
 threshold definitions and column crosswalks before interpreting a result.
 
@@ -678,6 +723,12 @@ prediction meeting the primary criterion. It does not round before
 comparison, establish component independence or substitute for professional
 judgment. Both comparisons matter; passing one alone is not an unqualified
 validation claim.
+Omitted or null prediction, test value, acceptance fraction, uncertainty list,
+or component values are listed in `missing_inputs`. Independent calculations
+remain available; dependent comparisons are `null`, not passes. An explicitly
+empty uncertainty list remains invalid. `known_component_rss_subtotal` reports
+the RSS of supplied uncertainty components; if any component is missing, it is
+not the complete validation uncertainty, which remains null.
 
 `review_fire_assembly` compares an explicit list of required assembly
 attributes across test, model and certification evidence:
@@ -802,7 +853,11 @@ skids:
 
 Inputs are US gallons per minute and gallons, feet, inches, and seconds; head
 values are feet of water. Each evidence field is a caller-provided source
-reference, not independently verified. All listed lines and components must be
+reference, not independently verified. Missing or null evidence references are
+listed in `missing_inputs`; the corresponding calculations remain available,
+but `hydraulic_screen` is inconclusive unless a known calculation failure
+already makes it fail. `calculation_screen` reports the hydraulic result
+without that evidence qualification. All listed lines and components must be
 within the reviewed circuit boundary. `equivalent_ld` is the dimensionless
 sum of fitting equivalent lengths divided by diameter, per leg. Temporary
 bypass piping must be entered as lines if it belongs in the flush volume.
@@ -858,6 +913,14 @@ conflicted day is provisional, not a feasible schedule. Conflicts are counted
 per overlapping interval per day; at most 50 examples are returned, with a
 truncation flag. Monetary amounts and hours are decimal strings, calculated
 with 28-digit precision and no currency rounding.
+Omitted or null daily rates are listed in `missing_inputs`. Unit-day and
+conflict analysis continues; affected costs and totals are unknown, while
+known-cost subtotals are separately identified. Missing activity start or
+finish times are also listed; complete intervals on other units still run,
+but allocations for the affected unit and the total cost are withheld.
+`known_rental_cost` counts priced days from complete intervals only.
+`conflicts_complete` is false when activity times are missing; reported
+conflicts cover only complete supplied intervals.
 
 This is a partial ledger of supplied activity periods and rates. It does not
 infer missing holding periods, check fleet availability or other resources,
@@ -894,6 +957,10 @@ reported separately from the actual outdoor wet bulb; both the correlation's
 model approach and the physical approach to the actual outdoor wet bulb are
 reported. Invalid flow, range, approach or liquid-to-gas limits are errors,
 not extrapolated operating points.
+Omitted or null operating inputs and evidence are listed in `missing_inputs`.
+Available flow ratios, wet-bulb values and range remain visible; dependent
+approach and temperatures are null until their inputs are known. Any
+calculable envelope violation is still rejected.
 
 The correlation and wet-bulb convention follow the adopted project sources
 `CondenserLoopTowers.cc` and `PerfCurves.idf`, with the project DC-02 sections
@@ -969,10 +1036,31 @@ supplied for every bin. The fan ratio must be within the specified
 continuous-speed limits. Off bins require zero chillers, heat, chiller power
 and airflow; the report assumes no standby or heater power in those bins.
 The total hours must match `expected_hours` within
-0.000001 hours. For the public project, use bins and 8760-hour scaling from
-DC-02 section 5.3, rather than treating this example as a weather record.
-That section also requires replacing a bin's dry-bulb midpoint with its
-wet-bulb midpoint when the dry-bulb midpoint would otherwise be lower.
+0.000001 hours. Select and verify weather bins, scaling and any midpoint
+adjustments from applicable source records; the example is not a weather record.
+
+For an independently sourced cooling-load basis, optionally add:
+
+```yaml
+heat_balance_review:
+  evidence: reviewed electric-chiller energy-balance assumption
+  tolerance_btuh: 1000
+  loads:
+    - {scenario_id: bin-1, cooling_load_tons: 25, evidence: reviewed coincident cooling load}
+    - {scenario_id: bin-2, cooling_load_tons: 50, evidence: reviewed coincident cooling load}
+```
+
+For each supplied load, this compares the scenario's modeled tower heat
+rejection against `12000 * cooling_load_tons + 3412.141633 * chiller_kw`.
+It assumes all compressor electrical power enters the condenser and excludes
+pump heat, heat recovery and other loads. Verify this assumption for the
+plant. Omit `loads`, provide an empty list, or omit/set a scenario's
+`cooling_load_tons` to `null` when the independent load is unknown. The
+annual calculation still runs; the review lists missing scenario loads as
+unverified. Unknown or duplicate
+scenario IDs are rejected, and a mismatch is reported explicitly. This is a
+review only: it does not alter operating inputs, energy totals, equipment
+selection or establish plant compliance.
 
 For automatic fan control, add the following and omit
 `fan_air_flow_ratio` from every scenario:
@@ -1022,12 +1110,14 @@ An optional water balance can be added to either scenario mode:
 
 ```yaml
 water_balance:
+  method: LOSS-FACTOR
   cycles_of_concentration: 3
   drift_percent_of_design_flow: 0.1
-  evidence: selected eliminator and water-treatment criteria
+  evidence: selected method, eliminator and water-treatment criteria
 ```
 
-The inputs above are illustrative. Evaporation is 0.001 times the operating
+The method and its source must be explicit; there is no default. The inputs
+above are illustrative. Evaporation is 0.001 times the operating
 flow in gpm times the water temperature drop in deg F, per UFM 3-230-13
 section 5-2.1.3 and DC-02 section 7. Drift is the EnergyPlus water-use
 routine's design flow times active-cell fraction, airflow ratio and the
@@ -1038,8 +1128,7 @@ achieving the target cycles. Off-bin achieved cycles are undefined.
 This assumes no leaks or fluid-bypass correction to drift or blowdown; verify
 that assumption for the system. It does not calculate a separate 24-hour
 design-day balance or check water chemistry and limits.
-**Do not use these LOSS-FACTOR quantities for the public project's economics**:
-EC-01 section 6 requires SATURATED-EXIT quantities instead.
+Determine which method applies to each use from the applicable project criteria.
 
 For SATURATED-EXIT, use the same fields and add:
 
@@ -1067,8 +1156,8 @@ sea-level polynomial approximation. The liquid-water saturation-pressure
 equation follows DC-02's stated over-water basis even below freezing; those
 bins are flagged because the reference's subfreezing branch uses ice.
 
-Run the calculator separately with each method if the workbook uses
-LOSS-FACTOR but EC-01 economics uses SATURATED-EXIT. The output supplies
+Run the calculator separately with each method when different uses require
+different methods. The output supplies
 annual makeup and blowdown in gallons and cubic metres; it does not apply the tariff or
 present-value factors. Blowdown uses the manual's concentration mass balance
 for all cycles above one; EnergyPlus instead substitutes its COC=2 expression
@@ -1108,12 +1197,16 @@ minimum_basin_clearance_ft: 4
 
 Rectangles are axis-aligned `[xmin, ymin, xmax, ymax]` in the same plan
 coordinates; points are `[x, y]`. Supply all relevant framing zones, intakes
-and obstructions; an empty obstruction list is permitted, but does not prove
-there are none. Each support must lie entirely within one non-overlapping
+and obstructions. Omitted or null inventories are listed in `missing_inputs`
+and their checks are `not_evaluated`; other checks still run. An explicitly
+empty obstruction list is permitted, but does not prove there are none. Empty
+framing and intake lists remain invalid. Each support must lie entirely within one non-overlapping
 framing zone. Its operating weight divided by its plan area is compared with
 that zone's supplied allowable superimposed load. The structural margin is the
 minimum per-cell margin, and is `not_evaluated` if any cell has no single
-containing zone. This implements the bounded S-401 zone/average-load check,
+containing zone or a missing operating weight or zone allowable. Omitted or
+null weights and allowables are listed in `missing_inputs`; support pressure
+is still calculated when the operating weight is supplied. This implements the bounded S-401 zone/average-load check,
 not a beam analysis.
 
 The tool checks the rectangular clearance envelope of each cell against the
@@ -1122,15 +1215,19 @@ from each cell to each supplied obstruction and intake point, and the supplied
 basin height. Pairwise cell clearance is the larger of the two supplied
 clearances; shared clearance space is allowed. Touching or overlapping cell
 and obstruction footprints fail. A roof-area margin is reported only when
-zone, cell and obstruction clearance checks pass; it uses the union of the
+zone, cell and supplied obstruction clearance checks pass; an unknown
+obstruction inventory prevents its evaluation. It uses the union of the
 rectangular clearance envelopes, counting shared space once. This is a
 geometric interpretation to verify against project reporting requirements.
 Intake and basin checks remain separately reported.
+The intake, basin and per-cell air clearances may be omitted or null; missing
+inputs are listed and dependent checks remain `not_evaluated` while distances,
+support pressures and independent checks remain available. A known footprint
+collision or a separation below a known cell clearance still reports a failure.
+Missing cell clearance prevents a roof-area margin.
 
-For the public project, use M-401 **Revision C**, S-401 Revision C, the
-selected VD-01 cell dimensions, weight and clearance, and the applicable
-P100 criteria; P100 2024 section 5.3.2.3 specifies a 4 ft basin clearance,
-and table 5.2 lists 25 ft to cooling towers. The tool does not read or
+Use applicable current drawings, equipment properties and clearance criteria.
+The tool does not read or
 authenticate drawings or code: transcription, revision, completeness and
 applicability must be verified. Intake distances are 2D distances from
 caller-supplied points to cell rectangles, not 3D separations or actual
@@ -1175,7 +1272,11 @@ supports:
   - {id: cell-4, operating_weight_lb: 1000, support_area_sqft: 20, allowable_psf: 50, evidence: roof and equipment sources}
 ```
 
-Give one unique support record per installed cell. Use the actual project
+When supplied, give one unique support record per installed cell. An omitted or
+null `supports` inventory or an omitted or null support weight, area or allowable
+is listed in `missing_inputs`; affected support checks and the aggregate
+structural margin are `not_evaluated`, while cooling checks still run. Available
+support pressures and independent support comparisons are retained. Use the actual project
 sources for each operating weight, support area, allowable superimposed load,
 flow limits, temperatures and load. The tool checks the cell/chiller count,
 per-chiller flow, scheduled chiller temperature and capacity, and per-cell
@@ -1226,10 +1327,8 @@ limits:
 
 Produce the design-day report with `expected_hours: 24` and exactly one
 24-hour operating scenario using the same equipment, controls and water
-method as the annual report. For the public project, PW-LTR-014 sections 2-3
-specify the design wet bulb, design block load and, where needed, the
-highest dry bulb on the load schedule; use the plant's scheduled control
-settings. Although the simulation report labels its water totals `annual`,
+method as the annual report. Select the design condition and controls from
+the applicable project sources. Although the simulation report labels its water totals `annual`,
 the separate 24-hour report's totals are 24-hour volumes, not annual values.
 Do not add this sizing scenario to the annual bins or annual peak demand.
 
@@ -1239,8 +1338,9 @@ design-day totals against the scenario rates and compares annual makeup,
 peak-day makeup, peak-day blowdown and annual peak coincident demand with
 their explicit limits. Equality passes; the output retains source paths,
 design-day evidence, water warnings and unrounded relative margins. Verify
-the current source limits, including project amendments (PW-LTR-019 amends
-the ANNEX annual allocation), rather than using the example values.
+the current source limits and amendments rather than using the example values.
+Omitted or null individual limits are listed in `missing_inputs` and their
+comparisons are `not_evaluated`; other supplied-limit comparisons continue.
 
 The tool cannot prove that the two reports use identical complete equipment
 and controls, that the annual bins or design-day condition are correct, or
@@ -1266,9 +1366,12 @@ small_load_w: 0.1
 ```
 
 The model applies the referenced performance curves' bounds and reports
-clamping and negative-modifier warnings. The optional `small_load_w` is
-required when false loading is positive, because the supplied chiller source
-references `HVAC::SmallLoad` but does not define it. Loads beyond maximum PLR
+clamping and negative-modifier warnings. If potential false loading is
+positive and `small_load_w` is omitted or null, the report lists it in
+`missing_inputs`, retains independent compressor power and the pre-threshold
+`potential_false_load_w`, and leaves false load and condenser heat rejection
+null. The supplied chiller source references `HVAC::SmallLoad` but does not
+define it. Loads beyond maximum PLR
 are rejected because determining the resulting leaving temperature requires
 plant flow. The calculation does not establish equipment temperature or
 flow-limit compliance, verify sources, or model auxiliary power.
@@ -1307,9 +1410,7 @@ For off-grid water escalation, the corresponding discounted geometric series
 is calculated directly. Single-cost factors cover replacement or salvage
 years, not the initial investment at year zero.
 
-The public cooling-tower project's EC-01 sections 2-4 and 6-7 adopt the 2025
-DOE/FEMP tables, specify a deferred operating period, and price the water
-stream with inflation-adjusted escalation. The applicable workbook, rows,
+The applicable workbook, rows,
 nominal water escalation, years and base-year costs must be selected and
 verified from the project records. The factor report does not determine the
 study period, perform a complete federal analysis, calculate annual demand
@@ -1329,17 +1430,24 @@ sources, or decide which system is acceptable.
 Provide a common study period and discount rate, with all costs and the rate on
 the same real or nominal dollar basis. Each period's energy and water quantities
 and unit prices are annual values repeated for every year in that interval.
-Optional `wastewater_m3` and `wastewater_usd_per_m3` must be supplied together;
-they can differ from water use because not all supplied water is discharged.
-When they are omitted, wastewater is excluded unless included in `other_usd`,
-and the report explicitly lists the affected years.
+Optional `wastewater_m3` and `wastewater_usd_per_m3` can differ from water use
+because not all supplied water is discharged. Omitting both intentionally
+excludes wastewater unless included in `other_usd`, and the report lists the
+affected years. Supplying only one, or explicitly setting either to null,
+records the missing field and makes the full present value unknown.
 Optional `peak_demand_kw`, `demand_usd_per_kw_month`, and `billing_months`
-must be supplied together. The annual demand charge is their product, with
+are calculated together. Omitting all three intentionally excludes demand
+unless included in `other_usd`; supplying only some or setting any to null
+records missing fields and makes the full present value unknown. The annual
+demand charge is their product, with
 `billing_months` an integer from 0 to 12. This represents a single demand
 value repeated for those months, not arbitrary monthly peaks or a tariff
 calculation; derive the applicable billed demand and months from the tariff.
-Omitted demand charges are excluded unless included in `other_usd`, and the
-report lists affected years. Avoid counting a charge in both places.
+The report lists years where demand is not separately provided. Avoid counting
+a charge in both places. For incomplete optional groups, known operating
+components remain available as `known_net_cost_usd`,
+`known_present_value_usd`, and `known_present_value_components_usd`; the
+corresponding complete total/component and net savings are null, not zero.
 Supply separate intervals when the values change; the tool does not calculate
 inflation or escalation. Every study year must be covered exactly once. Initial
 cost is paid at year 0; annual costs, replacements, and salvage are end-of-year
@@ -1393,18 +1501,16 @@ identify the source and location; the tool does not open or validate it. Its
 JSON report retains event and period evidence and returns unrounded decimal
 strings for annual and total present values. It also reports discounted
 components, including positive salvage before subtraction. If
-`basic_alternative_id` names an input alternative, each alternative includes
-`net_savings_usd` equal to the basic alternative's cost less its own; negative
-values indicate extra cost. This does not identify a compliant or optimal
-design. Component sums omit any separately unspecified demand or wastewater,
-as flagged in the report.
+`basic_alternative_id` names an input alternative. When both costs are complete,
+each alternative includes `net_savings_usd` equal to the basic alternative's
+cost less its own; negative values indicate extra cost. If either comparison
+cost is incomplete, savings are null. This does not identify a compliant or
+optimal design. Components omit charges intentionally left unspecified, as
+flagged in the report.
 
-The public cooling-tower project's DC-02 paragraphs 4 and 6.10 and EC-01
-paragraphs 3, 5-7 call for a base-design comparison, a construction period
-before operating costs, a peak demand billed monthly, and replacement and
-salvage. Its EC-01 paragraph 6 prices water using saturated-exit quantities
-even if the separately reported water balance uses the loss-factor method.
-These are project-specific requirements, not defaults here. In particular,
+The applicable criteria may require a base-design comparison, a construction
+period before operating costs, demand charges, replacement and salvage.
+Verify them against the project sources. In particular,
 this ledger does not derive saturated-exit quantities, automatically apply
 the separately calculated UPV/UPV* factors, apply tariff ratchets, or
 construct the required workbook. Where published rounded factors govern,
@@ -1421,6 +1527,8 @@ basic design. Example input (all figures and selectors are illustrative):
 ```yaml
 evidence: economic and project criteria
 annual_hours: 8760
+water_method: LOSS-FACTOR
+water_method_evidence: applicable water-use calculation criteria
 factor_request:
   workbook_path: /path/to/annual-supplement.xlsx
   evidence: applicable supplement and water forecast
@@ -1466,16 +1574,20 @@ alternatives:
     events: []
 ```
 
-For each alternative, the tool checks the annual hours and requires a
-SATURATED-EXIT water report, even when a separate LOSS-FACTOR report is used
-for the workbook's water balance. It calculates annual electricity energy
+For each alternative, the tool checks annual hours and requires a report
+using the selected, evidenced water method. It calculates annual electricity energy
 and demand charges, makeup and blowdown charges, and treatment cost from
 makeup. It applies the electricity factor to the sum of electricity charges,
 the water escalation factor to makeup plus blowdown, and the nonfuel factor
-to treatment plus annual maintenance. Enter billing months explicitly; the
-public project's EC-01 section 6 specifies twelve months at the annual
-coincident peak due to its tariff ratchet. The basic service charge is
-excluded by that criterion.
+to treatment plus annual maintenance. Enter billing months explicitly and
+verify that the tariff treatment and any excluded charges are appropriate.
+If an annual report is unavailable, omit its `annual_report_path` or set it
+to `null`; optionally add `annual_report_missing_reason`. That alternative's
+cost is `not_evaluated`, but complete alternatives are still priced. Net
+savings remain `not_evaluated` without both the alternative and basic-design
+costs. A named report that cannot be read is an error, not a missing-data
+fallback. The output path must differ from the input, workbook and annual
+report paths.
 
 The factor request uses the same schema and end-of-year conventions as
 `calculate_federal_factors`, except that `single_cost_years` is derived from

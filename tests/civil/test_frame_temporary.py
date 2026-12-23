@@ -2,6 +2,7 @@
 
 import asyncio
 import copy
+import csv
 import json
 import math
 import unittest
@@ -73,6 +74,48 @@ def example():
 
 
 class FrameTemporaryTests(unittest.TestCase):
+    def test_missing_zone_schedule_rows_do_not_block_other_zone_checks(self):
+        config, sources, candidate = example()
+        zones = [
+            {"zone_lift": "L2-B", "zone": "B", "level": "L2", "area_sf": 500,
+             "face_length_ft": 12, "scaffold_height_ft": 12, "wind_exposed_sf": 50,
+             "heaviest_pick_lb": 3000},
+            {"zone_lift": "L3-C", "zone": "C", "level": "L3", "area_sf": 500,
+             "face_length_ft": 12, "scaffold_height_ft": 12, "wind_exposed_sf": 50,
+             "heaviest_pick_lb": 3000},
+            {"zone_lift": "L2-D", "zone": "D", "level": "L2", "area_sf": 500,
+             "face_length_ft": 12, "scaffold_height_ft": 12, "wind_exposed_sf": 50,
+             "heaviest_pick_lb": 3000},
+        ]
+        existing_zones = list(csv.DictReader(
+            sources["zone_work_schedule_path"].decode().splitlines()
+        ))
+        sources["zone_work_schedule_path"] = csv_bytes(existing_zones + zones)
+        geometry_rows = [
+            {"zone_id": "A", "x0_ft": 0, "x1_ft": 20, "y0_ft": 0, "y1_ft": 40},
+            {"zone_id": "C", "x0_ft": 40, "x1_ft": 60, "y0_ft": 0, "y1_ft": 40},
+            {"zone_id": "D", "x0_ft": 80, "x1_ft": 100, "y0_ft": 0, "y1_ft": 40},
+        ]
+        sources["zone_schedule_path"] = csv_bytes(geometry_rows)
+        sources["slab_schedule_path"] = csv_bytes([
+            {"level": "L2", "zone": "A", "self_weight_psf": 312.6, "placement_method": "pump"},
+            {"level": "L2", "zone": "B", "self_weight_psf": 312.6, "placement_method": "pump"},
+            {"level": "L3", "zone": "C", "self_weight_psf": 312.6, "placement_method": "pump"},
+        ])
+        sources["temporary_works_path"] = json.dumps({
+            "zone_lifts": {"L2-A": candidate, "L2-B": {}, "L3-C": {}, "L2-D": {}},
+        }).encode()
+
+        report = check_frame_temporary(config, sources)
+        by_id = {item["zone_lift"]: item for item in report["zone_lifts"]}
+        self.assertEqual(by_id["L2-A"]["comparison"], "partial")
+        self.assertEqual(by_id["L2-A"]["shoring"]["capacity_comparison"], "pass")
+        self.assertEqual(by_id["L2-B"]["comparison"], "inconclusive")
+        self.assertIn("geometry row", by_id["L2-B"]["missing_inputs"][0])
+        self.assertIn("storey", " ".join(by_id["L3-C"]["missing_inputs"]))
+        self.assertIn("slab", " ".join(by_id["L2-D"]["missing_inputs"]))
+        self.assertEqual(len(report["missing_inputs"]), 3)
+
     def test_computes_shoring_bracing_scaffold_and_crane(self):
         config, sources, _ = example()
         item = check_frame_temporary(config, sources)["zone_lifts"][0]

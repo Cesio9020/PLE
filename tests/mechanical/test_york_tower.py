@@ -32,6 +32,53 @@ def inputs():
 
 
 class YorkTowerTests(unittest.TestCase):
+    def test_missing_heat_or_wet_bulb_preserves_independent_flow_results(self):
+        data = inputs()
+        del data["heat_rejection_btuh"]
+        data["wet_bulb_f"] = None
+        data["evidence"] = None
+        result = calculate_york_tower_point(data, idf([10] + [0] * 26))
+        self.assertEqual(set(result["missing_inputs"]), {"heat_rejection_btuh", "wet_bulb_f", "evidence"})
+        self.assertEqual(result["water_flow_gpm_per_cell"], 100)
+        self.assertEqual(result["water_flow_ratio"], 1)
+        self.assertEqual(result["liquid_to_gas_ratio"], 1)
+        self.assertIsNone(result["range_f"])
+        self.assertIsNone(result["supply_f"])
+        self.assertIsNone(result["wet_bulb_clamped"])
+        data["air_flow_ratio"] = 0
+        with self.assertRaises(InputError):
+            calculate_york_tower_point(data, idf([10] + [0] * 26))
+
+    def test_missing_airflow_preserves_range_and_independent_envelope_failures(self):
+        data = inputs()
+        data["air_flow_ratio"] = None
+        result = calculate_york_tower_point(data, idf([10] + [0] * 26))
+        self.assertEqual(result["missing_inputs"], ["air_flow_ratio"])
+        self.assertAlmostEqual(result["range_f"], 3.6)
+        self.assertEqual(result["water_flow_ratio"], 1)
+        self.assertIsNone(result["liquid_to_gas_ratio"])
+        self.assertIsNone(result["supply_f"])
+        data["heat_rejection_btuh"] = 100
+        with self.assertRaisesRegex(InputError, "temperature range"):
+            calculate_york_tower_point(data, idf([10] + [0] * 26))
+        data["heat_rejection_btuh"] = 180000
+        data["water_flow_gpm"] = 300
+        with self.assertRaisesRegex(InputError, "water flow ratio"):
+            calculate_york_tower_point(data, idf([10] + [0] * 26))
+
+    def test_missing_flow_or_cell_count_retains_independent_wet_bulb(self):
+        data = inputs()
+        data["water_flow_gpm"] = None
+        data["cells_in_service"] = None
+        result = calculate_york_tower_point(data, idf([10] + [0] * 26))
+        self.assertAlmostEqual(result["model_wet_bulb_f"], 35.6)
+        self.assertIsNone(result["water_flow_ratio"])
+        self.assertIsNone(result["range_f"])
+        self.assertIsNone(result["return_f"])
+        data["nominal_cell_flow_gpm"] = -1
+        with self.assertRaises(InputError):
+            calculate_york_tower_point(data, idf([10] + [0] * 26))
+
     def test_tensor_polynomial_and_heat_balance(self):
         result = calculate_york_tower_point(inputs(), idf([0.1] * 27))
         # 0.1 * (1 + 2 + 2^2)^2 * (1 + 1 + 1) = 14.7 deg C.

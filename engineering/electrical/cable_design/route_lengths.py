@@ -43,11 +43,18 @@ def measure_dxf_routes(data: object, source_bytes: bytes) -> dict[str, Any]:
         "source_path", "source_evidence", "termination_allowance_each_ft",
         "allowance_evidence", "routes",
     }
-    check_keys(data, fields, fields, "input")
+    check_keys(data, {"source_path", "source_evidence", "routes"}, fields, "input")
     path = text(data["source_path"], "source_path")
     source_evidence = text(data["source_evidence"], "source_evidence")
-    allowance = number(data["termination_allowance_each_ft"], "termination_allowance_each_ft", allow_zero=True)
-    allowance_evidence = text(data["allowance_evidence"], "allowance_evidence")
+    allowance = (number(data["termination_allowance_each_ft"], "termination_allowance_each_ft", allow_zero=True)
+                 if data.get("termination_allowance_each_ft") is not None else None)
+    allowance_evidence = (text(data["allowance_evidence"], "allowance_evidence")
+                          if data.get("allowance_evidence") is not None else None)
+    missing_inputs = [key for key in ("termination_allowance_each_ft", "allowance_evidence")
+                      if data.get(key) is None]
+    allowance_total = 2 * allowance if allowance is not None else None
+    if allowance_total is not None and not math.isfinite(allowance_total):
+        raise InputError("termination allowance total exceeds the supported numeric range")
     raw_routes = sequence(data["routes"], "routes")
     if not raw_routes or len(raw_routes) > 1000:
         raise InputError("routes must contain between 1 and 1000 entries")
@@ -58,17 +65,21 @@ def measure_dxf_routes(data: object, source_bytes: bytes) -> dict[str, Any]:
         label = f"routes[{index}]"
         route = mapping(raw, label)
         route_fields = {"circuit", "layer", "vertical_ft", "vertical_evidence"}
-        check_keys(route, route_fields, route_fields, label)
+        check_keys(route, {"circuit", "layer"}, route_fields, label)
         circuit = text(route["circuit"], f"{label}.circuit")
         layer = text(route["layer"], f"{label}.layer")
         if circuit.casefold() in circuits or layer.casefold() in layers:
             raise InputError(f"{label} duplicates a circuit or layer")
         circuits.add(circuit.casefold())
         layers.add(layer.casefold())
+        missing_inputs.extend(f"{label}.{key}" for key in ("vertical_ft", "vertical_evidence")
+                              if route.get(key) is None)
         selections.append({
             "circuit": circuit, "layer": layer,
-            "vertical_ft": number(route["vertical_ft"], f"{label}.vertical_ft", allow_zero=True),
-            "vertical_evidence": text(route["vertical_evidence"], f"{label}.vertical_evidence"),
+            "vertical_ft": (number(route["vertical_ft"], f"{label}.vertical_ft", allow_zero=True)
+                            if route.get("vertical_ft") is not None else None),
+            "vertical_evidence": (text(route["vertical_evidence"], f"{label}.vertical_evidence")
+                                  if route.get("vertical_evidence") is not None else None),
         })
 
     document = read_feet_dxf(source_bytes)
@@ -98,19 +109,21 @@ def measure_dxf_routes(data: object, source_bytes: bytes) -> dict[str, Any]:
             horizontal = math.fsum(segment["length_ft"] for segment in segments)
         except OverflowError as exc:
             raise InputError(f"layer {route['layer']!r} has a total outside the supported numeric range") from exc
-        total = horizontal + route["vertical_ft"] + 2 * allowance
-        if not math.isfinite(total):
+        total = (horizontal + route["vertical_ft"] + allowance_total
+                 if route["vertical_ft"] is not None and route["vertical_evidence"] is not None
+                 and allowance_total is not None and allowance_evidence is not None else None)
+        if total is not None and not math.isfinite(total):
             raise InputError(f"layer {route['layer']!r} has a total outside the supported numeric range")
         results.append({
             **route, "entity_handle": entity.dxf.handle, "segments": segments,
-            "horizontal_ft": horizontal, "termination_allowance_total_ft": 2 * allowance,
-            "unrounded_length_ft": total, "length_ft_rounded_up": math.ceil(total),
+            "horizontal_ft": horizontal, "termination_allowance_total_ft": allowance_total,
+            "unrounded_length_ft": total, "length_ft_rounded_up": math.ceil(total) if total is not None else None,
         })
     return {
         "status": "partial", "source_path": path, "source_evidence": source_evidence,
         "sha256": sha256(source_bytes).hexdigest(),
         "termination_allowance_each_ft": allowance, "allowance_evidence": allowance_evidence,
-        "routes": results,
+        "routes": results, "missing_inputs": missing_inputs,
         "limitations": (
             "Measures one explicitly selected open straight-segment modelspace LWPOLYLINE per layer "
             "in a UTF-8 text DXF with feet units. Diagonal segments are measured as drawn. "

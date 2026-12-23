@@ -50,7 +50,8 @@ TOOLS = [
         "review_power_data_dependencies",
         "Bound power/data loss times for a caller-evidenced, acyclic, all-dependencies-required "
         "graph under one fixed scenario; compare required nodes at a horizon. Missing source "
-        "states or backup durations produce bounds, not assumed success. No restoration or "
+        "states or backup durations produce bounds, not assumed success; missing inventory confirmation "
+        "or evidence withholds overall availability. No restoration or "
         "alternative-path simulation; not an energization authorization. See "
         "engineering/electrical/README.md.",
         ["input_path", "output_path"],
@@ -59,8 +60,9 @@ TOOLS = [
     ),
     tool(
         "review_solar_minimum",
-        "Apply explicitly selected SRP-3 Rev 3 Screen D to twelve complete calendar months "
-        "of XLSX AMI data and compare the prior memo's minimum. Optionally compare caller-transcribed "
+        "Apply caller-supplied interval and disposition criteria to complete calendar months "
+        "of XLSX AMI data and compare a supplied prior memo's minimum; flags a missing comparison basis. "
+        "Optionally compare caller-transcribed "
         "other screens and disposition; they are not independently evaluated. See engineering/electrical/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to solar minimum review YAML."},
@@ -70,7 +72,8 @@ TOOLS = [
         "review_interconnection_readiness",
         "Review caller-evidenced requirements for supplemental review, PTO or backfeed. "
         "Separate out-of-scope reviews, blockers, unknowns, time-sensitive verification and recorded deadline forecasts; "
-        "optionally prepare a pending-item handoff and compare transcribed coverage in each deliverable. "
+        "Missing inventory confirmation, evidence, owners, actions or forecast details are flagged without hiding known blockers. "
+        "Optionally prepare a pending-item handoff and compare transcribed coverage in each deliverable. "
         "Does not authorize energization or verify inventory completeness; see engineering/electrical/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to operation-specific readiness YAML."},
@@ -86,13 +89,14 @@ TOOLS = [
         "date-time/ISO text and numeric kW, not formulas. Select and verify the "
         "complete source range and units; the tool does not infer them. Provide "
         "source_evidence, criteria_evidence, "
-        "capacity_kw and capacity_evidence, period_start and period_end_exclusive "
+        "capacity_kw and capacity_evidence for a comparison, period_start and period_end_exclusive "
         "as quoted local YYYY-MM-DDTHH:MM:SS midnight timestamps, cadence_minutes, "
         "window_start and window_end as quoted HH:MM, window_end_inclusive boolean, "
         "exclusions as a list of start/end_exclusive/reason/evidence, "
         "exclusions_confirmed boolean, and exclusions_review_evidence. "
-        "The report is inconclusive if nonexcluded intervals are missing, exclusions "
-        "are not confirmed, or the selected window is empty. Fixed clock only; "
+        "Missing capacity or review evidence does not prevent an observed minimum but withholds comparisons. Missing intervals "
+        "prevent a pass but a confirmed eligible reading below capacity establishes "
+        "a failure; unconfirmed exclusions or an empty window remain inconclusive. Fixed clock only; "
         "does not handle daylight-saving transitions, verify evidence, select the "
         "governing rule, or approve interconnection. See engineering/electrical/README.md.",
         ["input_path", "output_path"],
@@ -120,8 +124,8 @@ TOOLS = [
         "Compare documented installed manufacturer/model identities with selected "
         "XLSX listing ranges. YAML requires xlsx_path, edition, quoted "
         "edition_effective_date and review_date (YYYY-MM-DD), "
-        "current_edition_confirmed and catalog_complete booleans, "
-        "edition_evidence, catalog_evidence, ranges and components. Each range "
+        "edition_evidence, catalog_evidence, ranges and components. Omitted or null "
+        "current_edition_confirmed and catalog_complete flags are reported as unknown. Each range "
         "specifies sheet_name, manufacturer_column, model_column and inclusive "
         "first_data_row and last_data_row. Each component specifies site, "
         "component, manufacturer, model and evidence; optional previous specifies "
@@ -138,14 +142,15 @@ TOOLS = [
     tool(
         "check_raceway_circuit",
         "Review one chosen interior-raceway conductor for ampacity and voltage "
-        "drop. YAML requires circuit, candidate_evidence, criteria_evidence, "
-        "load_evidence, design_current_a, vd_load_a, sets, phases (1 or 3), "
+        "drop. Supply candidate_evidence, criteria_evidence, load_evidence, "
+        "design_current_a, vd_load_a, sets, phases (1 or 3), "
         "system_voltage_v, one_way_length_ft, lagging power_factor, "
         "r_ohm_per_kft, x_ohm_per_kft, reference_ampacity_a_per_set, "
         "reference_ambient_c, insulation_rating_c, ambient_c, "
         "current_carrying_conductors_per_raceway, termination_limit_a_per_set, "
         "upstream_drop_pct, upstream_evidence, circuit_vd_limit_pct and "
-        "cumulative_vd_limit_pct. Uses ambient sqrt((insulation - ambient) / "
+        "cumulative_vd_limit_pct for complete comparisons; missing inputs or evidence are flagged. "
+        "Uses ambient sqrt((insulation - ambient) / "
         "(insulation - reference ambient)) and grouping sqrt(3 / N) for N > 3; "
         "only use if supported by the project. Compare supplied values and "
         "upstream percent on the correct voltage basis. Does not select cable, "
@@ -161,7 +166,8 @@ TOOLS = [
         "thermal model and caller-supplied dimensions, material properties, "
         "operating currents, temperature-corrected AC resistances, termination "
         "limits and complete duct inventory; optionally compare reported per-set "
-        "ampacities to the limiting duct in the supplied bank. Read engineering/electrical/README.md "
+        "ampacities to the limiting duct in the supplied bank. Thermal passes "
+        "require explicit inventory confirmation; missing model or reported evidence withholds dependent comparisons. Read engineering/electrical/README.md "
         "for the required YAML. Reserved ducts cannot be occupied. Does not verify "
         "inputs, check fill or select cable.",
         ["input_path", "output_path"],
@@ -172,7 +178,9 @@ TOOLS = [
         "check_cable_tray",
         "Compare tray circuit ampacities under the documented shared solar and "
         "group-heating model and compare the selected cable diameter sum with "
-        "the supplied tray limit. Read engineering/electrical/README.md for the "
+        "the supplied tray limit. Thermal passes require explicit inventory "
+        "confirmation; missing fill criteria or evidence do not block thermal calculations. "
+        "Read engineering/electrical/README.md for the "
         "required YAML and inventory limitations. Does not verify inputs, cable "
         "spacing or select cable.",
         ["input_path", "output_path"],
@@ -182,7 +190,8 @@ TOOLS = [
     tool(
         "check_cable_constraints",
         "Compare a selected cable against supplied terminal size/count, parallel-set "
-        "rules, proportional grounding, and per-raceway fill and jam criteria. Read "
+        "rules, proportional grounding, and per-raceway fill and jam criteria; "
+        "missing inputs or evidence are flagged while independent checks remain available. Read "
         "engineering/electrical/README.md for the required YAML and limitations. "
         "Does not verify table values, protective devices, or complete compliance.",
         ["input_path", "output_path"],
@@ -192,7 +201,7 @@ TOOLS = [
     tool(
         "calculate_cable_cost",
         "Calculate a cost ledger from supplied conductor-foot, termination and "
-        "raceway quantities, material/labor prices and conductor quantity break. "
+        "raceway quantities, material/labor prices and conductor quantity break, flagging missing inputs. "
         "Read engineering/electrical/README.md for the required YAML and scope.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to project cost ledger YAML."},
@@ -201,7 +210,8 @@ TOOLS = [
     tool(
         "screen_raceway_candidates",
         "Compare supplied interior-raceway alternatives using existing electrical and "
-        "geometry checks, and rank passing options by supplied cost. Read "
+        "geometry checks, and rank passing options by supplied cost when checks and "
+        "cost evidence are complete. Read "
         "engineering/electrical/README.md for the required YAML and limitations. "
         "Not a global optimizer or compliance approval.",
         ["input_path", "output_path"],
@@ -211,7 +221,8 @@ TOOLS = [
     tool(
         "check_cable_project",
         "Compare supplied project phase sizes and set counts, and accumulate "
-        "explicit voltage-drop paths with caller-documented resets. Read "
+        "explicit voltage-drop paths with caller-documented resets. Flags missing "
+        "criteria or drops while retaining independent checks. Read "
         "engineering/electrical/README.md for the required YAML and limitations.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to project-check YAML."},
@@ -243,7 +254,8 @@ TOOLS = [
     tool(
         "check_voltage_drop_circuit",
         "Calculate balanced AC voltage drop for supplied circuit sections and "
-        "load cases. Read engineering/electrical/README.md for inputs and scope.",
+        "load cases. Missing values or evidence are flagged while independent calculations continue; unsupported comparisons are withheld. "
+        "Read engineering/electrical/README.md for inputs and scope.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to voltage-drop YAML."},
         output_path={"type": "string", "description": "Path for JSON report."},
@@ -252,7 +264,8 @@ TOOLS = [
         "check_cable_pull",
         "Screen both directions of a three-single-cable pull using supplied "
         "horizontal sections, vertical straights and explicitly approximate vertical bends, "
-        "using supplied limits and friction. Read "
+        "using supplied limits and friction; missing limits are flagged without blocking "
+        "independent pull calculations. Read "
         "engineering/electrical/README.md for scope and limitations.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to cable-pulling YAML."},
@@ -260,7 +273,9 @@ TOOLS = [
     ),
     tool(
         "check_conveyance_route",
-        "Screen supplied site route continuity, lengths and selected tree-zone interactions. "
+        "Screen supplied site route continuity, lengths and selected tree-zone interactions "
+        "using caller-supplied evidenced route criteria; missing cover or clearance inputs "
+        "leave dependent checks inconclusive. "
         "Read engineering/electrical/README.md for scope and inputs.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to site route YAML."},
@@ -277,7 +292,8 @@ TOOLS = [
     tool(
         "analyze_conveyance_geometry",
         "Calculate tangencies and lengths of caller-classified bends on a selected DXF polyline "
-        "and supplied terminal riser elbows. Read engineering/electrical/README.md for scope.",
+        "and supplied terminal riser elbows; missing radii or riser lengths withhold dependent "
+        "geometry and totals. Read engineering/electrical/README.md for scope.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to geometry YAML."},
         output_path={"type": "string", "description": "Path for JSON report."},
@@ -293,7 +309,8 @@ TOOLS = [
     ),
     tool(
         "inspect_ufgs",
-        "Index SpecsIntact guide text and markup with source provenance; does not make tailoring decisions. "
+        "Index SpecsIntact guide text and markup; missing source evidence is reported. "
+        "Does not make tailoring decisions. "
         "Read engineering/electrical/README.md for scope.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to guide inspection YAML."},
@@ -309,7 +326,8 @@ TOOLS = [
     ),
     tool(
         "review_ufgs_decisions",
-        "Check explicit retain, edit or omit decisions for indexed SpecsIntact text blocks. "
+        "Check retain, edit or omit decisions for indexed SpecsIntact text blocks; "
+        "missing inputs leave dependent decisions incomplete. "
         "Read engineering/electrical/README.md for scope.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to guide decision YAML."},
@@ -318,7 +336,7 @@ TOOLS = [
     tool(
         "review_ufgs_flags",
         "Flag draft DOCX bracket, blank and NOTE markers and suggest matching guide blocks with adjacent "
-        "markup for manual review. Matches are not verified provenance or tailoring decisions. "
+        "markup for manual review, even when evidence is missing. Matches are not verified provenance or tailoring decisions. "
         "See engineering/electrical/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to guide and draft review YAML."},
@@ -326,7 +344,8 @@ TOOLS = [
     ),
     tool(
         "extract_electrical_ifc",
-        "Extract IFC4 space footprints, fixture placements and conduit polyline axes. "
+        "Extract IFC4 space footprints, fixture placements and conduit polyline axes; "
+        "missing route selections or evidence do not block model extraction. "
         "Read engineering/electrical/README.md for limitations.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to IFC extraction YAML."},
@@ -335,6 +354,7 @@ TOOLS = [
     tool(
         "check_generator_steps",
         "Check an explicitly supplied generator load sequence using the GSB-01 method. "
+        "Missing model inputs, limits or supporting evidence are flagged without blocking independent calculations; unsupported comparisons are withheld. "
         "Read engineering/electrical/README.md for required inputs.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to generator step YAML."},
@@ -351,6 +371,7 @@ TOOLS = [
     tool(
         "calculate_short_circuit",
         "Calculate three-phase bolted-fault currents for a supplied radial network using SCB-01. "
+        "Missing motor and rating inputs are flagged without blocking independent results. "
         "Read engineering/electrical/README.md for scope.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to fault study YAML."},
@@ -358,7 +379,8 @@ TOOLS = [
     ),
     tool(
         "calculate_photometric_room",
-        "Calculate PCB-01 illuminance for a supplied rectangular room and LM-63 file. "
+        "Calculate PCB-01 illuminance for a supplied rectangular room and LM-63 file; "
+        "missing input watts or watt evidence are flagged without blocking independent results. "
         "Read engineering/electrical/README.md for scope.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to room calculation YAML."},
@@ -366,7 +388,8 @@ TOOLS = [
     ),
     tool(
         "calculate_photometric_project",
-        "Calculate supplied PCB-01 rooms and whole-building LPD, with explicit criteria. "
+        "Calculate supplied PCB-01 rooms and whole-building LPD, with explicit criteria; "
+        "missing power, criteria or supporting evidence are flagged without blocking independent results. "
         "Read engineering/electrical/README.md for scope.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to project calculation YAML."},
@@ -375,7 +398,7 @@ TOOLS = [
     tool(
         "check_common_cable_constraints",
         "Compare supplied selected-cable grounding, parallel set and terminal "
-        "values without requiring raceway geometry. Read "
+        "values without requiring raceway geometry; missing inputs or evidence are flagged. Read "
         "engineering/electrical/README.md for inputs and limitations.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to cable constraints YAML."},
@@ -384,7 +407,8 @@ TOOLS = [
     tool(
         "extract_source_rows",
         "Extract explicitly selected literal XLSX or CSV rows and columns, preserving "
-        "source coordinates and SHA-256. Read engineering/electrical/README.md for "
+        "source coordinates and SHA-256, flagging missing units or source evidence. "
+        "Read engineering/electrical/README.md for "
         "the required YAML and source-verification limitations.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to source-selection YAML."},
@@ -392,8 +416,8 @@ TOOLS = [
     ),
     tool(
         "measure_dxf_routes",
-        "Measure selected straight-segment DXF route layers with supplied vertical "
-        "lengths and termination allowances. Read engineering/electrical/README.md "
+        "Measure selected straight-segment DXF route layers; missing vertical lengths, "
+        "allowances or evidence leave full lengths unknown. Read engineering/electrical/README.md "
         "for supported geometry and limitations.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to route-measurement YAML."},
@@ -402,7 +426,7 @@ TOOLS = [
     tool(
         "check_route_coverage",
         "Compare selected circuit schedule rows to supplied DXF plan layers and "
-        "riser callouts, and measure supported routes. Read "
+        "riser callouts, and measure supported routes even with missing risers or allowances. Read "
         "engineering/electrical/README.md for inputs and source-selection limitations.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to route-coverage YAML."},
@@ -411,7 +435,7 @@ TOOLS = [
     tool(
         "calculate_device_bom",
         "Calculate device assembly attribution and purchase quantities using "
-        "supplied price bands, spares and cartons; optionally review selected "
+        "supplied price bands, spares and cartons; missing inputs retain independent quantities and costs. Optionally review selected "
         "assembly requirements against supplied capability tags. Read "
         "engineering/electrical/README.md for inputs and limitations.",
         ["input_path", "output_path"],
@@ -422,7 +446,9 @@ TOOLS = [
         "aggregate_device_observations",
         "Aggregate caller-reviewed legend and device observations into takeoff, "
         "location and condition tables, optionally reconciling selected type, "
-        "sheet/type and type/condition counts against the final ZIP. Read engineering/electrical/README.md "
+        "sheet/type and type/condition counts against the final ZIP. Missing counts retain "
+        "known subtotals but make dependent comparisons inconclusive; unresolved symbols "
+        "can make exact comparisons inconclusive. Read engineering/electrical/README.md "
         "for inputs and limitations; no automatic symbol recognition.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to reviewed device observations YAML."},
@@ -431,7 +457,8 @@ TOOLS = [
     tool(
         "find_symbol_candidates",
         "Locate possible matches for a selected raster symbol crop in a PNG plan "
-        "region. Candidates are not counts; review every match and missed symbol. "
+        "region, flagging missing identity or source evidence. Candidates are not counts; "
+        "review every match and missed symbol. "
         "Read engineering/electrical/README.md for inputs and limitations.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to symbol search YAML."},
@@ -440,7 +467,8 @@ TOOLS = [
     tool(
         "review_device_assembly",
         "Compare supplied item capability tags with explicitly sourced assembly "
-        "requirements and forbidden tags. Read engineering/electrical/README.md; "
+        "requirements and forbidden tags, withholding conclusions without required evidence. "
+        "Read engineering/electrical/README.md; "
         "does not establish product compliance.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to assembly review YAML."},
@@ -449,7 +477,8 @@ TOOLS = [
     tool(
         "check_ampacity_floor",
         "Compare total corrected ampacity with documented circuit current and an explicitly "
-        "applicable device-rating floor; optionally review a reported schedule current. Does not determine protective coordination "
+        "applicable device-rating floor; flags missing inputs or evidence and optionally reviews a reported schedule current. "
+        "Does not determine protective coordination "
         "or code compliance. Read engineering/electrical/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to ampacity-floor YAML."},
@@ -458,7 +487,7 @@ TOOLS = [
     tool(
         "review_cable_full_fault",
         "Compare a draft's stated current against a supplied current requirement, corrected "
-        "parallel-set ampacity and full fault duty per set using supplied duration ratings. "
+        "parallel-set ampacity and full fault duty per set using supplied duration ratings, flagging missing inputs or evidence. "
         "Use only where the cited criteria require full fault per set and equal-or-longer "
         "duration selection. Inputs are not independently verified. See engineering/electrical/README.md.",
         ["input_path", "output_path"],

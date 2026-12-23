@@ -19,7 +19,9 @@ TOOLS = [
     tool(
         "solve_roof_shear_model",
         "Solve explicit rectangular pure-shear panels, axial bars and springs under wind or seismic "
-        "load cases. Partial only, not a design; see engineering/structural/README.md.",
+        "load cases, with optional sourced absolute or two-support-line displacement limits and load-work bounds. "
+        "Explicit bonded panel-edge compatibility for framing nodes is supported. "
+        "Partial only, not a design; see engineering/structural/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to roof shear-model YAML."},
         output_path={"type": "string", "description": "Path for partial JSON response."},
@@ -27,7 +29,10 @@ TOOLS = [
     tool(
         "review_roof_member_forces",
         "Compare selected roof-model bar forces with caller-supplied member and splice capacities "
-        "using explicit per-case factors. Flags model load-path or opening warnings; "
+        "using explicit per-case factors. Missing selected bars withhold complete demand and passing results; "
+        "known lower-bound exceedances remain visible. Missing factors or evidence withhold "
+        "affected comparisons; "
+        "flags model load-path or opening warnings; "
         "not a complete design. See engineering/structural/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to member-review YAML with model_path."},
@@ -35,16 +40,27 @@ TOOLS = [
     ),
     tool(
         "screen_roof_deck",
-        "Compare NORDECK B-36 candidates under supplied uniform gravity and uplift, and optional "
-        "candidate-specific shear demands. Partial only; see engineering/structural/README.md.",
+        "Compare deck candidates under uniform gravity and uplift using supplied, evidenced "
+        "properties, coefficients and attachment criteria; optional candidate-specific shear demand. "
+        "Partial only; see engineering/structural/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to roof-deck candidate YAML."},
         output_path={"type": "string", "description": "Path for partial JSON review."},
     ),
     tool(
+        "screen_roof_erection",
+        "Screen one panel under supplied equal-uniform erection loading, deflection and bearing criteria. "
+        "Missing inputs and mismatched span conditions are flagged; independently calculable deflection "
+        "is conditional. Not a complete erection design. "
+        "See engineering/structural/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to roof erection-screen YAML."},
+        output_path={"type": "string", "description": "Path for partial JSON review."},
+    ),
+    tool(
         "review_roof_deck_zones",
-        "Read final NORDECK/DC-2 roof zone rows from XLSX or a submission ZIP and screen specified "
-        "attachment and perimeter rules. Opening-edge zones and roof bounds require caller verification. "
+        "Read roof zone rows from XLSX or a ZIP using a caller-supplied workbook contract and "
+        "attachment criteria. Opening-edge zones and roof bounds require caller verification. "
         "Partial only; see engineering/structural/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to zone review YAML."},
@@ -53,15 +69,19 @@ TOOLS = [
     tool(
         "screen_roof_snow",
         "Screen IFC roof cells against supplied rectangular obstruction and parapet drifts "
-        "using DC-2 criteria. Partial only, not a deck design; see engineering/structural/README.md.",
+        "using caller-supplied, evidenced drift coefficients. Missing inputs are flagged; unevaluated faces make "
+        "the governing envelope incomplete, with evaluated-band bounds available. "
+        "Partial only, not a deck design; "
+        "see engineering/structural/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to roof snow-screen YAML."},
         output_path={"type": "string", "description": "Path for partial JSON review."},
     ),
     tool(
         "calculate_roof_snow_drift",
-        "Calculate one face's snow-drift surcharge using explicitly selected DC-2 roof criteria "
-        "and supplied inputs. Not a complete snow-load or deck design; see engineering/structural/README.md.",
+        "Calculate one face's snow-drift surcharge using caller-supplied evidenced coefficients "
+        "and supplied inputs. Missing geometry, snow inputs or formula coefficients are flagged. "
+        "Not a complete snow-load or deck design; see engineering/structural/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to snow-drift YAML."},
         output_path={"type": "string", "description": "Path for partial JSON review."},
@@ -78,7 +98,8 @@ TOOLS = [
     tool(
         "screen_seismic_envelopes",
         "Compare supplied flexible, rigid and semi-rigid demand magnitudes with supplied capacities "
-        "case by case. Does not generate or verify models, cases or capacities; not design approval. "
+        "case by case; missing basis, cases' evidence, models and capacities are flagged without blocking independent results. "
+        "Does not generate or verify models, cases or capacities; not design approval. "
         "See engineering/structural/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to seismic envelope YAML."},
@@ -87,7 +108,8 @@ TOOLS = [
     tool(
         "analyze_jointed_wall_segment",
         "Calculate partial linear stiffness and unit-force responses of solid, jointed precast "
-        "wall panels tied to a common roof displacement. No design approval or capacity checks; "
+        "wall panels tied to a common roof displacement. Missing inputs retain conditional panel properties "
+        "but withhold unit responses. No design approval or capacity checks; "
         "see engineering/structural/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to jointed-wall YAML."},
@@ -96,7 +118,7 @@ TOOLS = [
     tool(
         "calculate_one_story_seismic_loads",
         "Calculate partial one-story seismic weight, base shear and diaphragm force terms "
-        "from supplied weights and a final response coefficient. Does not select a final "
+        "from supplied weights and a final response coefficient, flagging missing inputs or weight roles. Does not select a final "
         "diaphragm force or establish code compliance; see engineering/structural/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to seismic load YAML."},
@@ -122,7 +144,7 @@ TOOLS = [
     tool(
         "check_panel_connections",
         "Screen supplied panel shears, embed locations, base connection and stability against supplied ASD "
-        "criteria. Partial only; see engineering/structural/README.md.",
+        "criteria, flagging missing loads, details, criteria and evidence. Partial only; see engineering/structural/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to panel connection YAML."},
         output_path={"type": "string", "description": "Path for partial JSON report."},
@@ -246,7 +268,8 @@ TOOLS = [
     tool(
         "screen_eccentric_steel_bolt_group",
         "Screen elastic in-plane forces on a supplied steel bolt layout with shear and centroidal moment. "
-        "Capacities and assumptions are supplied, not verified; see engineering/structural/README.md.",
+        "Flags missing loads, bolt capacities and scoped evidence; supplied assumptions are not verified; "
+        "see engineering/structural/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to eccentric bolt-group YAML."},
         output_path={"type": "string", "description": "Path for partial JSON report."},
@@ -254,14 +277,15 @@ TOOLS = [
     tool(
         "screen_steel_bolt_group",
         "Screen concentric in-plane shear in an equally loaded steel bolt group against a supplied per-bolt "
-        "capacity. Partial only; see engineering/structural/README.md.",
+        "capacity, flagging missing loads, count, capacity or scoped evidence. Partial only; see engineering/structural/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to bolt-group YAML."},
         output_path={"type": "string", "description": "Path for partial JSON report."},
     ),
     tool(
         "calculate_asce716_equipment_seismic",
-        "Calculate the ASCE 7-16 equivalent-static horizontal component force from supplied parameters. "
+        "Calculate the ASCE 7-16 equivalent-static horizontal component force and available force bounds, "
+        "flagging missing inputs. "
         "Applicability, hazard, load combinations and anchorage require independent review.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to ASCE 7-16 seismic equipment YAML."},
@@ -269,7 +293,7 @@ TOOLS = [
     ),
     tool(
         "calculate_equipment_seismic",
-        "Calculate horizontal equipment forces from supplied final seismic coefficients and weight; "
+        "Calculate horizontal equipment forces from supplied final seismic coefficients and weight, flagging missing inputs; "
         "no code factors or hazards are selected. See engineering/structural/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to seismic equipment YAML."},
@@ -285,7 +309,7 @@ TOOLS = [
     ),
     tool(
         "assess_connection_readiness",
-        "Inventory supplied and missing steel or concrete connection evidence. "
+        "Inventory supplied, incomplete and missing steel or concrete connection evidence. "
         "Read engineering/structural/README.md; this does not verify evidence or assess design adequacy.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to connection evidence YAML."},
@@ -294,7 +318,8 @@ TOOLS = [
     tool(
         "screen_anchor_demands",
         "Compare supplied coincident individual anchor tension and shear demands "
-        "against supplied independent limits. Read engineering/structural/README.md; "
+        "against supplied independent limits. Missing demand inventories, capacities and scoped evidence are flagged. "
+        "Read engineering/structural/README.md; "
         "interaction and group failures are not checked and this is not anchor design.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to anchor screening YAML."},
@@ -303,7 +328,8 @@ TOOLS = [
     tool(
         "calculate_equipment_wind",
         "Calculate equipment wind forces and moments from supplied velocity pressure "
-        "parameters, coefficients, areas, directions and application points. Read "
+        "parameters, coefficients, areas, directions and application points. Missing reference, velocity or component "
+        "inputs are flagged without blocking independent results. Read "
         "engineering/structural/README.md for scope and limitations.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to equipment wind YAML."},
@@ -312,7 +338,9 @@ TOOLS = [
     tool(
         "screen_roof_beam",
         "Screen a simply supported beam's vertical load combinations and support reactions "
-        "against caller-supplied capacities. Read engineering/structural/README.md for "
+        "against caller-supplied capacities. Missing factors, capacities or evidence are flagged; "
+        "incomplete combinations are not checked. "
+        "Read engineering/structural/README.md for "
         "scope and limitations; no wind/seismic load generation or connection design.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to roof beam screening YAML."},
@@ -366,6 +394,18 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
       return clip(f"Wrote {size} bytes to {args['output_path']}\n"
                   f"Checker status: partial; {issue_rows} rows need review; "
                   f"{len(report['unknown_opening_edge_zone_ids'])} unknown opening-edge zone IDs.\n{contents}")
+    if name == "screen_roof_erection":
+      from engineering.structural.diaphragms.roof_erection import screen_roof_erection
+
+      if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
+        raise InputError("output_path must differ from input_path")
+      raw = await self.session.read_file(args["input_path"])
+      report = screen_roof_erection(yaml.safe_load(raw.decode("utf-8")))
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(f"Wrote {size} bytes to {args['output_path']}\n"
+                  f"Checker status: partial; {len(report['missing_inputs'])} missing inputs. "
+                  f"Inspect each check and its limitations.\n{contents}")
     if name == "screen_roof_deck":
       from engineering.structural.diaphragms.roof_deck_screen import screen_roof_deck
 

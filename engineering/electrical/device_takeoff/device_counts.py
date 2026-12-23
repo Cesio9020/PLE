@@ -13,13 +13,20 @@ import zlib
 
 from engineering.common.validation import InputError, check_keys, mapping, sequence, text
 from engineering.electrical.device_takeoff.device_bom import _integer
-from engineering.electrical.device_takeoff.package_contract import LOCATION_HEADERS, TAKEOFF_HEADERS
+
+TAKEOFF_HEADERS = ["type_mark", "description", "quantity"]
+LOCATION_HEADERS = ["sheet", "type_mark", "grid_bay", "condition", "count"]
 
 
-def _comparison(mode: str, observed: int, actual: int) -> str:
+def _comparison(mode: str, observed: int, actual: int, unresolved: int | None,
+                observed_complete: bool) -> str:
     return (
         "below_reviewed_minimum" if mode == "minimum" and actual < observed else
+        "differs_from_reviewed_count" if actual < observed else
+        "inconclusive_missing_inputs" if not observed_complete else
         "at_least_reviewed_count" if mode == "minimum" else
+        "inconclusive_missing_inputs" if unresolved is None else
+        "inconclusive_unresolved_symbols" if unresolved else
         "matches_reviewed_count" if actual == observed else "differs_from_reviewed_count"
     )
 
@@ -55,20 +62,26 @@ def aggregate_device_observations(data: object, archive_bytes: bytes | None = No
     totals: dict[str, int] = defaultdict(int)
     locations: dict[tuple[str, str, str, str], int] = defaultdict(int)
     conditions: dict[tuple[str, str], int] = defaultdict(int)
+    missing_inputs: list[str] = []
+    incomplete_marks: set[str] = set()
+    incomplete_locations: set[tuple[str, str, str, str]] = set()
+    incomplete_conditions: set[tuple[str, str]] = set()
     excluded = []
     unresolved = []
     for index, raw in enumerate(observations):
         label = f"observations[{index}]"
         obs = mapping(raw, label)
-        required = {"id", "sheet", "grid_bay", "type_mark", "condition", "count", "disposition", "evidence"}
-        check_keys(obs, required, required | {"symbol_description"}, label)
+        required = {"id", "sheet", "grid_bay", "type_mark", "condition", "disposition", "evidence"}
+        check_keys(obs, required, required | {"count", "symbol_description"}, label)
         ident = text(obs["id"], f"{label}.id")
         if ident in seen:
             raise InputError(f"{label}.id duplicates another observation")
         seen.add(ident)
         sheet = text(obs["sheet"], f"{label}.sheet")
         bay = text(obs["grid_bay"], f"{label}.grid_bay")
-        count = _integer(obs["count"], f"{label}.count")
+        count = _integer(obs["count"], f"{label}.count") if obs.get("count") is not None else None
+        if count is None:
+            missing_inputs.append(f"{label}.count")
         disposition = text(obs["disposition"], f"{label}.disposition")
         source = text(obs["evidence"], f"{label}.evidence")
         if disposition not in ("counted", "reference", "deleted", "unresolved"):
@@ -91,11 +104,17 @@ def aggregate_device_observations(data: object, archive_bytes: bytes | None = No
             excluded.append(dict(obs))
             continue
         condition = text(obs["condition"], f"{label}.condition")
-        totals[mark] += count
+        location_key = (sheet, mark, bay, condition)
+        condition_key = (mark, condition)
+        if count is None:
+            incomplete_marks.add(mark)
+            incomplete_locations.add(location_key)
+            incomplete_conditions.add(condition_key)
+        totals[mark] += count if count is not None else 0
         if totals[mark] > 1_000_000_000:
             raise InputError(f"total for {mark!r} exceeds the supported range")
-        locations[(sheet, mark, bay, condition)] += count
-        conditions[(mark, condition)] += count
+        locations[location_key] += count if count is not None else 0
+        conditions[condition_key] += count if count is not None else 0
 
     reconciliation = None
     if "takeoff_reconciliation" in data:
@@ -160,6 +179,15 @@ def aggregate_device_observations(data: object, archive_bytes: bytes | None = No
         except (zipfile.BadZipFile, KeyError, OSError, RuntimeError, UnicodeError, csv.Error,
                 ValueError, zlib.error) as exc:
             raise InputError(f"takeoff reconciliation failed: {exc}") from exc
+        unresolved_total = (None if any(item["count"] is None for item in unresolved)
+                            else sum(item["count"] for item in unresolved))
+        unresolved_by_sheet: dict[str, int] = defaultdict(int)
+        incomplete_unresolved_sheets: set[str] = set()
+        for item in unresolved:
+            if item["count"] is None:
+                incomplete_unresolved_sheets.add(item["sheet"])
+            else:
+                unresolved_by_sheet[item["sheet"]] += item["count"]
         results = []
         seen_checks = set()
         for index, raw_check in enumerate(checks):
@@ -176,20 +204,29 @@ def aggregate_device_observations(data: object, archive_bytes: bytes | None = No
                 raise InputError(f"{label}.mode must be minimum or exact")
             seen_checks.add(mark)
             observed, actual = totals[mark], reported.get(mark, 0)
-            results.append({"type_mark": mark, "mode": mode, "reviewed_count": observed,
+            complete = mark not in incomplete_marks
+            results.append({"type_mark": mark, "mode": mode, "reviewed_count": observed if complete else None,
+                            **({"known_reviewed_count": observed} if not complete else {}),
                             "reported_count": actual, "row_present": mark in reported,
-                            "comparison": _comparison(mode, observed, actual)})
+                            "unresolved_count_in_scope": unresolved_total,
+                            "comparison": _comparison(mode, observed, actual, unresolved_total, complete)})
         reconciliation = {
             "archive_path": archive_path, "archive_sha256": hashlib.sha256(archive_bytes).hexdigest(),
             "takeoff_sha256": hashlib.sha256(payload).hexdigest(), "checks": results,
             "issue_count": sum(row["comparison"] in {"below_reviewed_minimum", "differs_from_reviewed_count"}
                                for row in results),
+            "inconclusive_count": sum(row["comparison"] in {"inconclusive_unresolved_symbols", "inconclusive_missing_inputs"}
+                                      for row in results),
         }
         if location_checks:
             location_results = []
             seen_location_checks: set[tuple[str, str, str]] = set()
             reviewed_groups: dict[tuple[str, str, str], int] = defaultdict(int)
             reported_groups: dict[tuple[str, str, str], int] = defaultdict(int)
+            incomplete_groups: set[tuple[str, str, str]] = set()
+            for sheet, mark, _bay, condition in incomplete_locations:
+                incomplete_groups.add((mark, "sheet", sheet))
+                incomplete_groups.add((mark, "condition", condition))
             for source, groups in ((locations, reviewed_groups), (reported_locations, reported_groups)):
                 for (sheet, mark, _bay, condition), count in source.items():
                     groups[(mark, "sheet", sheet)] += count
@@ -214,10 +251,16 @@ def aggregate_device_observations(data: object, archive_bytes: bytes | None = No
                 seen_location_checks.add(check_key)
                 observed = reviewed_groups.get(check_key, 0)
                 actual = reported_groups.get(check_key, 0)
+                unresolved_count = (None if value in incomplete_unresolved_sheets else unresolved_by_sheet[value]
+                                    ) if dimension == "sheet" else unresolved_total
+                complete = check_key not in incomplete_groups
                 location_results.append({
-                    "type_mark": mark, dimension: value, "mode": mode, "reviewed_count": observed,
+                    "type_mark": mark, dimension: value, "mode": mode,
+                    "reviewed_count": observed if complete else None,
+                    **({"known_reviewed_count": observed} if not complete else {}),
                     "reported_count": actual, "row_present": check_key in reported_groups,
-                    "comparison": _comparison(mode, observed, actual),
+                    "unresolved_count_in_scope": unresolved_count,
+                    "comparison": _comparison(mode, observed, actual, unresolved_count, complete),
                 })
             assert location_payload is not None
             reconciliation["locations_sha256"] = hashlib.sha256(location_payload).hexdigest()
@@ -226,34 +269,48 @@ def aggregate_device_observations(data: object, archive_bytes: bytes | None = No
                 row["comparison"] in {"below_reviewed_minimum", "differs_from_reviewed_count"}
                 for row in location_results
             )
+            reconciliation["inconclusive_count"] += sum(
+                row["comparison"] in {"inconclusive_unresolved_symbols", "inconclusive_missing_inputs"}
+                for row in location_results
+            )
 
     result = {
         "status": "partial", "evidence": evidence, "legend": dict(marks),
         "takeoff_rows": [
-            {"type_mark": mark, "description": item["description"], "quantity": totals[mark]}
+            {"type_mark": mark, "description": item["description"],
+             "quantity": None if mark in incomplete_marks else totals[mark],
+             **({"known_quantity": totals[mark]} if mark in incomplete_marks else {})}
             for mark, item in marks.items()
         ],
         "location_rows": [
-            {"sheet": sheet, "type_mark": mark, "grid_bay": bay, "condition": condition, "count": count}
+            {"sheet": sheet, "type_mark": mark, "grid_bay": bay, "condition": condition,
+             "count": None if (sheet, mark, bay, condition) in incomplete_locations else count,
+             **({"known_count": count} if (sheet, mark, bay, condition) in incomplete_locations else {})}
             for (sheet, mark, bay, condition), count in sorted(locations.items())
         ],
         "condition_totals": [
-            {"type_mark": mark, "condition": condition, "count": count}
+            {"type_mark": mark, "condition": condition,
+             "count": None if (mark, condition) in incomplete_conditions else count,
+             **({"known_count": count} if (mark, condition) in incomplete_conditions else {})}
             for (mark, condition), count in sorted(conditions.items())
         ],
-        "excluded_observations": excluded, "unresolved_symbols": unresolved,
+        "excluded_observations": excluded, "unresolved_symbols": unresolved, "missing_inputs": missing_inputs,
         "observations": [dict(mapping(obs, "observation")) for obs in observations],
         "limitations": (
             "Aggregates caller-reviewed observations only. It does not recognize symbols, verify "
             "the legend, drawings, addenda, keyed-note quantities, match-line duplication, grid bays, "
             "conditions or the completeness of supplied observations. Unresolved symbols are not "
-            "counted. No engineering compliance or correct takeoff is established."
+            "counted. Missing counts leave affected totals unknown; known subtotals are not complete "
+            "counts. No engineering compliance or correct takeoff is established."
         ),
     }
     if reconciliation is not None:
         reconciliation["limitations"] = (
             "Only selected caller-reviewed counts are compared: minimum assumes counted observations "
             "are distinct; exact assumes the caller's review is complete for the selected scope. "
+            "Missing counted quantities make comparisons inconclusive unless a reported count is "
+            "below the known reviewed subtotal. Unresolved symbols in scope make exact comparisons "
+            "inconclusive unless a reported count is already below that subtotal. "
             "Omitted rows are compared as zero. Neither mode validates the drawings or final package."
         )
         result["takeoff_reconciliation"] = reconciliation

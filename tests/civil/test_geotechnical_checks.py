@@ -173,6 +173,39 @@ class PrimaryConsolidationTests(unittest.TestCase):
         self.assertIn("primary consolidation alone", report["comparison_note"])
         self.assertEqual(report["status"], "partial")
 
+    def test_missing_limit_preserves_primary_settlement_without_comparison(self) -> None:
+        expected = calculate_primary_consolidation(sample_input())[
+            "primary_consolidation_settlement_mm"
+        ]
+        data = sample_input()
+        del data["settlement_limit_mm"]
+        del data["settlement_limit_evidence"]
+        provenance = data["numeric_provenance"]
+        assert isinstance(provenance, dict)
+        del provenance["settlement_limit_mm"]
+
+        report = calculate_primary_consolidation(data)
+        self.assertEqual(report["primary_consolidation_settlement_mm"], expected)
+        self.assertIsNone(report["settlement_limit_mm"])
+        self.assertEqual(report["primary_component_vs_total_limit"], "not_assessed_missing_inputs")
+        self.assertEqual(report["missing_inputs"], [
+            {"path": "settlement_limit_evidence", "state": "omitted",
+             "required_for": "primary_component_vs_total_limit"},
+            {"path": "settlement_limit_mm", "state": "omitted",
+             "required_for": "primary_component_vs_total_limit"},
+        ])
+
+        data = sample_input()
+        del data["numeric_provenance"]
+        report = calculate_primary_consolidation(data)
+        self.assertEqual(report["primary_consolidation_settlement_mm"], expected)
+        self.assertEqual(report["primary_component_vs_total_limit"], "not_assessed_missing_inputs")
+        self.assertEqual(report["missing_inputs"], [{
+            "path": "numeric_provenance.settlement_limit_mm",
+            "state": "omitted",
+            "required_for": "primary_component_vs_total_limit",
+        }])
+
     def test_invalid_or_incomplete_inputs_are_rejected(self) -> None:
         data = sample_input()
         layer = data["layers"][0]

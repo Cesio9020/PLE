@@ -49,6 +49,81 @@ LOCATION_HEADER = "sheet,type_mark,grid_bay,condition,count\n"
 
 
 class DeviceObservationTests(unittest.TestCase):
+    def test_missing_count_keeps_known_subtotals_and_scoped_reconciliation(self):
+        data = example()
+        del data["observations"][1]["count"]
+        data["observations"].pop()
+        data["takeoff_reconciliation"] = {
+            "archive_path": "out.zip",
+            "checks": [{"type_mark": "R1", "mode": "minimum"}],
+            "location_checks": [{"type_mark": "R1", "sheet": "E-1", "mode": "exact"},
+                                {"type_mark": "R1", "sheet": "E-2", "mode": "exact"}],
+        }
+        source = takeoff_zip("R1,duplex,5\n", LOCATION_HEADER + "E-1,R1,A1,DRY-STUD,5\n")
+        report = aggregate_device_observations(data, source)
+        self.assertIn("observations[1].count", report["missing_inputs"])
+        self.assertIsNone(report["takeoff_rows"][0]["quantity"])
+        self.assertEqual(report["takeoff_rows"][0]["known_quantity"], 2)
+        self.assertIsNone(report["location_rows"][0]["count"])
+        self.assertEqual(report["location_rows"][0]["known_count"], 2)
+        self.assertIsNone(report["condition_totals"][0]["count"])
+        rec = report["takeoff_reconciliation"]
+        self.assertEqual(rec["checks"][0]["comparison"], "inconclusive_missing_inputs")
+        self.assertEqual(rec["checks"][0]["known_reviewed_count"], 2)
+        self.assertEqual([x["comparison"] for x in rec["location_checks"]],
+                         ["inconclusive_missing_inputs", "matches_reviewed_count"])
+        self.assertEqual(rec["inconclusive_count"], 2)
+        source = takeoff_zip("R1,duplex,1\n", LOCATION_HEADER + "E-1,R1,A1,DRY-STUD,1\n")
+        rec = aggregate_device_observations(data, source)["takeoff_reconciliation"]
+        self.assertEqual(rec["checks"][0]["comparison"], "below_reviewed_minimum")
+        self.assertEqual(rec["location_checks"][0]["comparison"], "differs_from_reviewed_count")
+        data["observations"][1]["count"] = 3
+        self.assertEqual(aggregate_device_observations(data, source)["takeoff_rows"][0]["quantity"], 5)
+        data["observations"][1]["count"] = -1
+        with self.assertRaises(InputError):
+            aggregate_device_observations(data, source)
+
+    def test_unresolved_unknown_count_does_not_hide_minimum_or_claim_exact(self):
+        data = example()
+        data["observations"][-1]["count"] = None
+        data["takeoff_reconciliation"] = {
+            "archive_path": "out.zip", "checks": [{"type_mark": "R1", "mode": "minimum"}],
+            "location_checks": [{"type_mark": "R1", "sheet": "E-1", "mode": "exact"},
+                                {"type_mark": "R1", "sheet": "E-2", "mode": "exact"}],
+        }
+        source = takeoff_zip("R1,duplex,5\n", LOCATION_HEADER + "E-1,R1,A1,DRY-STUD,5\n")
+        report = aggregate_device_observations(data, source)
+        self.assertIsNone(report["unresolved_symbols"][0]["count"])
+        rec = report["takeoff_reconciliation"]
+        self.assertEqual(rec["checks"][0]["comparison"], "at_least_reviewed_count")
+        self.assertIsNone(rec["checks"][0]["unresolved_count_in_scope"])
+        self.assertEqual([x["comparison"] for x in rec["location_checks"]],
+                         ["inconclusive_missing_inputs", "matches_reviewed_count"])
+
+    def test_missing_count_only_affects_relevant_mark_and_condition(self):
+        data = example()
+        data["observations"].pop()
+        data["observations"][0]["count"] = None
+        data["observations"].append({
+            "id": "f", "sheet": "E-2", "grid_bay": "B1", "type_mark": "R2",
+            "condition": "DAMP", "count": 4, "disposition": "counted", "evidence": "plan",
+        })
+        data["observations"][2]["count"] = None
+        data["takeoff_reconciliation"] = {
+            "archive_path": "out.zip", "checks": [{"type_mark": "R2", "mode": "exact"}],
+            "location_checks": [{"type_mark": "R1", "condition": "DRY-STUD", "mode": "minimum"},
+                                {"type_mark": "R2", "condition": "DAMP", "mode": "exact"}],
+        }
+        source = takeoff_zip("R2,quad,4\n", LOCATION_HEADER + "E-2,R2,B1,DAMP,4\n")
+        report = aggregate_device_observations(data, source)
+        self.assertEqual(report["takeoff_rows"][1]["quantity"], 4)
+        self.assertEqual(report["condition_totals"][1]["count"], 4)
+        self.assertIn("observations[2].count", report["missing_inputs"])
+        rec = report["takeoff_reconciliation"]
+        self.assertEqual(rec["checks"][0]["comparison"], "matches_reviewed_count")
+        self.assertEqual([row["comparison"] for row in rec["location_checks"]],
+                         ["below_reviewed_minimum", "matches_reviewed_count"])
+
     def test_aggregate_zero_marks_exclusions_and_unknown_symbols(self):
         result = aggregate_device_observations(example())
         self.assertEqual([row["quantity"] for row in result["takeoff_rows"]], [5, 0])
@@ -86,16 +161,47 @@ class DeviceObservationTests(unittest.TestCase):
         source = takeoff_zip("R1,duplex,4\n")
         result = aggregate_device_observations(data, source)["takeoff_reconciliation"]
         self.assertEqual([x["comparison"] for x in result["checks"]],
-                         ["below_reviewed_minimum", "matches_reviewed_count"])
+                         ["below_reviewed_minimum", "inconclusive_unresolved_symbols"])
         self.assertEqual(result["checks"][0]["reviewed_count"], 5)
         self.assertEqual(result["checks"][1]["reported_count"], 0)
         source = takeoff_zip("R1,duplex,6\nR2,quad,1\n")
         result = aggregate_device_observations(data, source)["takeoff_reconciliation"]
         self.assertEqual([x["comparison"] for x in result["checks"]],
-                         ["at_least_reviewed_count", "differs_from_reviewed_count"])
+                         ["at_least_reviewed_count", "inconclusive_unresolved_symbols"])
         data["takeoff_reconciliation"]["checks"][0]["mode"] = "exact"
         result = aggregate_device_observations(data, source)["takeoff_reconciliation"]
+        self.assertEqual(result["checks"][0]["comparison"], "inconclusive_unresolved_symbols")
+        data["observations"].pop()
+        result = aggregate_device_observations(data, source)["takeoff_reconciliation"]
+        self.assertEqual([x["comparison"] for x in result["checks"]],
+                         ["differs_from_reviewed_count", "differs_from_reviewed_count"])
+
+    def test_exact_checks_account_for_unresolved_symbols_in_scope(self):
+        data = example()
+        data["takeoff_reconciliation"] = {
+            "archive_path": "output/submission.zip",
+            "checks": [{"type_mark": "R1", "mode": "exact"}],
+            "location_checks": [
+                {"type_mark": "R1", "sheet": "E-1", "mode": "exact"},
+                {"type_mark": "R1", "sheet": "E-2", "mode": "exact"},
+                {"type_mark": "R1", "condition": "DRY-STUD", "mode": "exact"},
+            ],
+        }
+        source = takeoff_zip("R1,duplex,5\n", LOCATION_HEADER + "E-1,R1,A1,DRY-STUD,5\n")
+        result = aggregate_device_observations(data, source)["takeoff_reconciliation"]
+        self.assertEqual(result["checks"][0]["comparison"], "inconclusive_unresolved_symbols")
+        self.assertEqual([row["comparison"] for row in result["location_checks"]], [
+            "inconclusive_unresolved_symbols", "matches_reviewed_count", "inconclusive_unresolved_symbols",
+        ])
+        self.assertEqual([row["unresolved_count_in_scope"] for row in result["location_checks"]], [1, 0, 1])
+        self.assertEqual(result["issue_count"], 0)
+        self.assertEqual(result["inconclusive_count"], 3)
+        source = takeoff_zip("R1,duplex,4\n", LOCATION_HEADER + "E-1,R1,A1,DRY-STUD,4\n")
+        result = aggregate_device_observations(data, source)["takeoff_reconciliation"]
         self.assertEqual(result["checks"][0]["comparison"], "differs_from_reviewed_count")
+        self.assertEqual(result["location_checks"][0]["comparison"], "differs_from_reviewed_count")
+        self.assertEqual(result["issue_count"], 3)
+        self.assertEqual(result["inconclusive_count"], 0)
 
     def test_reconciliation_rejects_ambiguous_or_malformed_takeoff(self):
         data = example()
@@ -134,17 +240,17 @@ class DeviceObservationTests(unittest.TestCase):
         result = aggregate_device_observations(data, source)["takeoff_reconciliation"]
         rows = result["location_checks"]
         self.assertEqual([row["comparison"] for row in rows], [
-            "at_least_reviewed_count", "differs_from_reviewed_count",
-            "at_least_reviewed_count", "matches_reviewed_count",
+            "at_least_reviewed_count", "inconclusive_unresolved_symbols",
+            "at_least_reviewed_count", "inconclusive_unresolved_symbols",
         ])
         self.assertTrue(rows[3]["row_present"])
-        self.assertEqual(result["issue_count"], 1)
+        self.assertEqual(result["issue_count"], 0)
         data["takeoff_reconciliation"]["location_checks"][0]["sheet"] = "E-1.png"
         data["observations"][0]["sheet"] = "E-1.png"
         result = aggregate_device_observations(data, source)["takeoff_reconciliation"]
         self.assertEqual(result["location_checks"][0]["comparison"], "below_reviewed_minimum")
         self.assertFalse(result["location_checks"][0]["row_present"])
-        self.assertEqual(result["issue_count"], 2)
+        self.assertEqual(result["issue_count"], 1)
 
     def test_location_reconciliation_rejects_bad_rows_and_checks(self):
         data = example()

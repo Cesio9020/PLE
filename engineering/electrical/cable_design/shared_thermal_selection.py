@@ -10,10 +10,9 @@ from typing import Any
 from engineering.common.validation import InputError, check_keys, mapping, number, sequence, text
 from engineering.electrical.cable_design.ampacity_floor import check_ampacity_floor
 from engineering.electrical.cable_design.cable_constraints import check_common_cable_constraints
-from engineering.electrical.cable_design.cable_cost import calculate_cable_cost
 from engineering.electrical.cable_design.cable_project import check_cable_project
 from engineering.electrical.cable_design.grounding_baseline import check_grounding_baseline
-from engineering.electrical.cable_design.project_selection import _cost_lines, _MAX_COMBINATIONS
+from engineering.electrical.cable_design.project_selection import _complete_cost_ledger, _cost_lines, _MAX_COMBINATIONS
 from engineering.electrical.cable_design.raceway_circuit import _temperature
 from engineering.electrical.cable_design.thermal_installations import _integer, check_cable_tray, check_duct_bank
 from engineering.electrical.cable_design.voltage_drop import check_voltage_drop_circuit
@@ -51,7 +50,9 @@ def optimize_shared_thermal_project(data: object) -> dict[str, Any]:
     }
     fixed = _cost_lines(data["fixed_cost_lines"], "fixed")
     if fixed:
-        calculate_cable_cost({**cost_base, "lines": fixed})
+        _complete_cost_ledger({**cost_base, "lines": fixed})
+
+    missing_inputs: list[str] = []
 
     def groups(raw_groups: object, label: str, member_key: str) -> dict[str, dict[str, Any]]:
         items = sequence(raw_groups, label)
@@ -68,6 +69,9 @@ def optimize_shared_thermal_project(data: object) -> dict[str, Any]:
             config = dict(mapping(group["config"], f"{item_label}.config"))
             if _temperature(config.get("conductor_rating_c"), f"{item_label}.config.conductor_rating_c") != rating:
                 raise InputError(f"{item_label} must use the common conductor rating")
+            if config.get("thermal_inventory_complete", True) is not True:
+                raise InputError(f"{item_label}.config.thermal_inventory_complete must be true for selection")
+            config["thermal_inventory_complete"] = True
             members = sequence(config.get(member_key), f"{item_label}.config.{member_key}")
             normalized_members = []
             if member_key == "circuits":
@@ -84,9 +88,10 @@ def optimize_shared_thermal_project(data: object) -> dict[str, Any]:
                 normalized_members.append(dict(member))
             config[member_key] = normalized_members
             if member_key == "ducts":
-                check_duct_bank(config, _allow_empty=True)
+                report = check_duct_bank(config, _allow_empty=True)
             else:
-                check_cable_tray(config, _allow_empty=True)
+                report = check_cable_tray(config, _allow_empty=True)
+            missing_inputs.extend(f"{item_label}.config.{key}" for key in report["missing_inputs"])
             result[ident] = config
         return result
 
@@ -133,10 +138,13 @@ def optimize_shared_thermal_project(data: object) -> dict[str, Any]:
             basis = mapping(circuit["protection_basis"], f"{label}.protection_basis")
             basis_fields = {"device_rating_a", "device_floor_applies", "device_evidence", "applicability_evidence"}
             check_keys(basis, basis_fields, basis_fields, f"{label}.protection_basis")
-            check_ampacity_floor({
+            floor_input_review = check_ampacity_floor({
                 **dict(basis), "circuit": ident, "design_current_a": parsed["design"],
                 "corrected_ampacity_a": 0, "load_evidence": parsed["evidence"],
             })
+            if floor_input_review["missing_inputs"]:
+                raise InputError(f"{label}.protection_basis inputs are incomplete: "
+                                 + ", ".join(floor_input_review["missing_inputs"]))
             parsed["protection_basis"] = dict(basis)
         raw_options = sequence(circuit["options"], f"{label}.options")
         if not raw_options or len(raw_options) > 1000:
@@ -202,6 +210,9 @@ def optimize_shared_thermal_project(data: object) -> dict[str, Any]:
                     "phases": circuit["phases"], "system_voltage_v": circuit["voltage_v"],
                     "segments": option["voltage_segments"], "cases": circuit["voltage_drop_cases"],
                 })
+                if voltage_review["missing_inputs"]:
+                    raise InputError(f"{ol}: voltage-drop inputs are incomplete: "
+                                     + ", ".join(voltage_review["missing_inputs"]))
                 voltage_route = tuple(
                     (segment["id"], segment["one_way_length_ft"])
                     for segment in voltage_review["inputs"]["segments"]
@@ -218,6 +229,9 @@ def optimize_shared_thermal_project(data: object) -> dict[str, Any]:
             egc_failure = False
             if "common_constraints" in option:
                 common_review = check_common_cable_constraints(option["common_constraints"])
+                if common_review["missing_inputs"]:
+                    raise InputError(f"{ol}.common_constraints inputs are incomplete: "
+                                     + ", ".join(common_review["missing_inputs"]))
                 common_inputs = common_review["inputs"]
                 if common_review["circuit"] != ident or common_inputs["sets"] != sets or common_inputs["phase_area_cmil"] != area:
                     raise InputError(f"{ol}.common_constraints circuit, sets and phase area must match the option")
@@ -240,6 +254,7 @@ def optimize_shared_thermal_project(data: object) -> dict[str, Any]:
             bank_assignments = []
             seen_banks = set()
             geometry_failure = False
+            geometry_inconclusive = False
             for ai, raw in enumerate(sequence(option["duct_assignments"], f"{ol}.duct_assignments")):
                 al = f"{ol}.duct_assignments[{ai}]"
                 assignment = mapping(raw, al)
@@ -253,10 +268,13 @@ def optimize_shared_thermal_project(data: object) -> dict[str, Any]:
                 available = {text(mapping(d, al).get("id"), al) for d in sequence(banks[bank_id]["ducts"], al)}
                 if len(ids) != sets or len(set(ids)) != sets or not set(ids) <= available:
                     raise InputError(f"{al}.duct_ids must identify one distinct existing duct per set")
-                if any(
+                doesnt_fit = any(
                     insulated >= number(duct["inside_diameter_m"], f"{al}.inside_diameter_m")
                     for duct in banks[bank_id]["ducts"] if duct["id"] in ids
-                ):
+                )
+                if banks[bank_id].get("evidence") is None:
+                    geometry_inconclusive = True
+                elif doesnt_fit:
                     geometry_failure = True
                 bank_assignments.append({
                     "bank_id": bank_id, "duct_ids": ids,
@@ -287,7 +305,7 @@ def optimize_shared_thermal_project(data: object) -> dict[str, Any]:
             lines = _cost_lines(option["cost_lines"], f"c{ci}o{oi}")
             if not lines or not any(line.get("category") == "conductor" for line in lines):
                 raise InputError(f"{ol}.cost_lines must include conductor footage")
-            ledger = calculate_cable_cost({**cost_base, "lines": lines})
+            ledger = _complete_cost_ledger({**cost_base, "lines": lines})
             if Decimal(ledger["conductor_length_ft"]) <= 0:
                 raise InputError(f"{ol}.cost_lines must include positive conductor footage")
             options.append({
@@ -298,7 +316,7 @@ def optimize_shared_thermal_project(data: object) -> dict[str, Any]:
                 "common_failure": common_failure,
                 "egc_failure": egc_failure, "baseline_audit": baseline_audit,
                 "review": {"comparison": comparison, "evidence": review_evidence},
-                "geometry_failure": geometry_failure,
+                "geometry_failure": geometry_failure, "geometry_inconclusive": geometry_inconclusive,
                 "banks": bank_assignments, "trays": tray_assignments, "cost_lines": lines,
             })
         parsed["options"] = options
@@ -391,7 +409,8 @@ def optimize_shared_thermal_project(data: object) -> dict[str, Any]:
     project_review(tuple(c["options"][0] for c in circuits))
     eligible = [
         [option for option in c["options"] if option["review"]["comparison"] == "pass"
-         and not option["geometry_failure"] and not option["common_failure"]]
+         and not option["geometry_failure"] and not option["geometry_inconclusive"]
+         and not option["common_failure"]]
         for c in circuits
     ]
     combinations = 0 if any(not opts for opts in eligible) else 1
@@ -407,7 +426,7 @@ def optimize_shared_thermal_project(data: object) -> dict[str, Any]:
         raise InputError("baseline audit exceeds 100000 candidate evaluations; narrow the candidate set")
     best: dict[str, Any] | None = None
     best_cost: Decimal | None = None
-    passing = conflicts = baseline_inconclusive = baseline_failed = 0
+    passing = conflicts = baseline_inconclusive = baseline_failed = thermal_inconclusive = 0
     for choice in product(*eligible):
         project = project_review(choice)
         if project["size_standardization_comparison"] != "pass" or any(
@@ -461,13 +480,13 @@ def optimize_shared_thermal_project(data: object) -> dict[str, Any]:
         tray_reports = []
         for tray_id, config in tray_configs.items():
             tray_reports.append({"id": tray_id, "report": check_cable_tray(config, _allow_empty=True)})
-        if any(d["comparison"] != "pass" for bank in bank_reports for d in bank["report"]["ducts"]):
+        thermal_checks = [d["comparison"] for bank in bank_reports for d in bank["report"]["ducts"]]
+        thermal_checks.extend(tray["report"]["fill_comparison"] for tray in tray_reports)
+        thermal_checks.extend(c["comparison"] for tray in tray_reports for c in tray["report"]["circuits"])
+        if "fail" in thermal_checks:
             continue
-        if any(
-            tray["report"]["fill_comparison"] != "pass"
-            or any(c["comparison"] != "pass" for c in tray["report"]["circuits"])
-            for tray in tray_reports
-        ):
+        if any(check != "pass" for check in thermal_checks):
+            thermal_inconclusive += 1
             continue
         baseline_reports = []
         baseline_status = "pass"
@@ -547,7 +566,7 @@ def optimize_shared_thermal_project(data: object) -> dict[str, Any]:
             floor_reports.append(floor)
         if any(floor["ampacity_comparison"] != "pass" for floor in floor_reports):
             continue
-        ledger = calculate_cable_cost({
+        ledger = _complete_cost_ledger({
             **cost_base, "lines": fixed + [line for option in choice for line in option["cost_lines"]],
         })
         total = Decimal(ledger["listed_installed_usd"])
@@ -568,8 +587,10 @@ def optimize_shared_thermal_project(data: object) -> dict[str, Any]:
                 "grounding_baseline_reviews": baseline_reports,
                 "project_review": project, "cost_ledger": ledger,
             }
-    unresolved = baseline_inconclusive > 0 or any(
-        option["review"]["comparison"] == "inconclusive" and not option["geometry_failure"] and not option["common_failure"]
+    unresolved = baseline_inconclusive > 0 or thermal_inconclusive > 0 or any(
+        (option["review"]["comparison"] == "inconclusive" or option["geometry_inconclusive"])
+        and option["review"]["comparison"] != "fail" and not option["geometry_failure"]
+        and not option["common_failure"]
         for c in circuits for option in c["options"]
     )
     if best is not None:
@@ -578,10 +599,12 @@ def optimize_shared_thermal_project(data: object) -> dict[str, Any]:
         outcome = "inconclusive" if unresolved else "no_combination_passes_implemented_checks"
     return {
         "status": "partial", "search_outcome": outcome, "evidence": evidence, "inputs": dict(data),
+        "missing_inputs": missing_inputs,
         "option_reviews": [
             {"circuit": c["id"], "options": [
                 {"id": option["id"], "independent_review": option["review"],
-                 "individual_duct_fit_comparison": "fail" if option["geometry_failure"] else "pass",
+                 "individual_duct_fit_comparison": ("fail" if option["geometry_failure"] else
+                                                    "inconclusive" if option["geometry_inconclusive"] else "pass"),
                  "common_constraints_comparison": (
                      "not_calculated" if option["common_review"] is None else
                      "fail" if option["common_failure"] or option["egc_failure"] else "pass"
@@ -597,6 +620,7 @@ def optimize_shared_thermal_project(data: object) -> dict[str, Any]:
         ],
         "baseline_failed_combinations": baseline_failed,
         "baseline_inconclusive_combinations": baseline_inconclusive,
+        "thermal_inconclusive_combinations": thermal_inconclusive,
         "passing_combinations": passing, "inconclusive_options_excluded": unresolved,
         "lowest_cost_passing_combination": best,
         "limitations": (

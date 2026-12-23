@@ -95,6 +95,64 @@ class CfdReviewTests(unittest.TestCase):
         data["rules"][2]["key"] = "application"
         self.assertEqual(review_cfd_configuration(data, DICT)["rules"][2]["comparison"], "not_numeric")
 
+    def test_log_missing_inputs_preserve_independent_results(self):
+        data = log_request()
+        del data["diameter_m"]
+        report = analyze_cfd_log(data, LOG)
+        self.assertEqual(report["missing_inputs"], ["diameter_m"])
+        self.assertEqual(report["residuals"][0]["sample_count"], 2)
+        self.assertIsNone(report["expected_period_s"])
+        self.assertAlmostEqual(report["observed"]["frequency_hz"], 1 / 1.1)
+        self.assertIsNone(report["observed"]["period_difference_percent"])
+        data["diameter_m"] = 4
+        data["window_start"] = None
+        data["frequency_coefficient"] = None
+        report = analyze_cfd_log(data, LOG)
+        self.assertEqual(report["missing_inputs"], ["window_start", "frequency_coefficient"])
+        self.assertEqual(report["last_clock_time_s"], 10)
+        self.assertEqual(report["residuals"][0]["status"], "not_evaluated_missing_inputs")
+        self.assertIsNone(report["residuals"][0]["sample_count"])
+        data["window_start"] = 1
+        data["frequency_coefficient"] = 2
+        data["observed_period_s"] = None
+        report = analyze_cfd_log(data, LOG)
+        self.assertEqual(report["missing_inputs"], ["observed_period_s"])
+        self.assertEqual(report["expected_period_s"], 1)
+        self.assertIsNone(report["observed"]["frequency_hz"])
+        data["observed_period_s"] = 1.1
+        self.assertEqual(analyze_cfd_log(data, LOG)["missing_inputs"], [])
+        data["diameter_m"] = -1
+        with self.assertRaises(InputError):
+            analyze_cfd_log(data, LOG)
+        data["diameter_m"] = None
+        with self.assertRaisesRegex(InputError, "invalid or unlocated residual"):
+            analyze_cfd_log(data, LOG + b"Time = 3\nGAMG: Solving for p, Initial residual = nan, Final residual = 0.1\n")
+
+    def test_incomplete_configuration_rules_do_not_block_other_rules(self):
+        data = config_request()
+        del data["rules"][0]["expected"]
+        data["rules"][1]["operator"] = None
+        report = review_cfd_configuration(data, DICT)
+        self.assertEqual(report["missing_inputs"], ["rules[0].expected", "rules[1].operator"])
+        self.assertEqual(report["rules"][0]["actual"], "fireFoam")
+        self.assertEqual(report["rules"][0]["comparison"], "not_evaluated_missing_inputs")
+        self.assertEqual(report["rules"][1]["comparison"], "not_evaluated_missing_inputs")
+        self.assertEqual(report["rules"][2]["comparison"], "differs")
+        self.assertEqual(report["rules"][3]["comparison"], "missing")
+        data["rules"][0]["expected"] = "fireFoam"
+        data["rules"][1]["operator"] = "equals"
+        report = review_cfd_configuration(data, DICT)
+        self.assertEqual(report["missing_inputs"], [])
+        self.assertEqual(report["rules"][0]["comparison"], "matches")
+        data["rules"][1]["operator"] = None
+        data["rules"][1]["expected"] = []
+        with self.assertRaises(InputError):
+            review_cfd_configuration(data, DICT)
+        data["rules"][1]["expected"] = "yes"
+        data["rules"][1]["operator"] = "unsupported"
+        with self.assertRaises(InputError):
+            review_cfd_configuration(data, DICT)
+
     def test_mesh_treatment_identity_and_window(self):
         data = mesh_request()
         result = review_cfd_mesh(data)
@@ -134,6 +192,39 @@ class CfdReviewTests(unittest.TestCase):
         self.assertEqual(review_cfd_mesh(data)["refinement"]["representative_scale_review"],
                          "no_scale_difference_reported")
         data["refinement"]["additional_levels"] = True
+        with self.assertRaises(InputError):
+            review_cfd_mesh(data)
+
+    def test_missing_band_and_tke_inputs_preserve_independent_results(self):
+        data = mesh_request()
+        data["refinement"] = {"background_cell_m": 0.5, "additional_levels": 1,
+                              "linear_factor_per_level": 2, "source": "mesh study"}
+        data["ambient_scenarios"] = [{"id": "warm", "temperature_k": 300, "density_kg_m3": 1.2,
+                                      "source": "synthetic"}]
+        del data["index_min"]
+        data["resolved_tke"]["fraction"] = None
+        result = review_cfd_mesh(data)
+        self.assertEqual(result["missing_inputs"], ["index_min", "resolved_tke.fraction"])
+        self.assertGreater(result["resolution_index"], 0)
+        self.assertIsNone(result["index_within_supplied_band"])
+        self.assertIsNone(result["refinement"]["local_index_within_supplied_band"])
+        self.assertIsNone(result["ambient_scenarios"][0]["index_within_supplied_band"])
+        self.assertIsNone(result["resolved_tke"]["fraction_meets_limit"])
+        self.assertTrue(result["resolved_tke"]["window_meets_limit"])
+        data["index_min"] = 5
+        data["resolved_tke"]["fraction"] = 0.84
+        del data["resolved_tke"]["minimum_periods"]
+        result = review_cfd_mesh(data)
+        self.assertTrue(result["index_within_supplied_band"])
+        self.assertTrue(result["resolved_tke"]["fraction_meets_limit"])
+        self.assertIsNone(result["resolved_tke"]["window_meets_limit"])
+        data["resolved_tke"]["minimum_periods"] = 10
+        self.assertEqual(review_cfd_mesh(data)["missing_inputs"], [])
+        data["index_max"] = 4
+        with self.assertRaises(InputError):
+            review_cfd_mesh(data)
+        data["index_max"] = None
+        data["resolved_tke"]["minimum_fraction"] = 1.2
         with self.assertRaises(InputError):
             review_cfd_mesh(data)
 
@@ -184,6 +275,49 @@ class CfdReviewTests(unittest.TestCase):
         with self.assertRaises(InputError):
             estimate_cfd_runtime(data)
 
+    def test_runtime_missing_inputs_do_not_hide_known_checks(self):
+        data = runtime_request()
+        data["conditions"][1]["status"] = "met"
+        del data["case_count"]
+        data["time_step"]["observed"] = None
+        report = estimate_cfd_runtime(data)
+        self.assertEqual(report["missing_inputs"], ["case_count", "time_step.observed"])
+        self.assertEqual(report["projected_case_wall_s"], 13500)
+        self.assertIsNone(report["projected_matrix_wall_s"])
+        self.assertIsNone(report["time_step"]["within_limit"])
+        self.assertTrue(report["courant"]["within_limit"])
+        self.assertEqual(report["basis_status"], "unknown")
+        data["courant"]["observed"] = 0.91
+        self.assertEqual(estimate_cfd_runtime(data)["basis_status"], "not_met")
+        data["courant"]["observed"] = 0.89
+        data["time_step"]["observed"] = 0.003
+        data["case_count"] = 4
+        report = estimate_cfd_runtime(data)
+        self.assertEqual(report["missing_inputs"], [])
+        self.assertEqual(report["projected_matrix_wall_s"], 54000)
+        self.assertEqual(report["basis_status"], "met_by_caller")
+        data["benchmark_simulated_s"] = None
+        report = estimate_cfd_runtime(data)
+        self.assertIsNone(report["projected_case_wall_s"])
+        self.assertIsNone(report["projected_matrix_wall_s"])
+        self.assertTrue(report["time_step"]["within_limit"])
+        data["time_step"]["limit"] = -1
+        with self.assertRaises(InputError):
+            estimate_cfd_runtime(data)
+        data["time_step"]["limit"] = 0.01
+        data["benchmark_simulated_s"] = 40
+        for field in ("benchmark_wall_s", "target_simulated_s"):
+            original = data.pop(field)
+            report = estimate_cfd_runtime(data)
+            self.assertIn(field, report["missing_inputs"])
+            self.assertIsNone(report["projected_case_wall_s"])
+            data[field] = original
+        data["time_step"]["observed"] = 0
+        self.assertTrue(estimate_cfd_runtime(data)["time_step"]["within_limit"])
+        data["case_count"] = 0
+        with self.assertRaises(InputError):
+            estimate_cfd_runtime(data)
+
     def test_dispatch_and_protect_sources(self):
         class FakeSession:
             workdir = "/work"
@@ -217,6 +351,44 @@ class CfdReviewTests(unittest.TestCase):
                              {"input_path": "config.yaml", "output_path": "./controlDict"}))
         self.assertIn("output_path must differ", message)
         self.assertNotIn("./controlDict", session.writes)
+        partial = mesh_request()
+        partial["index_max"] = None
+        partial["resolved_tke"]["averaging_periods"] = None
+        session.files["partial_mesh.yaml"] = yaml.safe_dump(partial).encode()
+        asyncio.run(agent.run_tool("review_cfd_mesh",
+                    {"input_path": "partial_mesh.yaml", "output_path": "partial_mesh.json"}))
+        report = json.loads(session.writes["partial_mesh.json"])
+        self.assertIsNone(report["index_within_supplied_band"])
+        self.assertTrue(report["resolved_tke"]["fraction_meets_limit"])
+        self.assertIsNone(report["resolved_tke"]["window_meets_limit"])
+        runtime = runtime_request()
+        del runtime["case_count"]
+        runtime["courant"]["limit"] = None
+        session.files["partial_runtime.yaml"] = yaml.safe_dump(runtime).encode()
+        asyncio.run(agent.run_tool("estimate_cfd_runtime",
+                    {"input_path": "partial_runtime.yaml", "output_path": "partial_runtime.json"}))
+        report = json.loads(session.writes["partial_runtime.json"])
+        self.assertEqual(report["projected_case_wall_s"], 13500)
+        self.assertIsNone(report["projected_matrix_wall_s"])
+        self.assertIsNone(report["courant"]["within_limit"])
+        partial_log = log_request()
+        partial_log["diameter_m"] = None
+        session.files["partial_log.yaml"] = yaml.safe_dump(partial_log).encode()
+        asyncio.run(agent.run_tool("analyze_cfd_log",
+                    {"input_path": "partial_log.yaml", "output_path": "partial_log.json"}))
+        report = json.loads(session.writes["partial_log.json"])
+        self.assertEqual(report["missing_inputs"], ["diameter_m"])
+        self.assertEqual(report["residuals"][0]["sample_count"], 2)
+        self.assertIsNone(report["expected_period_s"])
+        partial_config = config_request()
+        partial_config["rules"][0]["expected"] = None
+        session.files["partial_config.yaml"] = yaml.safe_dump(partial_config).encode()
+        asyncio.run(agent.run_tool("review_cfd_configuration",
+                    {"input_path": "partial_config.yaml", "output_path": "partial_config.json"}))
+        report = json.loads(session.writes["partial_config.json"])
+        self.assertEqual(report["rules"][0]["comparison"], "not_evaluated_missing_inputs")
+        self.assertEqual(report["rules"][0]["actual"], "fireFoam")
+        self.assertEqual(report["rules"][1]["comparison"], "differs")
 
 
 if __name__ == "__main__":

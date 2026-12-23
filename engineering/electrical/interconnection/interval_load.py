@@ -47,12 +47,21 @@ def check_interval_load(data: object, csv_text: str) -> dict[str, Any]:
         "window_end_inclusive", "capacity_kw", "capacity_evidence",
         "exclusions", "exclusions_confirmed", "exclusions_review_evidence",
     }
-    check_keys(data, keys, keys, "input")
+    optional = {"capacity_kw", "capacity_evidence", "source_evidence", "criteria_evidence",
+                "exclusions_confirmed", "exclusions_review_evidence"}
+    check_keys(data, keys - optional, keys, "input")
     csv_path = text(data["csv_path"], "csv_path")
-    source = text(data["source_evidence"], "source_evidence")
-    criteria = text(data["criteria_evidence"], "criteria_evidence")
-    capacity_evidence = text(data["capacity_evidence"], "capacity_evidence")
-    review_evidence = text(data["exclusions_review_evidence"], "exclusions_review_evidence")
+    source = (text(data["source_evidence"], "source_evidence")
+              if data.get("source_evidence") is not None else None)
+    criteria = (text(data["criteria_evidence"], "criteria_evidence")
+                if data.get("criteria_evidence") is not None else None)
+    missing_inputs = [key for key in ("capacity_kw", "capacity_evidence", "source_evidence",
+                                      "criteria_evidence", "exclusions_confirmed",
+                                      "exclusions_review_evidence") if data.get(key) is None]
+    capacity_evidence = (text(data["capacity_evidence"], "capacity_evidence")
+                         if data.get("capacity_evidence") is not None else None)
+    review_evidence = (text(data["exclusions_review_evidence"], "exclusions_review_evidence")
+                       if data.get("exclusions_review_evidence") is not None else None)
     start = _timestamp(data["period_start"], "period_start")
     end = _timestamp(data["period_end_exclusive"], "period_end_exclusive")
     if start.time() != time.min or end.time() != time.min or end <= start:
@@ -69,10 +78,10 @@ def check_interval_load(data: object, csv_text: str) -> dict[str, Any]:
     if window_end <= window_start:
         raise InputError("window_end must be later than window_start on the same day")
     inclusive = data["window_end_inclusive"]
-    confirmed = data["exclusions_confirmed"]
-    if not isinstance(inclusive, bool) or not isinstance(confirmed, bool):
-        raise InputError("window_end_inclusive and exclusions_confirmed must be booleans")
-    capacity = number(data["capacity_kw"], "capacity_kw")
+    confirmed = data.get("exclusions_confirmed")
+    if not isinstance(inclusive, bool) or (confirmed is not None and not isinstance(confirmed, bool)):
+        raise InputError("window_end_inclusive must be a boolean and exclusions_confirmed must be a boolean or null")
+    capacity = number(data["capacity_kw"], "capacity_kw") if data.get("capacity_kw") is not None else None
 
     exclusions: list[tuple[datetime, datetime, str, str]] = []
     for index, raw in enumerate(sequence(data["exclusions"], "exclusions")):
@@ -129,14 +138,22 @@ def check_interval_load(data: object, csv_text: str) -> dict[str, Any]:
         ):
             candidates.append((readings[stamp], stamp))
     minimum = min(candidates) if candidates else None
+    exclusions_supported = confirmed is True and review_evidence is not None
+    minimum_complete = (not missing and exclusions_supported and minimum is not None
+                        and source is not None and criteria is not None)
     outcome = "inconclusive"
-    if not missing and confirmed and minimum is not None:
-        outcome = "pass" if capacity <= minimum[0] else "fail"
+    if not missing_inputs and exclusions_supported and minimum is not None:
+        if capacity is not None and capacity > minimum[0]:
+            outcome = "fail"
+        elif minimum_complete:
+            outcome = "pass"
     return {
         "status": "partial",
         "comparison": outcome,
+        "missing_inputs": missing_inputs,
         "minimum_load_kw": minimum[0] if minimum else None,
         "minimum_timestamp": minimum[1].isoformat() if minimum else None,
+        "minimum_complete": minimum_complete,
         "capacity_kw": capacity,
         "selected_interval_count": len(candidates),
         "expected_interval_count": expected_count,

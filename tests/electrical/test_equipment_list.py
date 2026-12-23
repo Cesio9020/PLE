@@ -95,6 +95,26 @@ class EquipmentListTests(unittest.TestCase):
         with self.assertRaisesRegex(InputError, "duplicates"):
             check_equipment_list(data, workbook_bytes())
 
+    def test_missing_confirmation_flags_do_not_hide_observed_rows(self):
+        data = config()
+        del data["current_edition_confirmed"]
+        data["catalog_complete"] = None
+        report = check_equipment_list(data, workbook_bytes())
+        self.assertEqual(report["missing_inputs"], ["catalog_complete", "current_edition_confirmed"])
+        self.assertEqual(report["components"][0]["model_comparison"], "inconclusive")
+        self.assertEqual(len(report["components"][0]["matching_rows"]), 1)
+        data["current_edition_confirmed"] = True
+        report = check_equipment_list(data, workbook_bytes())
+        self.assertEqual(report["components"][0]["model_comparison"], "model_found")
+        self.assertEqual(report["components"][1]["model_comparison"], "inconclusive")
+        data["catalog_complete"] = True
+        report = check_equipment_list(data, workbook_bytes())
+        self.assertEqual(report["missing_inputs"], [])
+        self.assertEqual(report["components"][1]["model_comparison"], "model_not_found")
+        data["catalog_complete"] = "unknown"
+        with self.assertRaises(InputError):
+            check_equipment_list(data, workbook_bytes())
+
     def test_harness_dispatch(self):
         class FakeSession:
             def __init__(self):
@@ -121,6 +141,16 @@ class EquipmentListTests(unittest.TestCase):
         self.assertIn("Checker status: partial", message)
         report = json.loads(session.writes["report.json"])
         self.assertEqual(report["components"][1]["model_comparison"], "model_not_found")
+        data = config()
+        data["current_edition_confirmed"] = None
+        session.files["config.yaml"] = yaml.safe_dump(data).encode()
+        message = asyncio.run(Agent(session).run_tool(
+            "check_equipment_list", {"input_path": "config.yaml", "output_path": "partial.json"},
+        ))
+        self.assertIn("Checker status: partial", message)
+        report = json.loads(session.writes["partial.json"])
+        self.assertEqual(report["missing_inputs"], ["current_edition_confirmed"])
+        self.assertEqual(report["components"][0]["model_comparison"], "inconclusive")
 
 
 if __name__ == "__main__":

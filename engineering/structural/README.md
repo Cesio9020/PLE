@@ -43,11 +43,13 @@ items:
     evidence: Synthetic specification reference
 ```
 
-Set `support_type` explicitly to `steel`, `concrete`, or `unknown`; it is not
-inferred from documents. Unknown reports both possible checklists. The `common`
-and `support_checklists` sections list item IDs and descriptions; omitted items
-are `missing`, while supplied items require nonempty `details` and `evidence`
-and are `supplied_unverified`. Do not fill missing entries with guesses. For an
+Set `support_type` to `steel`, `concrete`, or `unknown`; it is not inferred
+from documents. A missing or unknown type reports both possible checklists.
+The `common` and `support_checklists` sections list item IDs and descriptions:
+omitted items are `missing`, partially supplied items are `incomplete`, and
+items with both nonempty `details` and `evidence` are `supplied_unverified`.
+A missing or null `items` inventory produces `unknown_inventory` entries,
+distinct from an explicitly empty inventory. Do not fill missing entries with guesses. For an
 inapplicable item, supply the reason and supporting evidence rather than
 omitting it. Entries for either support type may be retained in the input, but
 only the selected branch is reported unless the support type is unknown.
@@ -62,8 +64,8 @@ failure modes, establish code compliance, or replace engineering review.
 `check_panel_connections` compares each supplied, signed ASD panel shear with
 the aggregate embed and base shear capacities, and checks panel overturning
 against gross self-weight and an optional tie-down pair. Invoke with
-`input_path` and `output_path`. The following geometry, locations, load and
-selection are **synthetic**, not Building A2 results:
+`input_path` and `output_path`. The following inputs are **synthetic** and
+are not design values:
 
 ```yaml
 panel_id: example-panel
@@ -75,14 +77,14 @@ geometry:
   evidence: synthetic geometry
 criteria:
   basis: ASD
-  embed_capacity_kip: 4.2
+  embed_capacity_kip: 4.0
   max_embed_spacing_ft: 8
   minimum_embeds: 2
-  base_capacity_kip_per_ft: 1.4
-  tie_down_capacity_kip: 88
+  base_capacity_kip_per_ft: 1.5
+  tie_down_capacity_kip: 80
   unit_weight_kip_per_ft3: 0.150
   dead_load_factor: 0.6
-  evidence: example values from Building A2 Rev 2 sections 5.2 and 5.8 and KRS-CN sections 2-4
+  evidence: synthetic criteria for illustrating the input schema
 embeds:
   locations_ft: [0, 8, 16]
   evidence: synthetic layout measured from one panel end
@@ -93,21 +95,21 @@ load_cases:
   - {id: example, basis: ASD, panel_shear_kip: 8, evidence: synthetic coincident case}
 ```
 
-For the A2 wind task, the source values shown above are from the issued
-`EOR-NDDC-A2-S01` structural design criteria Rev 2 sections 3 and 5 and the
-`KRS-CN` connection vendor data sections 2–4. They are **not defaults**:
-confirm the applicable documents and enter their values and references for
-each project. The tool does not read or authenticate those sources. A2 uses
-2021 IBC and ASCE 7-16 for this wind package; no AISC edition or steel bolt
-design is established by this screen. E1 is a cast-in weld plate with a
-field-welded angle, not a bolt connection.
+Confirm the applicable documents and enter their values and references for
+each project. The tool does not read or authenticate those sources.
+Omitted or null numeric criteria, evidence, embed locations, tie-down provision, or case shear
+are listed in `missing_inputs`. Independent checks still run; missing
+dependencies leave their comparisons `not_evaluated`. Explicitly stating
+that a tie-down pair is not provided is distinct from an unknown selection.
+Missing embed evidence withholds embed checks, while missing tie-down evidence
+withholds the as-supplied stability check but not the independent no-tie or
+hypothetical-pair comparisons. Numerical demands and capacities remain conditional.
 
 Enter heights relative to the panel foundation and actual positions measured
-from one panel end. Supply every applicable coincident case separately; A2
-panel shear is the signed sum of that panel's leg shears for the same case,
-already on the `0.6W` ASD basis. Do not mix independent case extrema or
-apply 0.6 again. Gross self-weight uses full panel length, thickness, top
-height and unit weight without deducting openings. The tie-down flag means an
+from one panel end. Supply every applicable coincident case separately and
+verify that the shear is on the selected ASD basis. Do not mix independent
+case extrema or apply a load factor twice. Gross self-weight uses full panel
+length, thickness, top height and unit weight without deducting openings. The tie-down flag means an
 appropriate pair is provided at both ends; a single assembly capacity is
 multiplied by panel length, not doubled. State whether selection is proposed
 or installed in its evidence.
@@ -142,7 +144,8 @@ locations list means an explicitly known zero embeds and is different from
 reactions separately for each expected case and applies the panel screen
 above. `create_panel_connection_review_workbook` uses the same inputs and
 produces a partial XLSX with panel details, case checks and the underlying
-spring reactions. Both use `input_path` and `output_path`. Example input is
+spring reactions; its Panels sheet lists missing inputs for each panel. Both
+use `input_path` and `output_path`. Example input is
 synthetic:
 
 ```yaml
@@ -190,9 +193,8 @@ omitted connection limit states.
 
 #### Optional weld-detail review
 
-The batch input may also include the following `weld_review` mapping. The
-requirements shown are from Building A2 KRS-CN sections 2.2 and 5, not
-universal defaults. Confirm the document and its applicability:
+The batch input may also include the following `weld_review` mapping. These
+requirements are synthetic, not defaults. Confirm the applicable source:
 
 ```yaml
 weld_review:
@@ -201,9 +203,9 @@ weld_review:
     size_in: 0.25
     electrode: E70XX
     visual_inspection_scope: all field welds
-    magnetic_particle_scope: E1 welds
-    magnetic_particle_fraction: 0.10
-    evidence: KRS-CN Connection Vendor Data sections 2.2 and 5
+    magnetic_particle_scope: selected welds
+    magnetic_particle_fraction: 0.20
+    evidence: synthetic requirements for illustrating the input schema
   proposed:
     weld_type: null
     size_in: null
@@ -247,7 +249,17 @@ combinations:
 ```
 
 Provide a demand for every listed anchor in every combination, including
-explicit zeros. Tension is a nonnegative per-anchor demand in lb; signed
+explicit zeros. Missing anchor demands, individual force components, or
+capacities are listed in `missing_inputs`; dependent comparisons are
+`not_evaluated` while independent comparisons continue. Missing is not zero.
+Missing anchor-capacity or individual-demand evidence likewise leaves the
+affected comparisons `not_evaluated`; numerical forces and utilization remain
+conditional on the supplied values and other anchors remain independently checked.
+Missing connection evidence withholds all comparisons; missing combination
+evidence withholds that combination's comparisons. A missing or null demand
+inventory is reported as null, distinct from an explicitly empty list, and
+every absent anchor demand is flagged.
+Tension is a nonnegative per-anchor demand in lb; signed
 orthogonal shear components are in lb. The resultant shear is
 `hypot(shear_x_lb, shear_y_lb)`. The tool compares each separate demand with
 the corresponding positive supplied capacity; equality passes. Combination
@@ -288,6 +300,12 @@ combinations:
 The resultant is divided equally among bolts; the tool does not verify that
 the loading is concentric, that bolts share load equally, or that capacity is
 appropriate. Basis labels must match but do not establish compatibility.
+Omitted or null bolt count, capacity, evidence, or shear components are flagged in
+`missing_inputs`. Independent complete combinations and available resultants
+are retained; dependent capacity comparisons remain `not_evaluated`.
+Missing connection or distribution evidence withholds all comparisons;
+missing combination evidence withholds that combination only.
+Numerical utilization is conditional and is not a capacity comparison without evidence.
 Bolt tension and interaction, eccentric moments, slip, bearing, tearout, block
 shear, plates, welds and supporting members are not checked. This is not a
 complete steel connection design. The applicable AISC edition and other
@@ -317,6 +335,16 @@ the centroidal moment from an equipment-level load or check load-path
 compatibility. Identical bolt shear stiffness, rigid-plate behavior and linear
 elastic response must be justified. Other connection failure modes remain
 unchecked; individual shear passes do not constitute a complete design.
+Missing or null shear components, centroidal moment and individual bolt
+capacities are reported in `missing_inputs`. Available force components and
+other bolts' comparisons remain available; incomplete resultants and
+capacity comparisons are not evaluated. Bolt coordinates remain required.
+If any bolt's evidence is missing, the numerical distribution remains
+available, but all bolt comparisons are `not_evaluated` because that evidence
+also describes geometry used by the group analysis. Missing connection or
+distribution evidence similarly withholds all comparisons; missing combination
+evidence affects only that combination. Available forces and utilization
+remain conditional on the supplied inputs.
 
 ## Seismic model envelope screen
 
@@ -343,9 +371,17 @@ cases:
           semi_rigid: {magnitude: 90, evidence: synthetic semi-rigid result}
 ```
 
-All three models and a positive capacity must be present for each supplied
-check. The result reports the maximum magnitude, every tied governing model
-and a numerical pass/fail for the individual comparison. It does not derive
+All three models and a positive capacity with their source references are
+needed for a complete passing comparison. Omitted or null magnitudes,
+capacities and relevant evidence are listed in `missing_inputs`. The report
+retains the numerical known maximum, but the full numerical envelope and
+governing models are unknown until all three magnitudes are present. Missing
+evidence does not block the numerical envelope, but makes the corresponding
+comparison `not_evaluated` unless another evidenced demand exceeds an evidenced
+capacity. Missing global basis or project evidence withholds all comparisons;
+missing case evidence withholds that case's comparisons, including failures.
+Other cases remain independently evaluable. Sources are caller-supplied, not authenticated. The result reports
+every tied governing model when complete. It does not derive
 models, verify matching geometry, units, ASD/LRFD basis, capacities or case
 coverage, generate torsion or orthogonal combinations, or assess interaction
 between simultaneous forces. A passing comparison is **not** design approval.
@@ -385,6 +421,13 @@ segment force. Positive panel axial force denotes tension; joint shear uses
 the signed relative edge displacement from left to right. The published
 example gives 1,279.4 kip/in with joints and 769.2 kip/in without joints.
 
+Omitted or null height, concrete strength, panel dimensions, joint stiffness,
+or project, panel, or joint evidence are reported in `missing_inputs`. Available
+panel section properties remain as conditional calculations from supplied
+inputs. Segment stiffness and unit-force responses are null until all those
+inputs and evidence are supplied; missing joint stiffness is not treated as zero.
+Present but invalid inputs are rejected.
+
 This is a **partial unit-response analysis**, not a capacity check. It does
 not model openings, partial-height spandrels, foundation flexibility,
 parapets, diaphragm distribution, load combinations, tie-downs, joints'
@@ -413,8 +456,8 @@ weights:
   - {id: transverse, role: wall_y, weight_kip: 1516, evidence: FEMA example}
 ```
 
-Provide positive weights in kips, including at least one entry for each role
-and distinct IDs. `roof` includes equipment and other roof-tributary mass;
+Provide positive weights in kips, with at least one entry for each role
+and distinct IDs for a complete calculation. `roof` includes equipment and other roof-tributary mass;
 `wall_x` and `wall_y` are roof-tributary wall weights parallel to each
 global axis. These are not total wall weights: the caller must calculate and
 document the wall-to-roof tributary reaction, including parapet lever effects
@@ -422,6 +465,11 @@ where applicable, and independently verify that assigning all effective
 seismic weight to the roof level is appropriate. For X loading, the diaphragm weight is roof plus Y-wall
 weight; for Y loading, roof plus X-wall weight. The parallel wall weight is
 reported separately, not distributed to springs.
+Omitted or null individual weights or coefficients and absent roles are listed
+in `missing_inputs`. An absent role is unknown, not zero. Known weight subtotals are labeled separately from totals;
+incomplete totals and dependent force terms remain null while independent
+directions or terms are calculated. Evidence remains required, and completeness
+of the inventory is not verified.
 
 The report lists strength-level terms `Cs Wpx`, `0.2 SDS Ie Wpx` and `0.4 SDS Ie Wpx` separately
 for review. It does **not** select a design force: FEMA P-2192-V1 section
@@ -456,6 +504,10 @@ Coefficients must already include all applicable effects and limits; the
 calculator does not derive or validate them or combine cases. The project
 location, adopted edition, hazard data, importance, component properties,
 operating weight and force application point require independent verification.
+Missing or null weight, points, case coefficients or directions are listed
+in `missing_inputs`. A known weight and coefficient yield a force magnitude;
+the vector requires a direction, and the moment also requires both points.
+Other complete cases still run.
 Vertical seismic effects, anchor forces and connection capacities are not
 calculated. [USGS building-code applications](https://www.usgs.gov/programs/earthquake-hazards/building-code-applications)
 describes sources for edition-specific design parameters; the latest available
@@ -502,6 +554,12 @@ select factors or determine applicability or exemptions. Vibration-isolator
 impact, dynamic methods, vertical effects, combinations, attachment-specific
 requirements, anchor forces and capacity are not evaluated. This is not a
 complete design.
+Missing or null numeric parameters are reported explicitly. Available
+coefficient bounds remain available, but the selected coefficient and its
+dependent force are not calculated until all required parameters are supplied.
+When weight and the coefficients for the lower and upper bounds are known,
+`force_bounds_lb` also reports those bounds, even if other parameters are
+missing. These conditional bounds are not the selected force or a design check.
 
 ## Structural source-claim review
 
@@ -565,14 +623,24 @@ Coordinates run from support A to support B; point loads must lie strictly
 inside the span. Uniform loads act over the entire span. Downward loads are
 positive; negative loads act upward. Reactions are positive upward, so a
 negative reaction is compared with the applicable uplift capacity. Opposite
-signed loads can produce both sagging and hogging. Each combination must
-specify a nonnegative factor for every case, including zero for excluded
-cases, and its basis string must match the supplied capacity basis. Use
+signed loads can produce both sagging and hogging. For a complete calculation,
+each combination must specify a nonnegative factor for every case, including
+zero for excluded cases, and its basis must match the supplied capacity basis. Use
 separate runs for different resistance bases; matching strings do **not**
 establish that a combination or capacity is code-correct.
 
 The output includes per-combination signed reactions and maximum shear,
 sagging and hogging moment, with separate support bearing and uplift checks.
+Omitted or null capacities are listed in `missing_inputs`; the corresponding
+comparisons are `not_evaluated` while demands and other comparisons are retained.
+If the shared capacity evidence is missing, all capacity comparisons are
+`not_evaluated`, but load effects and reactions remain available.
+Missing combination factors leave that combination's complete loads, reactions
+and checks unknown; separately reported known contributions are not bounds
+because loads may have opposing signs. Other combinations can still run.
+Missing project or combination evidence, or load evidence for a case with a
+nonzero factor, withholds affected comparisons while retaining numerical
+actions. Evidence missing only from a zero-factor case does not block them.
 Equality passes, including a zero demand against zero capacity. The tool does
 not calculate how tower weight or lateral effects reach the beam, derive
 capacities, or assess interaction of simultaneous actions. It assumes
@@ -662,10 +730,9 @@ idealization and input forces are independently justified.
 
 ## Semi-rigid diaphragm membrane model
 
-The public Building A2 wind task requires the semi-rigid DIAPH-MT procedure,
-not the flexible-strip idealization above. `solve_semirigid_diaphragm` provides
-a **partial analysis kernel** for explicit square cells, grid-edge axial bars,
-point springs and nodal load cases. It uses bilinear membrane elements with
+`solve_semirigid_diaphragm` provides a **partial analysis kernel** for explicit
+square cells, grid-edge axial bars, point springs and nodal load cases. It uses
+bilinear membrane elements with
 2-by-2 Gauss integration, `Ghat = 12 * G_prime`, and linear elastic bars and
 springs. The separate Python 3.12 environment must have the dependencies from
 `requirements.txt`, including NumPy and SciPy.
@@ -783,7 +850,7 @@ opening model. Bar `ea_kip` is EA, spring stiffness and regularization are in
 kip/in, and the optional simultaneous axial members on a grid edge must be
 supplied explicitly or combined by the caller.
 
-For framing inside disabled panels, optional `framing_nodes` introduce
+For additional opening framing, optional `framing_nodes` introduce
 independent nodes at sourced positions in feet, and `framing_bars` connect
 them to each other or to grid nodes using axis-aligned axial members:
 
@@ -800,10 +867,30 @@ framing_bars:
 
 Both lists must be nonempty when used, all extra nodes must connect to a
 framing bar, and an extra node cannot coincide with a grid node. These
-independent nodes have no automatic connection to panel edges and therefore
-are rejected if they touch an active panel. Existing grid bars must be split
-or removed explicitly; the tool does not infer a frame or transfer forces
-through an opening. Extra node displacements are reported separately.
+independent nodes have no automatic connection to panel edges. Nodes touching
+an active panel require an explicit, source-justified edge compatibility:
+
+```yaml
+framing_node_compatibility:
+  - {framing_node: header-node, panel: [0, 0], evidence: "Justify bonded panel-edge connection"}
+```
+
+The referenced panel must be active, the node must lie on its edge, and each
+node may have only one compatibility entry. Displacement in both directions
+is interpolated from the panel's grid corners. The solver enforces this
+relation by exact degree-of-freedom elimination (`u = T q`, reduced stiffness
+`T^T K T`), not penalty springs. This assumes bonded compatibility without
+connection slip; it does not establish weld capacity or automatically connect
+nodes inside a disabled panel. Interior coupling, partial-panel meshing and
+header bending remain unsupported.
+
+Existing grid bars must be split or removed explicitly; the tool does not
+infer opening framing. Extra node displacements are reported separately.
+The report records interpolation weights and each case's
+`compatibility_forces`, the forces applied to framing nodes by the ideal
+constraints; equal and opposite weighted forces act at the associated grid
+nodes. Equation residuals are measured in the independent degrees of freedom,
+while global force/moment and regularization checks include all nodes.
 
 When supplied, `openings` screens each rectangle for active shear panels with
 positive-area overlap, bars crossing its interior, and springs inside it.
@@ -839,7 +926,13 @@ included in the distributed force.
 The report contains signed centre panel shear and maximum absolute panel
 shear (plf). For integrated shear, the maximum is evaluated at all four
 panel corners; for constant shear it equals the absolute centre value. It
-also reports bar axial force, spring
+includes `applied_nodal_loads` for every grid and extra framing node, with
+positions in feet and signed x/y forces in kip, including the applied couple
+and additional point loads. This is the assembled load vector before any
+compatibility reduction, not an inferred physical load-transfer path.
+Whole-roof tributary loading is retained at nodes adjacent to inactive
+panels; panel exclusions do not delete or relocate those forces.
+It also reports bar axial force, spring
 reactions, nodal displacements, equilibrium residuals and the sum of
 regularization reaction magnitudes divided by the applied resultant.
 The 2% screen uses that conservative magnitude sum, not net cancellation.
@@ -854,6 +947,49 @@ Neither
 equilibrium nor a small residual verifies physical applicability. The tool
 does not derive input properties or cases, provide detailed opening framing,
 evaluate capacities or classification, or establish compliance.
+
+Optional `directional_displacement_limit: {limit_in: 1.60, evidence: "Cite the
+applicable absolute directional limit"}` compares absolute displacement in the
+load direction, including grid and extra framing nodes. The limit must be
+positive and its evidence nonempty. This is an explicitly selected reference,
+not an inferred project convention; no support translation or rotation is
+subtracted. Without a limit, comparisons are `not_evaluated`.
+
+Each case's `absolute_displacement_review` reports the maximum, governing node
+and position, applied-load absolute sum and external load work in kip-in.
+`load_work_bound_in` is load work divided by the sum of absolute nodal loads,
+including signed torsional loads. It is a lower bound on the maximum absolute
+directional displacement for that regularized model. A passing bound does not
+mean the actual maximum passes. A ceiling-stiffness model can additionally
+bound all softer designs only when loads, panel exclusions, framing, springs,
+formulation and regularization remain fixed and every active panel stiffness
+is at least that of every candidate. Establish that comparison independently;
+the tool does not certify a stiffness ceiling, procurement or physical
+feasibility. These arithmetic checks do not override opening/load-path reviews
+or authorize a displacement reference.
+
+Separately, optional `support_line_displacement_limit: {limit_in: 1.60,
+evidence: "Cite and justify the two-support-line reference"}` enables
+`support_line_displacement_review`. It subtracts a linear reference between
+the arithmetic mean directional spring-end displacements on each of the two
+opposite transverse boundaries. All springs resisting that direction must
+lie on those boundaries, with at least one on each. This is not a global
+stiffness-weighted translation or fitted rigid rotation. It includes every
+grid and framing node and retains the absolute report separately. The method
+is an explicitly supplied idealization, not a general treatment of irregular
+or multiple-support-line diaphragms; variation within a support line and
+physical framing compatibility require review.
+
+[2020 FEMA P-2082 commentary C12.3.1.3](https://www.fema.gov/sites/default/files/2020-10/fema_2020-nehrp-provisions_part-1-and-part-2.pdf)
+describes classification using diaphragm deflection between supporting
+vertical-element lines, separately from average story drift.
+[NIST GCR 16-917-42 section 5.5](https://nvlpubs.nist.gov/nistpubs/gcr/2016/NIST.GCR.16-917-42.pdf)
+likewise distinguishes diaphragm deformation from vertical-system drift.
+These sources support that distinction; they do not prescribe this averaging
+algorithm or automatically authorize it for a particular project's
+serviceability limit. State and justify the reference rather than silently
+switching definitions to pass a check. Neither review changes
+`load_path_status` or establishes compliance.
 
 ## Selected roof-member force review
 
@@ -882,10 +1018,30 @@ negative forces by magnitude, and `absolute` compares both signs. The caller
 must choose capacities appropriate to the force direction, limit state,
 connections, and design basis. For `absolute`, both capacities must be valid
 for either sign; otherwise use separate tension and compression groups.
-Selected bars and cases must exist; missing or duplicate selections are errors.
+Selected case names must exist, and duplicate selections are errors. If the
+model omits a selected bar in one case, that group/case reports the missing bar
+IDs and an inconclusive comparison rather than treating the bars as zero.
+Known bar demand and factored-demand lower bounds remain visible, but are not
+reported as complete demands. A known lower bound that already exceeds a
+supplied capacity remains an arithmetic exceedance; it can never establish a
+pass, and model/evidence warnings may still leave the overall comparison
+inconclusive.
+If a member or splice capacity is unknown, omit it or set it to `null` and
+explain the available evidence. The report lists each missing capacity,
+retains the computed demand and independently compares any supplied capacity.
+An otherwise passing result is `inconclusive_missing_capacity`, not a pass.
+Use a capacity appropriate to the force direction; a tensile rating does not
+fill a missing compression rating.
 
-The report provides the maximum selected demand per case, its governing bars,
-and separate member and splice arithmetic comparisons. If a selected case has
+Missing case factors preserve the raw model demand but withhold factored demand
+and comparisons. Missing project, capacity or case-factor evidence retains
+available numerical demands as conditional calculations, while affected
+comparisons are `not_evaluated` and inconclusive. Other groups and cases remain
+independently evaluable. Present but invalid factors or evidence are rejected.
+
+For complete groups and cases, the report provides the maximum selected demand,
+its governing bars, and separate member and splice arithmetic comparisons. If
+a selected case has
 a load-path warning, unsupported loaded degrees of freedom, more than 2%
 regularization reaction, or a reported opening conflict, the comparison is
 inconclusive even if the arithmetic is below both limits. An opening status
@@ -897,32 +1053,53 @@ does not determine code compliance.
 
 ## Single-face roof snow drift
 
-`calculate_roof_snow_drift` screens one explicitly selected face using the
-DC-2 project's EOR-DC-RD-01 Rev 2 sections 5.3-5.5 method. Invoke with
-`input_path` and `output_path`; the output cannot overwrite the input.
-Example inputs are illustrative:
+`calculate_roof_snow_drift` screens one explicitly selected face with
+caller-supplied coefficients. Invoke with `input_path` and `output_path`;
+the output cannot overwrite the input. All values below are illustrative,
+not design criteria:
 
 ```yaml
 obstruction_id: enclosure-west-face
 evidence: Cite the issued geometry and project snow criteria
-method: EOR-DC-RD-01 Rev 2 sections 5.3-5.5
+method: selected power-law drift method
+criteria:
+  evidence: reviewed applicable drift method and coefficients
+  minimum_fetch_ft: 15
+  clear_height_thresholds_ft: {windward: 1, sheltered: 1, parapet: 0}
+  height_coefficient: 0.4
+  fetch_exponent: 0.3333333333333333
+  ground_snow_offset_psf: 8
+  ground_exponent: 0.25
+  height_offset_ft: 1
+  face_factors: {windward: 0.8, sheltered: 1, parapet: 0.8}
+  full_width_factor: 4
+  truncated_width_cap_factor: 8
 face_type: windward
 fetch_ft: 60
 obstruction_height_ft: 12
-ground_snow_psf: 63
-flat_roof_snow_psf: 43.66
-snow_density_pcf: 22.19
+ground_snow_psf: 40
+flat_roof_snow_psf: 30
+snow_density_pcf: 20
 ```
 
 For `windward` use the roof fetch to the face; for `sheltered` use the
 along-wind obstruction length; for `parapet` use the upwind roof dimension.
-The fetch must be supplied and verified; values below 20 ft are evaluated at
-20 ft. Windward and parapet drift heights use the specified 0.75 factor. The
-result gives full-height or truncated triangular drift width, face surcharge
-and balanced snow plus surcharge. A parapet follows its separate project rule;
-for other obstructions with clear height at or below 2 ft, or for any
-obstruction not above balanced snow, the result is `not_evaluated` with a
-reason, not a zero-load design result.
+Missing geometry, snow inputs and formula coefficients are listed in
+`missing_inputs`; independently calculable depth and fetch values remain
+available. Only the selected face's threshold and factor are required for that
+face. A missing truncated-width cap is recorded but does not prevent a
+full-height result; for a truncated drift, the calculated height and peak remain
+available while the width is unknown and the calculation is `not_evaluated`.
+For each face the tool calculates
+height as `max(0, height_coefficient * max(fetch, minimum_fetch)^fetch_exponent
+* (ground_snow + ground_snow_offset)^ground_exponent - height_offset) *
+face_factor`. Full-height width is `full_width_factor * height`; truncated
+width is the lesser of `truncated_width_cap_factor * clear_height` and
+`full_width_factor * height^2 / clear_height`. The method assumes a triangular
+drift; it is not a general snow-code engine. The selected coefficients and
+equations must match the applicable method. Clear height at or below the
+supplied face threshold, or an obstruction not above balanced snow, yields
+`not_evaluated`, not a zero-load design result.
 
 The method and all values must be independently sourced and applicable.
 This tool does not determine fetch from IFC, locate or clip bands, compare
@@ -932,9 +1109,10 @@ It is a partial calculation, not compliance or design approval.
 ## Rectangular roof snow-cell envelope
 
 `screen_roof_snow` screens IFC roof cells against caller-supplied rectangular
-obstructions and straight, full-span parapets, using the same explicitly
-selected project method. Invoke with `input_path` and `output_path`; the output
-cannot overwrite the input or IFC. Example:
+obstructions and straight, full-span parapets, using the same caller-supplied
+`criteria` block described above. Include that block in the following input.
+Invoke with `input_path` and `output_path`; the output cannot overwrite the
+input or IFC. Example:
 
 ```yaml
 roof_cells:
@@ -945,10 +1123,10 @@ roof_cells:
   cell_width_ft: 6
   cell_depth_ft: 6
   contact_tolerance_ft: 0.000001
-method: EOR-DC-RD-01 Rev 2 sections 5.3-5.5
-ground_snow_psf: 63
-flat_roof_snow_psf: 43.66
-snow_density_pcf: 22.19
+method: selected power-law drift method
+ground_snow_psf: 40
+flat_roof_snow_psf: 30
+snow_density_pcf: 20
 obstructions:
   - id: enclosure
     evidence: Cite geometry and height
@@ -979,7 +1157,14 @@ parapet receives its full roof dimension as fetch and a drift directed inward.
 The report includes clipped band bounds, individual calculations and face/wind
 provenance. For each non-excluded cell it reports the highest triangular
 surcharge anywhere in the closed cell, by group and overall; these are maxima,
-not sums. Closed boundary contact may assign a peak to an adjacent cell.
+not sums. Missing snow inputs, coefficients and obstruction or parapet heights
+are recorded in `missing_inputs` without blocking roof geometry or independent
+face calculations. If any face is unevaluated, its extent is
+unknown: every cell's `group_maxima`, `governing_surcharge_psf` and
+`balanced_plus_surcharge_psf` are null. The evaluated-band group maxima and
+lower bounds remain separately available and do not establish the full
+envelope; the balanced-plus lower bound is null if balanced snow is unknown.
+Closed boundary contact may assign a peak to an adjacent cell.
 Opening contact is conservatively excluded, as described below, and partial
 perimeter cells remain review items. Unevaluated faces are explicitly listed;
 their omission is not proof of zero load. A zero from evaluated bands is not a
@@ -992,79 +1177,173 @@ completeness, make a zone layout, check deck or connections, perform load
 combinations, or establish compliance. Independently review all geometry,
 the adopted criteria and assumptions.
 
-## NORDECK B-36 candidate screen
+## Roof-deck erection screen
 
-`review_roof_deck_zones` reads the final `Zones` sheet directly from an XLSX
-or from a root-level XLSX inside the final ZIP. It screens every literal row
-against the selected NORDECK/DC-2 gage, sidelap and boundary attachment rules:
+`screen_roof_erection` compares one panel under one equal-uniform erection
+load case with supplied bearing, strength and deflection criteria. Invoke with
+`input_path` and `output_path`. This example is **synthetic**, not a design:
+
+```yaml
+panel_id: example
+span_count: 2
+span_ft: 8
+geometry_evidence: synthetic layout and support geometry
+bearing_in: 2
+minimum_bearing_in: 1.5
+bearing_evidence: synthetic measured bearing and minimum
+load_pattern: equal_uniform_all_spans
+total_uniform_load_psf: 35
+deflection_uniform_load_psf: 30
+load_evidence: synthetic erection load and combination
+uniform_capacity_psf: 80
+capacity_span_count: 2
+capacity_span_ft: 8
+capacity_evidence: synthetic total-load capacity for this condition
+deflection_coefficient: 0.006
+coefficient_span_count: 2
+elastic_modulus_psi: 29000000
+inertia_in4_per_ft: 0.25
+deflection_limit_in: 0.5
+deflection_evidence: synthetic coefficient and construction-stage limit
+properties_evidence: synthetic material and section properties
+```
+
+Provide the applicable uniform **total** load for strength and the specified
+uniform load for the deflection criterion separately, including self-weight
+only as required by the respective source. The tool computes deflection as
+`coefficient * (load_psf / 12) * (span_ft * 12)^4 / (E * I)`. Use a
+capacity and coefficient applicable to the actual equal-span panel, support
+and loading condition; the two span-count fields and capacity span length
+must match the panel. The tool flags mismatches instead of applying them.
+
+Any omitted or null input is listed in `missing_inputs`; each check reports
+its own missing fields and is `not_evaluated` until its dependencies are
+present. Independent checks can still run. Supplied malformed values,
+unsupported load patterns and unknown fields are errors, not missing data.
+If the numerical deflection inputs and matching span condition are known, the
+report retains `conditional_deflection_in` even when its limit or evidence is
+missing; it does not produce a pass or failure until the check is complete.
+Source references are caller statements and are not authenticated.
+
+This is not a full construction-stage design: it does not establish a
+complete sheet layout, shared bearing load transfer, temporary supports,
+connections, loading sequence, concentrated loads, joist stability, opening
+covers or safety compliance. It does not derive erection loads or shorter-span
+capacities. A passing screen is not engineering approval.
+
+## Roof-deck candidate and zone screens
+
+Both tools require `attachment_criteria`: cite its source, list every allowed
+combination being screened, and supply boundary/opening minima. A support
+pattern must use the same fastener count throughout the list. An omitted
+configuration is not assumed permissible. For example (all values are
+illustrative, **not design criteria**):
+
+```yaml
+attachment_criteria:
+  evidence: reviewed attachment schedule and criteria
+  edge_min_support_fasteners: 6
+  edge_min_sidelaps_per_span: 2
+  allowed_configurations:
+    - {gage: 20, support_pattern: example-pattern, support_fasteners: 6,
+       sidelap_type: example-connector, sidelaps_per_span: 2}
+```
+
+`screen_roof_deck` compares candidates at one uniformly loaded location.
+In addition to the attachment block above, supply this input:
+
+```yaml
+method: selected uniform-load method
+evidence: verified loads and location
+snow_psf: 30
+roof_live_psf: 20
+collateral_dead_psf: 8
+roofing_dead_psf: 4
+net_uplift_psf: 50
+bearing_in: 2
+support_thickness_in: 0.2
+edge_or_opening: true
+calculation_criteria:
+  evidence: applicable load combinations, span model and material criteria
+  span_ft: 8
+  spans: 2
+  panel_width_ft: 3
+  minimum_bearing_in: 1.5
+  minimum_support_thickness_in: 0.1
+  yield_strength_ksi: 40
+  bending_safety_factor: 1.7
+  moment_divisor: 10
+  deflection_coefficient: 0.007
+  elastic_modulus_psi: 29000000
+  deflection_limit_divisor: 240
+  end_reaction_coefficient: 0.4
+  dead_load_factor: 0.9
+  uplift_resistance_factor: 0.5
+  shear_resistance_factor: 0.7
+candidates:
+  - id: example
+    gage: 20
+    support_pattern: example-pattern
+    support_fasteners: 6
+    sidelap_type: example-connector
+    sidelaps_per_span: 2
+    properties:
+      evidence: source for this exact deck and attachment configuration
+      weight_psf: 2
+      inertia_in4_per_ft: 0.2
+      section_modulus_in3_per_ft: 0.2
+      end_reaction_capacity_plf: 1500
+      pull_over_lb: 300
+      nominal_shear_plf: 800
+      stiffness_kip_per_in: 20
+    # Optional: supply both from the matching candidate-specific model:
+    # shear_demand_plf: 500
+    # shear_evidence: source of demand and load cases
+```
+
+Supply source-backed properties and coefficients for **each** applicable
+configuration; the tool no longer derives nominal shear or stiffness from a
+built-in product table. It assumes equal uniform loading on all spans, uses
+the larger of snow and roof live load, and includes collateral dead load plus
+deck weight for gravity. Uplift resistance credits the supplied dead-load
+factor times roofing plus deck weight. Its bending, deflection, end-reaction
+and uplift equations use the supplied coefficients and dimensions; verify
+they apply to the selected span model and load combinations. Shear remains
+`not_evaluated` without both demand and evidence.
+
+`review_roof_deck_zones` also takes the attachment block above, plus an
+explicit workbook contract mapping each semantic field to its literal
+column heading:
 
 ```yaml
 source_path: /filesystem/output/submission.zip
 archive_member: deck_design.xlsx
-method: EOR-DC-RD-01 Rev 2 and NORDECK B-36 2026
-evidence: "Reviewed roof bounds and opening-edge zone assignments"
+method: selected attachment criteria
+evidence: reviewed roof bounds and opening-edge assignments
 roof_bounds: {x0: 0, y0: 0, x1: 60, y1: 30}
 opening_edge_zone_ids: [example-opening-zone]
+workbook_contract:
+  sheet_name: Zones
+  columns:
+    zone_id: zone_id
+    x0_ft: x0_ft
+    y0_ft: y0_ft
+    x1_ft: x1_ft
+    y1_ft: y1_ft
+    gage: gage
+    support_pattern: support_pattern
+    sidelap_type: sidelap_type
+    sidelap_per_span: sidelap_per_span
 ```
 
-Coordinates here are synthetic. Omit `archive_member` for a standalone XLSX.
-Perimeter contact is determined from the supplied bounds; supply every zone
-touching an opening edge explicitly, or `[]` only after confirming none does.
-Bounds, opening assignments and method applicability are unverified. Unknown
-zone IDs, invalid cells or formulas, conflicting zone configurations and
-attachment problems are reported for review. The output cannot overwrite the
-input or source. It does not infer openings or check zone coverage, overlaps,
-loads, capacities, model physics or engineering compliance.
-
-`screen_roof_deck` compares candidate 6 ft, three-span-continuous NORDECK B-36
-panels at one location using EOR-DC-RD-01 Rev 2 and the 2026 NORDECK B-36
-manual. Invoke with `input_path` and `output_path`; the output cannot overwrite
-the input. Example:
-
-```yaml
-method: EOR-DC-RD-01 Rev 2 and NORDECK B-36 2026
-evidence: Cite loads, their location, geometry and applicable source documents
-snow_psf: 147.94              # balanced snow plus surcharge
-roof_live_psf: 20
-collateral_dead_psf: 10.5    # excludes deck self-weight
-roofing_dead_psf: 4.5        # included in collateral dead; excludes suspended MEP
-net_uplift_psf: 101.2        # pressure before 0.9 dead-load resistance
-bearing_in: 1.5              # must be verified, not assumed as an actual detail
-support_thickness_in: 0.125  # must be verified, not assumed as an actual detail
-edge_or_opening: true
-candidates:
-  - id: example-18
-    gage: 18
-    support_fasteners: 9
-    sidelap_type: SCREW-10
-    sidelaps_per_span: 3
-    # Optional: supply both fields from a matching candidate-specific model:
-    # shear_demand_plf: 500
-    # shear_evidence: Cite matching stiffness, load cases and analysis
-```
-
-The method embeds the cited manual's section properties, pull-over strengths,
-end-reaction capacities and diaphragm buckling limits for gages 22, 20, 18
-and 16. Support fastener counts are 4, 5, 7 or 9 per 36 in cover; sidelap
-types are `SCREW-10` or `BP`, with 2–5 connectors per span. BP is rejected
-on gages 18 and 16. Minimum bearing and support thickness are enforced.
-The code reproduces catalogue sections 3.1, 3.3, 5.2–5.3 and 6.3 and criteria
-sections 8–10. It applies the 36/7 and three-sidelap minimum when
-`edge_or_opening` is true. Its uniform end reaction is 0.4 wL for three equal
-uniformly loaded continuous spans. Snow or roof live load, whichever is
-larger, is used for variable-load deflection; collateral dead plus deck
-self-weight is included in the ASD total gravity load. For uplift, only
-roofing and deck self-weight contribute to the 0.9 dead-load resistance.
-
-Each comparison is a conditional screen, not an overall pass. The shear
-capacity and stiffness are calculated, but shear demand remains
-`not_evaluated` unless the caller supplies both a demand and evidence from a
-model for that candidate. The tool does not generate that model or verify
-its load cases. Equal uniform loads on all three spans are assumed; variable
-and partial-span patterns, interior bearing, erection, concentrated loads,
-pull-out, other connection details, diaphragm deflection and classification,
-chords, collectors, load paths, and zoning are not checked. Validate source
-applicability, the load distribution, bearing and support details independently.
+Omit `archive_member` for a standalone XLSX. Selected headings must be unique;
+extra columns are allowed. Perimeter contact uses the supplied bounds, while
+opening-edge zone IDs must be supplied explicitly. Unknown IDs, formula cells,
+conflicting configurations and attachment problems are reported for review.
+Both tools write partial reports, not approvals. They do not verify the supplied
+sources, load distribution or attachment capacities, infer openings, or check
+coverage, overlapping zones, partial-span patterns, concentrated loads,
+interior bearing, pull-out, diaphragm deflection, load paths or design adequacy.
 
 ## Roof-cell opening review
 
@@ -1239,6 +1518,13 @@ coordinate system in feet; the reported moment is `(application - reference)
 cross force` in lb-ft. Component height is the velocity-pressure evaluation
 height above ground, not necessarily its application-point coordinate.
 Reported vectors are sums within each case; separate cases are not summed.
+Omitted or null reference point, velocity parameters, and component inputs are
+listed in `missing_inputs`. A missing velocity parameter withholds pressure and
+dependent forces; a missing reference point withholds moments but not forces.
+The component force magnitude remains available without its direction; its
+vector still requires that direction. A case resultant
+or across-case envelope is `not_evaluated` when its contributing values are
+missing. Known component subtotals are not complete resultants or bounds.
 `case_summary` reports signed minimum and maximum force and moment components,
 plus the largest horizontal force magnitude and horizontal moment magnitude
 (`sqrt(x² + y²)`), each with its originating case IDs. The horizontal moment

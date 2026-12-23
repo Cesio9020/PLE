@@ -6,48 +6,72 @@ import math
 from typing import Any
 
 from engineering.civil.geotechnical.excavation_uplift import _elevation
+from engineering.common.partial import MissingInputTracker
 from engineering.common.validation import InputError, check_keys, mapping, number, text
 
 
 def _review_clay_toe(
     data: object, excavation: float, toe: float, layer_bottom: float, anchor: float,
-    strength_reference: dict[str, Any] | None,
+    strength_reference: dict[str, Any] | None, missing_inputs: MissingInputTracker,
 ) -> dict[str, Any]:
     model = mapping(data, "undrained_clay_toe_model")
     fields = {"shear_strength_psf", "vertical_overburden_psf", "driving_moment_ft_lb_per_ft",
               "required_factor_of_safety", "evidence"}
-    check_keys(model, fields, fields, "undrained_clay_toe_model")
-    strength = number(model["shear_strength_psf"], "shear_strength_psf")
-    overburden = number(model["vertical_overburden_psf"], "vertical_overburden_psf", allow_zero=True)
-    driving_moment = number(model["driving_moment_ft_lb_per_ft"], "driving_moment_ft_lb_per_ft")
-    required = number(model["required_factor_of_safety"], "required_factor_of_safety")
+    check_keys(model, {"evidence"}, fields, "undrained_clay_toe_model")
+    strength = missing_inputs.optional_number(
+        model, "shear_strength_psf", path="undrained_clay_toe_model.shear_strength_psf",
+        required_for="clay_toe_net_pressure_and_resistance",
+    )
+    overburden = missing_inputs.optional_number(
+        model, "vertical_overburden_psf", path="undrained_clay_toe_model.vertical_overburden_psf",
+        required_for="clay_toe_net_pressure_and_resistance", allow_zero=True,
+    )
+    driving_moment = missing_inputs.optional_number(
+        model, "driving_moment_ft_lb_per_ft",
+        path="undrained_clay_toe_model.driving_moment_ft_lb_per_ft",
+        required_for="clay_toe_moment_ratio",
+    )
+    required = missing_inputs.optional_number(
+        model, "required_factor_of_safety",
+        path="undrained_clay_toe_model.required_factor_of_safety",
+        required_for="clay_toe_comparison",
+    )
     evidence = text(model["evidence"], "undrained_clay_toe_model.evidence")
     depth = excavation - max(toe, layer_bottom)
-    pressure = 4 * strength - overburden
-    if not all(math.isfinite(value) for value in (depth, pressure)):
+    pressure = 4 * strength - overburden if strength is not None and overburden is not None else None
+    if not all(math.isfinite(value) for value in (depth, pressure) if value is not None):
         raise InputError("clay toe model values must be finite")
     force = moment = ratio = None
-    if depth > 0 and pressure > 0:
+    if depth > 0 and pressure is not None and pressure > 0:
         force = pressure * depth
         moment = force * (anchor - excavation + depth / 2)
-        ratio = moment / driving_moment
-        if not all(math.isfinite(value) for value in (force, moment, ratio)):
+        ratio = moment / driving_moment if driving_moment is not None else None
+        if not all(math.isfinite(value) for value in (force, moment, ratio) if value is not None):
             raise InputError("clay toe model results must be finite")
     if depth == 0:
         comparison = "inconclusive_no_clay_embedment"
+    elif pressure is None:
+        comparison = "inconclusive_missing_inputs"
     elif pressure <= 0:
         comparison = "inconclusive_nonpositive_net_pressure"
     elif toe < layer_bottom:
         comparison = "inconclusive_additional_stratum"
-    elif strength_reference is not None and not (
+    elif strength_reference is not None and strength is not None and not (
         strength_reference["reference_min_psf"] <= strength <= strength_reference["reference_max_psf"]
     ):
         comparison = "inconclusive_strength_basis"
+    elif ratio is None or required is None:
+        comparison = "inconclusive_missing_inputs"
     else:
         comparison = "meets_supplied_factor_in_model" if ratio >= required else "below_supplied_factor_in_model"
+    toe_missing = [
+        record for record in missing_inputs.records
+        if record["path"].startswith("undrained_clay_toe_model.")
+    ]
     return {
         "evidence": evidence, "shear_strength_psf": strength, "vertical_overburden_psf": overburden,
         "driving_moment_ft_lb_per_ft": driving_moment, "required_factor_of_safety": required,
+        "missing_inputs": toe_missing,
         "net_pressure_psf": pressure, "clay_embedment_ft": depth, "clay_resistance_lb_per_ft": force,
         "clay_resisting_moment_ft_lb_per_ft": moment, "clay_moment_ratio": ratio, "comparison": comparison,
     }
@@ -63,7 +87,12 @@ def review_excavation_support(data: object) -> dict[str, Any]:
         "bond_stress_psi", "required_bond_factor_of_safety", "driving_load_lb_per_ft",
         "unfactored_passive_load_lb_per_ft", "passive_factor_of_safety",
     }
-    check_keys(data, fields, fields | {"undrained_strength_reference", "undrained_clay_toe_model"}, "input")
+    load_fields = {"driving_load_lb_per_ft", "unfactored_passive_load_lb_per_ft", "passive_factor_of_safety"}
+    bond_criteria_fields = {"bond_stress_psi", "required_bond_factor_of_safety"}
+    missing_inputs = MissingInputTracker()
+    check_keys(data, fields - load_fields - bond_criteria_fields,
+               fields | {"undrained_strength_reference", "undrained_clay_toe_model"},
+               "input")
     evidence = text(data["basis_evidence"], "basis_evidence")
     excavation = _elevation(data["excavation_elevation_ft"], "excavation_elevation_ft")
     toe = _elevation(data["toe_elevation_ft"], "toe_elevation_ft")
@@ -80,11 +109,28 @@ def review_excavation_support(data: object) -> dict[str, Any]:
     bond = number(data["bond_length_ft"], "bond_length_ft")
     spacing = number(data["anchor_spacing_ft"], "anchor_spacing_ft")
     diameter = number(data["hole_diameter_in"], "hole_diameter_in")
-    stress = number(data["bond_stress_psi"], "bond_stress_psi")
-    required_fs = number(data["required_bond_factor_of_safety"], "required_bond_factor_of_safety")
-    drive = number(data["driving_load_lb_per_ft"], "driving_load_lb_per_ft")
-    passive = number(data["unfactored_passive_load_lb_per_ft"], "unfactored_passive_load_lb_per_ft", allow_zero=True)
-    passive_fs = number(data["passive_factor_of_safety"], "passive_factor_of_safety")
+    stress = missing_inputs.optional_number(
+        data, "bond_stress_psi", path="bond_stress_psi",
+        required_for="bond_capacity_and_factor_of_safety",
+    )
+    required_fs = missing_inputs.optional_number(
+        data, "required_bond_factor_of_safety", path="required_bond_factor_of_safety",
+        required_for="bond_comparison",
+    )
+    drive = missing_inputs.optional_number(
+        data, "driving_load_lb_per_ft", path="driving_load_lb_per_ft",
+        required_for="conditional_anchor_load_and_bond_factor_of_safety",
+    )
+    passive = missing_inputs.optional_number(
+        data, "unfactored_passive_load_lb_per_ft", path="unfactored_passive_load_lb_per_ft",
+        required_for="conditional_anchor_load_and_bond_factor_of_safety", allow_zero=True,
+    )
+    passive_fs = missing_inputs.optional_number(
+        data, "passive_factor_of_safety", path="passive_factor_of_safety",
+        required_for="conditional_anchor_load_and_bond_factor_of_safety",
+    )
+    missing_loads = any(value is None for value in (drive, passive, passive_fs))
+    missing_bond_criteria = stress is None or required_fs is None
     strength_reference = None
     if "undrained_strength_reference" in data:
         strength = mapping(data["undrained_strength_reference"], "undrained_strength_reference")
@@ -102,22 +148,28 @@ def review_excavation_support(data: object) -> dict[str, Any]:
                            "above_supplied_range" if adopted > maximum else "within_supplied_range"),
         }
     radians = math.radians(angle)
-    limited_passive = passive / passive_fs
-    reaction = max(0.0, drive - limited_passive)
-    load = reaction * spacing / math.cos(radians)
-    bond_capacity = math.pi * diameter * (bond * 12) * stress
-    bond_fs = bond_capacity / load if load else None
+    limited_passive = passive / passive_fs if passive is not None and passive_fs is not None else None
+    reaction = max(0.0, drive - limited_passive) if drive is not None and limited_passive is not None else None
+    load = reaction * spacing / math.cos(radians) if reaction is not None else None
+    bond_capacity = math.pi * diameter * (bond * 12) * stress if stress is not None else None
+    bond_fs = bond_capacity / load if bond_capacity is not None and load is not None and load > 0 else None
     penetration = max(0.0, layer_bottom - toe)
     values = (limited_passive, reaction, load, bond_capacity, penetration,
               anchor - free * math.sin(radians), anchor - (free + bond) * math.sin(radians))
-    if not all(math.isfinite(value) for value in values) or (bond_fs is not None and not math.isfinite(bond_fs)):
+    if not all(math.isfinite(value) for value in values if value is not None) or (
+        bond_fs is not None and not math.isfinite(bond_fs)
+    ):
         raise InputError("calculated support values must be finite")
     clay_toe = (
-        _review_clay_toe(data["undrained_clay_toe_model"], excavation, toe, layer_bottom, anchor, strength_reference)
+        _review_clay_toe(
+            data["undrained_clay_toe_model"], excavation, toe, layer_bottom, anchor,
+            strength_reference, missing_inputs,
+        )
         if "undrained_clay_toe_model" in data else None
     )
     return {
         "status": "partial", "basis_evidence": evidence, "embedment_ft": excavation - toe,
+        "missing_inputs": missing_inputs.records,
         "penetration_below_assumed_layer_ft": penetration,
         "layer_assumption": "crosses_assumed_layer_bottom" if penetration else "within_assumed_layer",
         "anchor_bond_start_elevation_ft": values[5], "anchor_bond_end_elevation_ft": values[6],
@@ -130,7 +182,9 @@ def review_excavation_support(data: object) -> dict[str, Any]:
             "inconclusive_layer_model" if penetration else
             "inconclusive_strength_basis" if strength_reference is not None
             and strength_reference["comparison"] != "within_supplied_range" else
+            "inconclusive_missing_load_inputs" if missing_loads else
             "no_anchor_reaction_in_supplied_model" if load == 0 else
+            "inconclusive_missing_inputs" if missing_bond_criteria else
             "meets_supplied_factor" if bond_fs >= required_fs else "below_supplied_factor"
         ),
         "limitations": (

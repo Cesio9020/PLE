@@ -34,27 +34,35 @@ def calculate_short_circuit(data: object) -> dict[str, Any]:
     source_z = _impedance(source_voltage ** 2 / (mva * 1_000_000), source_xr)
 
     nodes: dict[str, dict[str, Any]] = {}
+    missing_inputs: list[dict[str, str]] = []
     for index, raw in enumerate(sequence(data["buses"], "buses")):
         label = f"buses[{index}]"
         row = mapping(raw, label)
         fields = {"id", "upstream", "voltage_v", "elements", "motor_fla_a",
                   "minimum_rating_ka", "standard_ratings_ka", "evidence"}
-        check_keys(row, fields, fields, label)
+        optional = {"motor_fla_a", "minimum_rating_ka", "standard_ratings_ka"}
+        check_keys(row, fields - optional, fields, label)
         ident = text(row["id"], f"{label}.id")
         if ident in nodes:
             raise InputError(f"duplicate bus {ident}")
         upstream = row["upstream"]
         if upstream is not None:
             upstream = text(upstream, f"{label}.upstream")
-        ratings = [number(value, f"{label}.standard_ratings_ka")
-                   for value in sequence(row["standard_ratings_ka"], f"{label}.standard_ratings_ka")]
-        if not ratings or ratings != sorted(set(ratings)):
+        ratings = ([number(value, f"{label}.standard_ratings_ka")
+                    for value in sequence(row["standard_ratings_ka"], f"{label}.standard_ratings_ka")]
+                   if row.get("standard_ratings_ka") is not None else None)
+        if ratings is not None and (not ratings or ratings != sorted(set(ratings))):
             raise InputError(f"{label}.standard_ratings_ka must be strictly increasing")
+        for field in sorted(optional):
+            if row.get(field) is None:
+                missing_inputs.append({"bus": ident, "field": field})
         nodes[ident] = {
             "upstream": upstream,
             "voltage_v": number(row["voltage_v"], f"{label}.voltage_v"),
-            "motor_fla_a": number(row["motor_fla_a"], f"{label}.motor_fla_a", allow_zero=True),
-            "minimum_rating_ka": number(row["minimum_rating_ka"], f"{label}.minimum_rating_ka", allow_zero=True),
+            "motor_fla_a": (number(row["motor_fla_a"], f"{label}.motor_fla_a", allow_zero=True)
+                            if row.get("motor_fla_a") is not None else None),
+            "minimum_rating_ka": (number(row["minimum_rating_ka"], f"{label}.minimum_rating_ka", allow_zero=True)
+                                  if row.get("minimum_rating_ka") is not None else None),
             "standard_ratings_ka": ratings,
             "evidence": text(row["evidence"], f"{label}.evidence"),
             "elements": sequence(row["elements"], f"{label}.elements"),
@@ -121,6 +129,7 @@ def calculate_short_circuit(data: object) -> dict[str, Any]:
         voltage, z, components = resolved[ident]
         motor_fla = 0.0
         motor_buses = []
+        missing_motor_buses = []
         if math.isclose(voltage, 480.0, rel_tol=1e-9):
             for candidate, candidate_node in nodes.items():
                 if not math.isclose(candidate_node["voltage_v"], voltage, rel_tol=1e-9):
@@ -128,29 +137,52 @@ def calculate_short_circuit(data: object) -> dict[str, Any]:
                 current = candidate
                 while current is not None and math.isclose(nodes[current]["voltage_v"], voltage, rel_tol=1e-9):
                     if current == ident:
-                        motor_fla += candidate_node["motor_fla_a"]
-                        if candidate_node["motor_fla_a"]:
+                        candidate_motor = candidate_node["motor_fla_a"]
+                        if candidate_motor is None:
+                            missing_motor_buses.append(candidate)
+                        else:
+                            motor_fla += candidate_motor
+                        if candidate_motor:
                             motor_buses.append(candidate)
                         break
                     current = nodes[current]["upstream"]
+        elif node["motor_fla_a"] is None:
+            missing_motor_buses.append(ident)
         elif node["motor_fla_a"]:
             raise InputError(f"bus {ident}: the SCB-01 motor rule supports motor contributions only at 480 V")
+        if not math.isfinite(motor_fla):
+            raise InputError(f"bus {ident}: accumulated motor current exceeds the supported numeric range")
         utility_ka = voltage / (math.sqrt(3) * abs(z) * 1000)
-        motor_ka = 4 * motor_fla / 1000
-        total = utility_ka + motor_ka
-        rating = next((value for value in node["standard_ratings_ka"]
-                       if value >= total and value >= node["minimum_rating_ka"]), None)
-        if rating is None:
+        known_motor_ka = 4 * motor_fla / 1000
+        motor_ka = known_motor_ka if not missing_motor_buses else None
+        total = utility_ka + motor_ka if motor_ka is not None else None
+        if not math.isfinite(utility_ka) or not math.isfinite(known_motor_ka) or (
+            total is not None and not math.isfinite(total)
+        ):
+            raise InputError(f"bus {ident}: fault current exceeds the supported numeric range")
+        ratings, minimum = node["standard_ratings_ka"], node["minimum_rating_ka"]
+        rating_complete = total is not None and ratings is not None and minimum is not None
+        rating = (next((value for value in ratings if value >= total and value >= minimum), None)
+                  if rating_complete else None)
+        if rating_complete and rating is None:
             issues.append(f"{ident}: no supplied standard rating meets the calculated current and minimum")
+        if missing_motor_buses:
+            issues.append(f"{ident}: motor contribution is unknown for {', '.join(missing_motor_buses)}")
+        if ratings is None or minimum is None:
+            issues.append(f"{ident}: standard ratings or minimum rating were not supplied")
         results.append({"bus": ident, "upstream": node["upstream"], "voltage_v": voltage,
                         "equivalent_r_ohm": z.real, "equivalent_x_ohm": z.imag,
                         "utility_fault_ka": utility_ka, "motor_contribution_ka": motor_ka,
-                        "motor_buses": motor_buses, "available_fault_ka": total,
-                        "specified_rating_ka": rating, "elements": components, "evidence": node["evidence"]})
+                        "known_motor_contribution_ka": known_motor_ka, "motor_buses": motor_buses,
+                        "missing_motor_buses": missing_motor_buses, "available_fault_ka": total,
+                        "specified_rating_ka": rating,
+                        "rating_status": "not_evaluated" if not rating_complete else
+                                         "selected" if rating is not None else "no_adequate_rating",
+                        "elements": components, "evidence": node["evidence"]})
     return {"status": "partial", "basis_evidence": basis,
             "source": {"voltage_v": source_voltage, "fault_mva": mva, "x_r": source_xr,
                        "r_ohm": source_z.real, "x_ohm": source_z.imag, "evidence": source_evidence},
-            "buses": results, "issues": issues,
+            "buses": results, "issues": issues, "missing_inputs": missing_inputs,
             "limitations": "Three-phase bolted faults in a supplied radial network only. Applies the SCB-01 "
             "4x 480 V motor rule and neglects generator and 208 V motor contribution. Does not verify network "
             "topology, cable selection, motor inventory, utility revision, ratings, protection coordination, "

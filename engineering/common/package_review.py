@@ -24,6 +24,19 @@ MAX_UNCOMPRESSED = 512 * 1024 * 1024
 JSON_TYPES = {"object", "array", "string", "number", "integer", "boolean", "null"}
 
 
+def _finite_number(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _row_key_value(value: object) -> bool:
+    return (isinstance(value, str) and bool(value.strip())) or _finite_number(value)
+
+
 def _json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     result = {}
     for key, value in pairs:
@@ -91,7 +104,7 @@ def review_package(data: object, contents: bytes, contract_sources: dict[str, by
         row = mapping(raw, "file")
         check_keys(row, {"name", "format"},
                    {"name", "format", "sheets", "key_value_sheets", "allow_extra_sheets",
-                    "headers", "required_fields", "schema_path", "template_path"},
+                    "headers", "required_fields", "schema_path", "template_path", "row_coverage"},
                    "file")
         name = text(row["name"], "file.name")
         kind = text(row["format"], f"{name}.format")
@@ -102,7 +115,8 @@ def review_package(data: object, contents: bytes, contract_sources: dict[str, by
         if not name.lower().endswith("." + ("md" if kind == "markdown" else kind)):
             raise InputError(f"{name}: extension does not match format")
         if kind != "xlsx" and any(
-            key in row for key in ("sheets", "template_path", "key_value_sheets", "allow_extra_sheets")
+            key in row for key in ("sheets", "template_path", "key_value_sheets", "allow_extra_sheets",
+                                   "row_coverage")
         ):
             raise InputError(f"{name}: sheet options are only supported for XLSX")
         if kind != "csv" and ("headers" in row or "schema_path" in row):
@@ -138,6 +152,7 @@ def review_package(data: object, contents: bytes, contract_sources: dict[str, by
                 headers = header_list(row["headers"], f"{name} headers")
         sheets = {}
         key_value_sheets = {}
+        coverage = {}
         allow_extra_sheets = False
         if kind == "xlsx":
             allow_extra_sheets = row.get("allow_extra_sheets", False)
@@ -188,9 +203,54 @@ def review_package(data: object, contents: bytes, contract_sources: dict[str, by
                 key_value_sheets[sheet] = fields
             if not sheets and not key_value_sheets:
                 raise InputError(f"{name}: sheet specifications must not be empty")
+            for raw_check in sequence(row.get("row_coverage", []), f"{name}.row_coverage"):
+                check = mapping(raw_check, "row coverage")
+                fields = {"sheet", "key_columns", "numeric_columns", "required_rows", "evidence"}
+                check_keys(check, fields, fields | {"comparisons"}, "row coverage")
+                sheet = text(check["sheet"], "row coverage sheet")
+                if sheet in coverage or sheet not in sheets:
+                    raise InputError(f"{name}: row coverage sheet must be distinct and have headers specified")
+                keys = header_list(check["key_columns"], "row coverage key columns")
+                numeric = [text(value, "row coverage numeric column")
+                           for value in sequence(check["numeric_columns"], "row coverage numeric columns")]
+                if (len(numeric) != len(set(numeric)) or set(keys) & set(numeric)
+                        or not set(keys + numeric) <= set(sheets[sheet])):
+                    raise InputError(f"{name}: row coverage columns must be distinct specified headers")
+                required = []
+                raw_rows = sequence(check["required_rows"], "row coverage required_rows")
+                if not 1 <= len(raw_rows) <= 5000:
+                    raise InputError("row coverage required_rows must contain 1 to 5000 rows")
+                for raw_values in raw_rows:
+                    values = tuple(sequence(raw_values, "row coverage required row"))
+                    if len(values) != len(keys) or not all(_row_key_value(value) for value in values):
+                        raise InputError("row coverage required row keys must be nonempty strings or finite numbers")
+                    required.append(values)
+                if len(required) != len(set(required)):
+                    raise InputError("row coverage required rows must be distinct")
+                comparisons = []
+                pairs = set()
+                raw_comparisons = sequence(check.get("comparisons", []), "row coverage comparisons")
+                if len(raw_comparisons) > 50:
+                    raise InputError("row coverage supports at most 50 comparisons")
+                for raw_comparison in raw_comparisons:
+                    comparison = mapping(raw_comparison, "row coverage comparison")
+                    comparison_fields = {"demand_column", "capacity_column", "evidence"}
+                    check_keys(comparison, comparison_fields, comparison_fields, "row coverage comparison")
+                    demand = text(comparison["demand_column"], "row coverage demand column")
+                    capacity = text(comparison["capacity_column"], "row coverage capacity column")
+                    if demand == capacity or demand not in numeric or capacity not in numeric:
+                        raise InputError("row coverage comparison must use two distinct numeric columns")
+                    if (demand, capacity) in pairs:
+                        raise InputError("row coverage comparisons must be distinct")
+                    pairs.add((demand, capacity))
+                    comparisons.append({"demand_column": demand, "capacity_column": capacity,
+                                        "evidence": text(comparison["evidence"], "comparison evidence")})
+                coverage[sheet] = {"key_columns": keys, "numeric_columns": numeric,
+                                   "required_rows": required, "comparisons": comparisons,
+                                   "evidence": text(check["evidence"], "row coverage evidence")}
         specs[name] = {"format": kind, "sheets": sheets, "key_value_sheets": key_value_sheets,
                        "allow_extra_sheets": allow_extra_sheets, "headers": headers,
-                       "required_fields": required_fields}
+                       "required_fields": required_fields, "row_coverage": coverage}
     if not specs:
         raise InputError("files must not be empty")
     if not isinstance(contents, bytes):
@@ -198,6 +258,7 @@ def review_package(data: object, contents: bytes, contract_sources: dict[str, by
 
     issues = []
     checked = []
+    coverage_results = []
     try:
         with zipfile.ZipFile(io.BytesIO(contents)) as archive:
             members = _bounded_zip(archive)
@@ -225,6 +286,14 @@ def review_package(data: object, contents: bytes, contract_sources: dict[str, by
                                                     - set(spec["key_value_sheets"])):
                                     issues.append(f"{name}: unexpected sheet {sheet}")
                             for sheet, headers in spec["sheets"].items():
+                                coverage = spec["row_coverage"].get(sheet)
+                                coverage_result = None
+                                if coverage:
+                                    coverage_result = {"file": name, "sheet": sheet,
+                                                       "evidence": coverage["evidence"],
+                                                       "comparisons": coverage["comparisons"],
+                                                       "status": "not_evaluated"}
+                                    coverage_results.append(coverage_result)
                                 if sheet not in workbook.sheetnames:
                                     issues.append(f"{name}: missing sheet {sheet}")
                                     continue
@@ -240,6 +309,57 @@ def review_package(data: object, contents: bytes, contract_sources: dict[str, by
                                     actual.pop()
                                 if actual != headers:
                                     issues.append(f"{name}: {sheet} headers differ from contract")
+                                    continue
+                                if coverage and coverage_result is not None:
+                                    ws = workbook[sheet]
+                                    if ws.max_row is None or ws.max_row > 5001:
+                                        issues.append(f"{name}: {sheet} row coverage exceeds 5000 rows or has unknown dimensions")
+                                        continue
+                                    indices = [headers.index(column) for column in coverage["key_columns"]]
+                                    numeric_indices = [headers.index(column) for column in coverage["numeric_columns"]]
+                                    required = set(coverage["required_rows"])
+                                    seen = set()
+                                    before = len(issues)
+                                    ws.reset_dimensions()
+                                    for row_number, cells in enumerate(
+                                        ws.iter_rows(min_row=2, max_row=5002, max_col=len(headers)), 2
+                                    ):
+                                        if row_number > 5001:
+                                            issues.append(f"{name}: {sheet} row coverage exceeds 5000 rows")
+                                            break
+                                        if all(cell.value is None for cell in cells):
+                                            continue
+                                        key_cells = [cells[index] for index in indices]
+                                        if any(cell.data_type == "f" or not _row_key_value(cell.value)
+                                               for cell in key_cells):
+                                            issues.append(f"{name}: {sheet} row {row_number} invalid row key")
+                                            continue
+                                        key = tuple(cell.value for cell in key_cells)
+                                        if key in seen:
+                                            issues.append(f"{name}: {sheet} row {row_number} duplicate row key {key!r}")
+                                        seen.add(key)
+                                        for index in numeric_indices:
+                                            cell = cells[index]
+                                            if cell.data_type == "f" or not _finite_number(cell.value):
+                                                issues.append(f"{name}: {sheet} row {row_number} {headers[index]} "
+                                                              "must be a literal finite number")
+                                        for comparison in coverage["comparisons"]:
+                                            demand = cells[headers.index(comparison["demand_column"])]
+                                            capacity = cells[headers.index(comparison["capacity_column"])]
+                                            if (demand.data_type != "f" and capacity.data_type != "f"
+                                                    and _finite_number(demand.value) and _finite_number(capacity.value)
+                                                    and demand.value > capacity.value):
+                                                issues.append(
+                                                    f"{name}: {sheet} row {row_number} {comparison['demand_column']} "
+                                                    f"exceeds {comparison['capacity_column']}"
+                                                )
+                                    missing = required - seen
+                                    for key in sorted(missing, key=repr):
+                                        issues.append(f"{name}: {sheet} missing required row {key!r}")
+                                    coverage_result.update(
+                                        status="issues_found" if len(issues) != before else "coverage_matches_unverified",
+                                        required_count=len(required), missing_count=len(missing),
+                                    )
                         finally:
                             workbook.close()
                         if spec["key_value_sheets"]:
@@ -315,10 +435,12 @@ def review_package(data: object, contents: bytes, contract_sources: dict[str, by
         "contract_sources": [{"path": source_path, "sha256": digest}
                              for source_path, digest in sorted(source_hashes.items())],
         "evidence": evidence, "checked_files": checked, "issues": issues,
+        "row_coverage": coverage_results,
         "limitations": (
             "Checks only explicitly supplied filenames, readable formats, sheet names, first-row headers, "
-            "specified key-value types and required top-level JSON field types. "
-            "The supplied contract is not verified. Other data rows, drawings, PDF contents, engineering correctness, "
+            "specified key-value types, optional selected row keys and literal numeric comparisons, "
+            "and required top-level JSON field types. "
+            "The supplied contract is not verified. Other data, drawings, PDF contents, engineering correctness, "
             "completeness, code compliance and approval are not evaluated."
         ),
     }

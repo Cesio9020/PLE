@@ -25,11 +25,70 @@ HEADERS = {
 }
 
 
+def parse_requirements(value: object) -> tuple[dict[str, set[str]], str]:
+    requirements = mapping(value, "requirements")
+    check_keys(requirements, {"evidence", "alternatives"}, {"evidence", "alternatives"}, "requirements")
+    evidence = text(requirements["evidence"], "requirements.evidence")
+    supplied = mapping(requirements["alternatives"], "requirements.alternatives")
+    if not supplied or len(supplied) > 100:
+        raise InputError("requirements.alternatives must contain 1 to 100 items")
+    result: dict[str, set[str]] = {}
+    for raw_item, raw_types in supplied.items():
+        item = text(raw_item, "requirements item")
+        if not item.isascii() or not all(c.isalnum() or c in "_.-" for c in item):
+            raise InputError("requirements item IDs must use letters, digits, dot, underscore or hyphen")
+        if any(item.casefold() == existing.casefold() for existing in result):
+            raise InputError("requirements item IDs must be distinct ignoring case and whitespace")
+        types = [text(value, f"requirements.alternatives.{item}") for value in sequence(raw_types, item)]
+        if not types or len(types) > 30 or len(set(types)) != len(types):
+            raise InputError(f"requirements.alternatives.{item} must contain 1 to 30 unique types")
+        result[item] = set(types)
+    return result, evidence
+
+
+def _bond_formula(value: object) -> tuple[str, str]:
+    schedule = mapping(value, "bond_schedule")
+    keys = {"evidence", "tiers", "included_months", "additional_monthly_rate"}
+    check_keys(schedule, keys, keys, "bond_schedule")
+    evidence = text(schedule["evidence"], "bond_schedule.evidence")
+    months = schedule["included_months"]
+    if type(months) is not int or not 0 <= months <= 600:
+        raise InputError("bond_schedule.included_months must be an integer from 0 to 600")
+    monthly_rate = number(schedule["additional_monthly_rate"], "bond_schedule.additional_monthly_rate", allow_zero=True)
+    tiers = sequence(schedule["tiers"], "bond_schedule.tiers")
+    if not tiers or len(tiers) > 25:
+        raise InputError("bond_schedule.tiers must contain 1 to 25 tiers")
+    lower = 0.0
+    terms = []
+    for index, value in enumerate(tiers):
+        tier = mapping(value, f"bond_schedule.tiers[{index}]")
+        check_keys(tier, {"upper_bound_usd", "rate"}, {"upper_bound_usd", "rate"},
+                   f"bond_schedule.tiers[{index}]")
+        rate = number(tier["rate"], f"bond_schedule.tiers[{index}].rate", allow_zero=True)
+        upper = tier["upper_bound_usd"]
+        if upper is None:
+            if index != len(tiers) - 1:
+                raise InputError("only the final bond tier may have no upper bound")
+            span = f"MAX(B12-{lower!r},0)"
+        else:
+            if index == len(tiers) - 1:
+                raise InputError("the final bond tier must have no upper bound")
+            bound = number(upper, f"bond_schedule.tiers[{index}].upper_bound_usd")
+            if bound <= lower:
+                raise InputError("bond tier upper bounds must increase")
+            span = f"MIN(MAX(B12-{lower!r},0),{bound - lower!r})"
+            lower = bound
+        terms.append(f"{span}*{rate!r}")
+    return f"=({'+'.join(terms)})*(1+{monthly_rate!r}*MAX(B11-{months},0))/B12", evidence
+
+
 def create_conveyance_workbook(data: object, template_bytes: bytes) -> bytes:
     data = mapping(data, "input")
-    keys = {"template_path", "rows", "markups", "bond_duration_months"}
+    keys = {"template_path", "rows", "markups", "bond_duration_months", "requirements", "bond_schedule"}
     check_keys(data, keys, keys | {"labor_allocations"}, "input")
     text(data["template_path"], "template_path")
+    requirements, _ = parse_requirements(data["requirements"])
+    bond_formula, _ = _bond_formula(data["bond_schedule"])
     duration = number(data["bond_duration_months"], "bond_duration_months")
     if not duration.is_integer():
         raise InputError("bond_duration_months must be a whole number")
@@ -98,9 +157,7 @@ def create_conveyance_workbook(data: object, template_bytes: bytes) -> bytes:
         label = f"rows.Alternatives[{i}]"
         item = text(record.get("item_id"), f"{label}.item_id")
         typ = text(record.get("type"), f"{label}.type")
-        if item not in {f"C{n:02}" for n in range(1, 8)} or typ not in (
-            {"RMC", "EMT", "TRAY-EN", "TRAY-LD"} if item == "C05" else {"CEDB", "UEDB", "DBC", "HDD", "OH"}
-        ):
+        if item not in requirements or typ not in requirements[item]:
             raise InputError(f"{label} has an unsupported item or type")
         if (item, typ) in pairs:
             raise InputError(f"{label} duplicates an alternative")
@@ -113,8 +170,8 @@ def create_conveyance_workbook(data: object, template_bytes: bytes) -> bytes:
             if item in recommended or record["admissible"] != "Y":
                 raise InputError(f"{label} must be the unique admissible recommendation for its item")
             recommended[item] = typ
-    if set(recommended) != {f"C{n:02}" for n in range(1, 8)}:
-        raise InputError("exactly one admissible recommendation is required for each of C01 through C07")
+    if set(recommended) != set(requirements):
+        raise InputError("exactly one admissible recommendation is required for each required item")
     rates: dict[str, tuple[int, float]] = {}
     for i, record in enumerate(records["LaborRates"]):
         label = f"rows.LaborRates[{i}]"
@@ -198,6 +255,8 @@ def create_conveyance_workbook(data: object, template_bytes: bytes) -> bytes:
         if item in seen_items or item not in recommended or record.get("recommended_type") != recommended[item]:
             raise InputError(f"{label} must uniquely match its recommended alternative")
         seen_items.add(item)
+    if seen_items != set(requirements):
+        raise InputError("Items must contain each required item exactly once")
     markups = workbook["Markups"]
     names = ["jooh_pct", "hooh_pct", "profit_pct", "bond_rate_pct", "escalation_factor",
              "contingency_pct", "sioh_pct", "area_cost_factor_applied", "wage_determination",
@@ -214,11 +273,7 @@ def create_conveyance_workbook(data: object, template_bytes: bytes) -> bytes:
          if col == "K" else
          f'SUMIF(Alternatives!$V$2:$V${last_alt},"Y",Alternatives!${col}$2:${col}${last_alt})'
          for col in "KLMN"])
-    markups["B5"] = (
-        "=(MIN(B12,100000)*0.025+MIN(MAX(B12-100000,0),300000)*0.015"
-        "+MIN(MAX(B12-400000,0),1600000)*0.01+MIN(MAX(B12-2000000,0),500000)*0.0075"
-        "+MAX(B12-2500000,0)*0.0065)*(1+0.01*MAX(B11-12,0))/B12"
-    )
+    markups["B5"] = bond_formula
     sheet = workbook["Alternatives"]
     for row in range(2, last_alt + 1):
         for col in range(6, 11):

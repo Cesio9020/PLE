@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from hashlib import sha256
 from io import BytesIO
+import posixpath
 import re
 import zipfile
 from xml.etree import ElementTree as ET
@@ -14,16 +15,16 @@ from engineering.common.package_review import _bounded_zip
 from engineering.common.validation import InputError, check_keys, mapping, sequence, text
 
 
-HEADERS = {
-    "Sections": ("number", "title", "basis"),
-    "Feeders": ("feeder", "route_length_ft", "sets", "size", "raceway_in", "vd_pct", "fill_pct"),
-    "ShortCircuit": ("bus", "voltage_v", "available_fault_ka", "specified_rating_ka"),
-    "Photometric": ("space", "luminaire_type", "quantity", "avg_maintained_fc", "min_fc", "uniformity", "lpd_w_ft2"),
-    "StepLoad": ("step", "loads", "step_kva_start", "voltage_dip_pct", "recovery_s"),
-    "Register": ("req_id", "document", "clause", "requirement", "value", "applies_to"),
-    "Findings": ("finding_id", "document", "location", "defect", "correction"),
-}
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+
+
+def _member_path(value: object, suffix: str, label: str) -> str:
+    path = text(value, label)
+    if (path.startswith("/") or "\\" in path or posixpath.normpath(path) != path
+            or any(part in {"", ".", ".."} for part in path.split("/"))
+            or not path.lower().endswith(suffix)):
+        raise InputError(f"{label} must be a normalized relative {suffix} archive path")
+    return path
 
 
 def _read_docx(content: bytes) -> list[str]:
@@ -42,7 +43,7 @@ def _read_docx(content: bytes) -> list[str]:
 
 def review_spec_package(data: object, source: bytes) -> dict:
     data = mapping(data, "input")
-    keys = {"archive_path", "source_evidence", "sections", "known_sections"}
+    keys = {"archive_path", "source_evidence", "sections", "known_sections", "workbook_contract"}
     check_keys(data, keys, keys, "input")
     path = text(data["archive_path"], "archive_path")
     evidence = text(data["source_evidence"], "source_evidence")
@@ -50,10 +51,10 @@ def review_spec_package(data: object, source: bytes) -> dict:
     for raw in sequence(data["sections"], "sections"):
         row = mapping(raw, "section")
         check_keys(row, {"path", "number"}, {"path", "number"}, "section")
-        name = text(row["path"], "section.path")
+        name = _member_path(row["path"], ".docx", "section.path")
         number = text(row["number"], "section.number")
-        if not re.fullmatch(r"specs/[^/\\]+\.docx", name, re.I) or name in sections:
-            raise InputError("section paths must be unique DOCX files directly under specs/")
+        if name in sections:
+            raise InputError("section paths must be unique")
         if not re.fullmatch(r"\d{2} \d{2} \d{2}", number) or number in sections.values():
             raise InputError("section numbers must be unique nn nn nn values")
         sections[name] = number
@@ -64,6 +65,25 @@ def review_spec_package(data: object, source: bytes) -> dict:
         raise InputError("known_sections must contain nn nn nn values")
     if not set(sections.values()) <= known:
         raise InputError("known_sections must include the delivered section numbers")
+    contract = mapping(data["workbook_contract"], "workbook_contract")
+    contract_keys = {"path", "sheets", "require_rows"}
+    check_keys(contract, contract_keys, contract_keys, "workbook_contract")
+    workbook_path = _member_path(contract["path"], ".xlsx", "workbook_contract.path")
+    raw_sheets = mapping(contract["sheets"], "workbook_contract.sheets")
+    if not raw_sheets or len(raw_sheets) > 100:
+        raise InputError("workbook_contract.sheets must contain 1 to 100 sheets")
+    headers_by_sheet = {}
+    for raw_name, raw_headers in raw_sheets.items():
+        name = text(raw_name, "workbook sheet name")
+        if any(name.casefold() == existing.casefold() for existing in headers_by_sheet):
+            raise InputError("workbook sheet names must be distinct ignoring case and whitespace")
+        headers = [text(value, f"headers for {name}") for value in sequence(raw_headers, f"headers for {name}")]
+        if not headers or len(headers) != len(set(headers)):
+            raise InputError(f"headers for {name} must be nonempty and unique")
+        headers_by_sheet[name] = headers
+    require_rows = [text(name, "required-row sheet") for name in sequence(contract["require_rows"], "require_rows")]
+    if len(require_rows) != len(set(require_rows)) or not set(require_rows) <= set(headers_by_sheet):
+        raise InputError("require_rows must contain distinct declared sheet names")
     issues = []
     documents = []
     sheets = {}
@@ -74,7 +94,7 @@ def review_spec_package(data: object, source: bytes) -> dict:
             if len(set(names)) != len(names):
                 raise ValueError("archive has duplicate members")
             files = {entry.filename for entry in members if not entry.is_dir()}
-            expected = set(sections) | {"design_basis.xlsx"}
+            expected = set(sections) | {workbook_path}
             issues.extend(f"missing file: {name}" for name in sorted(expected - files))
             issues.extend(f"unexpected file: {name}" for name in sorted(files - expected))
             for name, number in sections.items():
@@ -114,39 +134,39 @@ def review_spec_package(data: object, source: bytes) -> dict:
                         if normalized not in known:
                             issues.append(f"{name}: paragraph {index} references unlisted section {normalized}")
                 documents.append({"path": name, "number": number, "paragraphs": len(paragraphs)})
-            if "design_basis.xlsx" in files:
+            if workbook_path in files:
                 try:
-                    workbook_bytes = archive.read("design_basis.xlsx")
+                    workbook_bytes = archive.read(workbook_path)
                     with zipfile.ZipFile(BytesIO(workbook_bytes)) as nested:
                         nested_members = _bounded_zip(nested)
                         if len({item.filename for item in nested_members}) != len(nested_members):
                             raise ValueError("workbook has duplicate ZIP members")
                     workbook = load_workbook(BytesIO(workbook_bytes), read_only=True, data_only=False)
                     try:
-                        for name, headers in HEADERS.items():
+                        for name, headers in headers_by_sheet.items():
                             if name not in workbook.sheetnames:
-                                issues.append(f"design_basis.xlsx: missing sheet {name}")
+                                issues.append(f"{workbook_path}: missing sheet {name}")
                                 continue
                             sheet = workbook[name]
                             if sheet.max_column is None or sheet.max_column > 16384:
-                                issues.append(f"design_basis.xlsx: {name} has invalid dimensions")
+                                issues.append(f"{workbook_path}: {name} has invalid dimensions")
                                 continue
                             first = next(sheet.iter_rows(min_row=1, max_row=1, values_only=True), ())
                             missing = [header for header in headers if header not in first]
                             if missing:
-                                issues.append(f"design_basis.xlsx: {name} missing headers: {', '.join(missing)}")
+                                issues.append(f"{workbook_path}: {name} missing headers: {', '.join(missing)}")
                             duplicates = [header for header in headers if first.count(header) > 1]
                             if duplicates:
-                                issues.append(f"design_basis.xlsx: {name} duplicate headers: {', '.join(duplicates)}")
+                                issues.append(f"{workbook_path}: {name} duplicate headers: {', '.join(duplicates)}")
                             count = sum(1 for row in sheet.iter_rows(min_row=2, values_only=True)
                                         if any(value is not None for value in row))
                             sheets[name] = {"nonempty_rows": count}
-                            if name not in ("Register", "Findings") and count == 0:
-                                issues.append(f"design_basis.xlsx: {name} has no data rows")
+                            if name in require_rows and count == 0:
+                                issues.append(f"{workbook_path}: {name} has no data rows")
                     finally:
                         workbook.close()
                 except (KeyError, ValueError, ET.ParseError, zipfile.BadZipFile, OSError, EOFError) as exc:
-                    issues.append(f"design_basis.xlsx: unreadable workbook: {exc}")
+                    issues.append(f"{workbook_path}: unreadable workbook: {exc}")
     except (ValueError, zipfile.BadZipFile, OSError, EOFError) as exc:
         raise InputError(f"unreadable package: {exc}") from exc
     return {"status": "partial", "comparison": "issues_found" if issues else "structure_matches",

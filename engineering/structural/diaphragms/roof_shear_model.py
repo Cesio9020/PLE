@@ -19,7 +19,8 @@ def solve_roof_shear_model(data: object) -> dict[str, Any]:
     data = mapping(data, "input")
     keys = {"evidence", "nx", "ny", "dx_ft", "dy_ft", "panels", "bars", "springs",
             "regularization_k_kip_per_in", "load_cases"}
-    optional = {"element_formulation", "openings", "opening_tolerance_ft", "framing_nodes", "framing_bars"}
+    optional = {"element_formulation", "openings", "opening_tolerance_ft", "framing_nodes", "framing_bars",
+                "directional_displacement_limit", "support_line_displacement_limit", "framing_node_compatibility"}
     check_keys(data, keys, keys | optional, "input")
     evidence = text(data["evidence"], "evidence")
     nx, ny = _integer(data["nx"], "nx"), _integer(data["ny"], "ny")
@@ -27,6 +28,22 @@ def solve_roof_shear_model(data: object) -> dict[str, Any]:
         raise InputError("grid dimensions must be positive and within the supported size")
     dx, dy = number(data["dx_ft"], "dx_ft"), number(data["dy_ft"], "dy_ft")
     reg = number(data["regularization_k_kip_per_in"], "regularization_k_kip_per_in")
+    displacement_limit = None
+    displacement_limit_evidence = None
+    if "directional_displacement_limit" in data:
+        limit = mapping(data["directional_displacement_limit"], "directional_displacement_limit")
+        fields = {"limit_in", "evidence"}
+        check_keys(limit, fields, fields, "directional_displacement_limit")
+        displacement_limit = number(limit["limit_in"], "directional_displacement_limit.limit_in")
+        displacement_limit_evidence = text(limit["evidence"], "directional_displacement_limit.evidence")
+    support_line_limit = None
+    support_line_evidence = None
+    if "support_line_displacement_limit" in data:
+        limit = mapping(data["support_line_displacement_limit"], "support_line_displacement_limit")
+        fields = {"limit_in", "evidence"}
+        check_keys(limit, fields, fields, "support_line_displacement_limit")
+        support_line_limit = number(limit["limit_in"], "support_line_displacement_limit.limit_in")
+        support_line_evidence = text(limit["evidence"], "support_line_displacement_limit.evidence")
     formulation = text(data.get("element_formulation", "constant_shear"), "element_formulation")
     if formulation not in ("constant_shear", "integrated_shear"):
         raise InputError("element_formulation must be constant_shear or integrated_shear")
@@ -161,6 +178,47 @@ def solve_roof_shear_model(data: object) -> dict[str, Any]:
     if len(seen_panels) != nx * ny:
         raise InputError("panels must specify every rectangular grid panel, including open panels")
     panel_tolerance = 1e-9 * max(dx, dy, 1)
+    compatibility = []
+    compatibility_weights: dict[int, list[tuple[int, float]]] = {}
+    raw_compatibility = sequence(data.get("framing_node_compatibility", []), "framing_node_compatibility")
+    if "framing_node_compatibility" in data and not raw_compatibility:
+        raise InputError("framing_node_compatibility must be nonempty when supplied")
+    if len(raw_compatibility) > len(framing_nodes):
+        raise InputError("duplicate or excessive framing node compatibility entries")
+    panel_by_grid = {panel["grid"]: panel for panel in panels}
+    for index, item in enumerate(raw_compatibility):
+        label = f"framing_node_compatibility[{index}]"
+        row = mapping(item, label)
+        fields = {"framing_node", "panel", "evidence"}
+        check_keys(row, fields, fields, label)
+        ident = text(row["framing_node"], f"{label}.framing_node")
+        if ident not in framing_index:
+            raise InputError(f"{label} names an unknown framing node")
+        node_id = framing_index[ident]
+        if node_id in compatibility_weights:
+            raise InputError(f"{label} duplicates a framing node compatibility entry")
+        grid = point(row["panel"], f"{label}.panel", panel=True)
+        if not panel_by_grid[grid]["g_prime"]:
+            raise InputError(f"{label} must reference an active panel")
+        i, j = grid
+        x, y = coordinates[node_id]
+        x0, y0, x1, y1 = i * dx, j * dy, (i + 1) * dx, (j + 1) * dy
+        on_edge = (min(abs(x - x0), abs(x - x1), abs(y - y0), abs(y - y1)) <= panel_tolerance)
+        if not (x0 - panel_tolerance <= x <= x1 + panel_tolerance
+                and y0 - panel_tolerance <= y <= y1 + panel_tolerance and on_edge):
+            raise InputError(f"{label} framing node must lie on the referenced panel edge")
+        u, v = min(1., max(0., (x - x0) / dx)), min(1., max(0., (y - y0) / dy))
+        weights = [
+            (node_index[corner], weight)
+            for corner, weight in (((i, j), (1 - u) * (1 - v)), ((i + 1, j), u * (1 - v)),
+                                   ((i + 1, j + 1), u * v), ((i, j + 1), (1 - u) * v))
+            if weight > 0
+        ]
+        compatibility_weights[node_id] = weights
+        compatibility.append({
+            "framing_node": ident, "panel": grid, "evidence": text(row["evidence"], f"{label}.evidence"),
+            "grid_weights": [{"node": nodes[node], "weight": weight} for node, weight in weights],
+        })
     for node in framing_nodes:
         x, y = node["position_ft"]
         for panel in panels:
@@ -169,10 +227,11 @@ def solve_roof_shear_model(data: object) -> dict[str, Any]:
             i, j = panel["grid"]
             if (i * dx - panel_tolerance <= x <= (i + 1) * dx + panel_tolerance
                     and j * dy - panel_tolerance <= y <= (j + 1) * dy + panel_tolerance):
-                raise InputError(
-                    f"framing node {node['id']!r} touches an active shear panel; "
-                    "intermediate panel-to-frame compatibility is not implemented"
-                )
+                if framing_index[node["id"]] not in compatibility_weights:
+                    raise InputError(
+                        f"framing node {node['id']!r} touches an active shear panel; "
+                        "explicit panel-edge compatibility is required"
+                    )
     active_weights = np.zeros(len(nodes))
     for panel in panels:
         if panel["g_prime"]:
@@ -303,6 +362,25 @@ def solve_roof_shear_model(data: object) -> dict[str, Any]:
                     and y0 + opening_tolerance < j * dy < y1 - opening_tolerance):
                 opening_conflicts.append({"opening_id": opening["id"], "kind": "spring_inside",
                                           "spring_id": spring["id"], "node": spring["node"]})
+    transform = None
+    if compatibility_weights:
+        independent = [dof for dof in range(ndof) if dof // 2 not in compatibility_weights]
+        reduced_index = {dof: index for index, dof in enumerate(independent)}
+        tr_rows, tr_cols, tr_values = [], [], []
+        for dof in range(ndof):
+            weights = compatibility_weights.get(dof // 2)
+            if weights is None:
+                tr_rows.append(dof)
+                tr_cols.append(reduced_index[dof])
+                tr_values.append(1.)
+            else:
+                for node, weight in weights:
+                    tr_rows.append(dof)
+                    tr_cols.append(reduced_index[2 * node + dof % 2])
+                    tr_values.append(weight)
+        transform = coo_matrix((tr_values, (tr_rows, tr_cols)), shape=(ndof, len(independent))).tocsc()
+        physical_stiffness = coo_matrix((values, (rows, cols)), shape=(ndof, ndof)).tocsc()
+        physical_diagonal[independent] = (transform.T @ physical_stiffness @ transform).diagonal()
     for dof in range(ndof):
         rows.append(dof)
         cols.append(dof)
@@ -310,8 +388,9 @@ def solve_roof_shear_model(data: object) -> dict[str, Any]:
     if not all(math.isfinite(v) for v in values):
         raise InputError("stiffness matrix exceeds the supported numeric range")
     stiffness = coo_matrix((values, (rows, cols)), shape=(ndof, ndof)).tocsc()
+    solve_stiffness = stiffness if transform is None else (transform.T @ stiffness @ transform).tocsc()
     try:
-        factor = splu(stiffness)
+        factor = splu(solve_stiffness)
     except RuntimeError as exc:
         raise InputError("stiffness matrix could not be factored") from exc
 
@@ -411,9 +490,14 @@ def solve_roof_shear_model(data: object) -> dict[str, Any]:
              "applied_force_kip": float(load[dof])}
             for dof in range(ndof) if physical_diagonal[dof] == 0 and load[dof] != 0
         ]
-        displacement = factor.solve(load)
+        solve_load = load if transform is None else np.asarray(transform.T @ load).reshape(-1)
+        solution = factor.solve(solve_load)
+        displacement = solution if transform is None else np.asarray(transform @ solution).reshape(-1)
         residual = stiffness @ displacement - load
-        if not np.all(np.isfinite(displacement)) or np.max(np.abs(residual)) > 1e-7 * max(total, 1):
+        equation_residual = residual if transform is None else np.asarray(transform.T @ residual).reshape(-1)
+        if (not np.all(np.isfinite(displacement)) or not np.all(np.isfinite(residual))
+                or not np.all(np.isfinite(equation_residual))
+                or np.max(np.abs(equation_residual)) > 1e-7 * max(total, 1)):
             raise InputError(f"{label} solution is non-finite or has an excessive equation residual")
         panel_results = []
         for p in panels:
@@ -449,8 +533,67 @@ def solve_roof_shear_model(data: object) -> dict[str, Any]:
              "y_in": float(12 * displacement[2 * (len(nodes) + k) + 1])}
             for k, node in enumerate(framing_nodes)
         ]
+        directional = 12 * displacement[axis::2]
+        governing = int(np.argmax(np.abs(directional)))
+        maximum_displacement = float(abs(directional[governing]))
+        absolute_load_sum = float(np.sum(np.abs(load)))
+        load_work = float(12 * (load @ displacement))
+        # f^T u <= sum(|f|) max(|u_direction|), including signed torsional loads.
+        work_bound = load_work / absolute_load_sum
+        displacement_review = {
+            "reference": "absolute_directional_no_support_subtraction",
+            "maximum_in": maximum_displacement,
+            "governing_position_ft": coordinates[governing],
+            "governing_node": (nodes[governing] if governing < len(nodes)
+                               else framing_nodes[governing - len(nodes)]["id"]),
+            "absolute_applied_force_sum_kip": absolute_load_sum,
+            "load_work_kip_in": load_work,
+            "load_work_bound_in": work_bound,
+            "limit_in": displacement_limit,
+            "limit_evidence": displacement_limit_evidence,
+            "comparison": ("not_evaluated" if displacement_limit is None else
+                           "exceeds_limit" if maximum_displacement > displacement_limit else "within_limit"),
+            "bound_comparison": ("not_evaluated" if displacement_limit is None else
+                                 "exceeds_limit" if work_bound > displacement_limit else "within_limit"),
+            "scope": "Arithmetic for this regularized model only; not physical model validation or compliance.",
+        }
+        support_line_review = None
+        if support_line_limit is not None:
+            transverse = 1 - axis
+            span = ny * dy if axis == 0 else nx * dx
+            supports = [s for s in springs if s["axis"] == direction]
+            boundaries = (0, ny if axis == 0 else nx)
+            if any(s["node"][transverse] not in boundaries for s in supports):
+                raise InputError(f"{label}: support-line reference requires opposite boundary supports only")
+            means = []
+            for boundary in boundaries:
+                line = [s for s in supports if s["node"][transverse] == boundary]
+                if not line:
+                    raise InputError(f"{label}: support-line reference requires supports on both boundaries")
+                means.append(math.fsum(12 * displacement[s["dof"]] for s in line) / len(line))
+            relative = np.array([
+                directional[k] - ((1 - position[transverse] / span) * means[0] +
+                                  position[transverse] / span * means[1])
+                for k, position in enumerate(coordinates)
+            ])
+            relative_governing = int(np.argmax(np.abs(relative)))
+            relative_maximum = float(abs(relative[relative_governing]))
+            if not math.isfinite(relative_maximum):
+                raise InputError(f"{label}: support-line displacement exceeds the supported numeric range")
+            support_line_review = {
+                "reference": "linear_between_arithmetic_mean_boundary_spring_displacements",
+                "boundary_mean_displacements_in": means,
+                "maximum_in": relative_maximum,
+                "governing_position_ft": coordinates[relative_governing],
+                "limit_in": support_line_limit,
+                "limit_evidence": support_line_evidence,
+                "comparison": "exceeds_limit" if relative_maximum > support_line_limit else "within_limit",
+                "scope": "Supplied two-support-line idealization, including all framing nodes; not an inferred "
+                         "project convention or approval. Individual support variation remains unresolved.",
+            }
         if not all(math.isfinite(v) for v in (
             reg_fraction, moment, total * eccentricity, inherent_moment, inherent_distributed_moment,
+            maximum_displacement, absolute_load_sum, load_work, work_bound,
             total * eccentricity + inherent_moment + inherent_distributed_moment, *net.sum(axis=0),
             *(p["unit_shear_plf"] for p in panel_results if p["unit_shear_plf"] is not None),
             *(p["max_abs_shear_plf"] for p in panel_results if p["max_abs_shear_plf"] is not None),
@@ -468,7 +611,20 @@ def solve_roof_shear_model(data: object) -> dict[str, Any]:
             "inherent_point_moment_kip_ft": inherent_moment,
             "inherent_distributed_moment_kip_ft": inherent_distributed_moment,
             "applied_moment_kip_ft": total * eccentricity + inherent_moment + inherent_distributed_moment,
+            "applied_nodal_loads": [
+                {"node": (nodes[k] if k < len(nodes) else framing_nodes[k - len(nodes)]["id"]),
+                 "position_ft": position, "x_kip": float(load[2 * k]), "y_kip": float(load[2 * k + 1])}
+                for k, position in enumerate(coordinates)
+            ],
             "nodal_displacements": displacements, "framing_node_displacements": framing_displacements,
+            "absolute_displacement_review": displacement_review,
+            "support_line_displacement_review": support_line_review,
+            "compatibility_forces": [
+                {"framing_node": entry["framing_node"],
+                 "x_kip": float(residual[2 * framing_index[entry["framing_node"]]]),
+                 "y_kip": float(residual[2 * framing_index[entry["framing_node"]] + 1])}
+                for entry in compatibility
+            ],
             "panel_unit_shears": panel_results,
             "bar_axial_forces": bar_results, "spring_reactions": spring_results,
             "regularization_reaction_magnitude_sum_kip": reg_fraction * total,
@@ -478,11 +634,12 @@ def solve_roof_shear_model(data: object) -> dict[str, Any]:
                                 else "within_2_percent_screen",
             "force_equilibrium_residual_kip": [float(x) for x in net.sum(axis=0)],
             "moment_equilibrium_residual_kip_ft": float(moment),
-            "max_equation_residual_kip": float(np.max(np.abs(residual))),
+            "max_equation_residual_kip": float(np.max(np.abs(equation_residual))),
         })
     return {
         "status": "partial", "evidence": evidence, "nx": nx, "ny": ny, "element_formulation": formulation,
         "dx_ft": dx, "dy_ft": dy, "regularization_k_kip_per_in": reg,
+        "framing_node_compatibility": compatibility,
         "opening_review": {
             "status": ("not_checked" if not openings else
                        "review_required" if opening_conflicts else "no_conflicts_detected"),
@@ -499,8 +656,9 @@ def solve_roof_shear_model(data: object) -> dict[str, Any]:
             "Optional opening checks flag active panels, axial bars crossing opening interiors, "
             "and springs inside openings. A flagged member could be a separately justified spanning "
             "element; the check does not verify its intent or capacity. "
-            "Additional framing nodes cannot touch active shear panels; intermediate panel-to-frame "
-            "compatibility is not implemented. "
+            "Additional framing nodes touching active shear panels require explicitly supplied panel-edge "
+            "compatibility. Exact edge interpolation assumes a bonded connection without slip; "
+            "interior coupling, partial panels and physical connection resistance are not implemented. "
             "Constant-shear elements have zero-energy modes that require adequate framing and restraint; integrated-shear "
             "elements have nonuniform shear and are not the same as the constant-shear model. Regularization "
             "reaction screening is not proof of structural stability or convergence. This model does "

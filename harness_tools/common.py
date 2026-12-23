@@ -12,6 +12,16 @@ from harness_tools.definition import tool
 
 TOOLS = [
     tool(
+        "review_design_workflow",
+        "Review a source-hashed design-verification ledger with explicit requirements, all declared cases, "
+        "candidate observations and reviewed deliverable links. Reject unit mismatches and duplicate checks; "
+        "do not select unverified or failed candidates by cost. Completeness is only relative to declared "
+        "requirements; verification labels and engineering applicability require independent review.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to design workflow YAML/JSON."},
+        output_path={"type": "string", "description": "Path for partial verification ledger JSON."},
+    ),
+    tool(
         "fill_review_template",
         "Create a draft by replacing uniquely identified simple paragraphs in a supplied "
         "Word template while preserving specified section headings and other package parts. "
@@ -33,7 +43,9 @@ TOOLS = [
     tool(
         "review_submission_package",
         "Review an explicitly supplied ZIP contract for required files, readable formats, workbook headers "
-        "or key-value sheets and required top-level JSON field types; optionally use supplied CSV schemas "
+        "or key-value sheets, selected workbook row coverage and literal numeric comparisons, "
+        "and required top-level JSON field types; "
+        "optionally use supplied CSV schemas "
         "and XLSX templates. "
         "Does not check engineering content; see engineering/common/README.md.",
         ["input_path", "output_path"],
@@ -274,6 +286,26 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
           f"Checker status: partial; {len(report['candidate_pairs'])} bounding-box candidates; "
           f"{report['schema_issue_count']} schema issues.{intersection_summary}{inventory_summary}\n{contents}"
       )
+    if name == "review_design_workflow":
+      from engineering.common.design_workflow import design_workflow_paths, review_design_workflow
+
+      raw = await self.session.read_file(args["input_path"])
+      data = yaml.safe_load(raw.decode("utf-8"))
+      paths = design_workflow_paths(data)
+      if posixpath.normpath(self.path(args["output_path"])) in {
+          posixpath.normpath(self.path(path)) for path in [args["input_path"], *paths]
+      }:
+        raise InputError("output_path must differ from the input and every evidence file")
+      sources = {path: await self.session.read_file(self.path(path)) for path in paths}
+      report = review_design_workflow(data, sources)
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(
+          f"Wrote {size} bytes to {args['output_path']}\n"
+          f"Checker status: partial; selection: {report['selection']['status']}; "
+          f"{sum(candidate['status'] != 'within_declared_hard_checks' for candidate in report['candidates'])} "
+          f"candidates failed or unverified.\n{contents}"
+      )
     if name == "review_source_claims":
       from engineering.common.source_claims import review_source_claims, workbook_claim_paths
 
@@ -329,5 +361,5 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
       return (f"Wrote {size} bytes to {args['output_path']}\n"
               f"Checker status: partial; comparison: {report['comparison']}; "
               f"{len(report['issues'])} issues; "
-              "engineering contents not evaluated.\n" + clip(json.dumps(report["issues"]), 3000))
+              "engineering correctness not evaluated.\n" + clip(json.dumps(report["issues"]), 3000))
     raise ValueError(f"unregistered common tool: {name}")

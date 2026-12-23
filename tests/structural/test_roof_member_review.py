@@ -70,6 +70,30 @@ class RoofMemberReviewTests(unittest.TestCase):
         self.assertEqual(result["member_arithmetic"], "exceeds_supplied_capacity")
         self.assertEqual(result["splice_arithmetic"], "meets_supplied_capacity")
 
+    def test_missing_capacity_keeps_force_and_available_comparison(self):
+        data = example()
+        data["groups"][0]["force_mode"] = "compression"
+        del data["groups"][0]["member_capacity_kip"]
+        report = review_roof_member_forces(data, model())["groups"][0]
+        self.assertEqual(report["missing_inputs"], ["member_capacity_kip"])
+        check = report["checks"][1]
+        self.assertEqual(check["factored_demand_kip"], 28)
+        self.assertEqual(check["member_arithmetic"], "not_evaluated")
+        self.assertEqual(check["splice_arithmetic"], "meets_supplied_capacity")
+        self.assertEqual(check["comparison"], "inconclusive_missing_capacity")
+        data["groups"][0]["splice_capacity_kip"] = 20
+        check = review_roof_member_forces(data, model())["groups"][0]["checks"][1]
+        self.assertEqual(check["comparison"], "exceeds_supplied_capacity")
+        data["groups"][0]["splice_capacity_kip"] = None
+        report = review_roof_member_forces(data, model())["groups"][0]
+        self.assertEqual(report["missing_inputs"], ["member_capacity_kip", "splice_capacity_kip"])
+        self.assertEqual(report["checks"][0]["comparison"], "inconclusive_missing_capacity")
+        data["groups"][0]["member_capacity_kip"] = 100
+        data["groups"][0]["splice_capacity_kip"] = 58
+        report = review_roof_member_forces(data, model())["groups"][0]
+        self.assertEqual(report["missing_inputs"], [])
+        self.assertEqual(report["checks"][1]["comparison"], "meets_supplied_capacities")
+
     def test_model_warnings_prevent_a_pass(self):
         for warning in ("status", "unsupported", "regularization", "opening"):
             report = model()
@@ -86,11 +110,59 @@ class RoofMemberReviewTests(unittest.TestCase):
                 result = review_roof_member_forces(example(), report)["groups"][0]["checks"][0]
                 self.assertEqual(result["comparison"], "inconclusive_model_review_required")
 
-    def test_missing_bar_case_and_inconsistent_opening_are_rejected(self):
+    def test_missing_case_factor_and_evidence_preserve_independent_results(self):
+        data = example()
+        del data["groups"][0]["case_factors"][0]["factor"]
+        data["groups"][0]["case_factors"][1]["evidence"] = None
+        wind, seismic = review_roof_member_forces(data, model())["groups"][0]["checks"]
+        self.assertIn("factor", wind["missing_inputs"])
+        self.assertEqual(wind["raw_demand_kip"], 10)
+        self.assertIsNone(wind["factored_demand_kip"])
+        self.assertEqual(wind["comparison"], "inconclusive_missing_factor")
+        self.assertIn("evidence", seismic["missing_inputs"])
+        self.assertEqual(seismic["factored_demand_kip"], 60)
+        self.assertEqual(seismic["splice_arithmetic"], "not_evaluated")
+        self.assertEqual(seismic["comparison"], "inconclusive_missing_evidence")
+        data["groups"][0]["case_factors"][0]["factor"] = 1
+        self.assertEqual(review_roof_member_forces(data, model())["groups"][0]["checks"][0]["comparison"],
+                         "meets_supplied_capacities")
+        data["groups"][0]["case_factors"][1]["evidence"] = "synthetic"
+        self.assertEqual(review_roof_member_forces(data, model())["groups"][0]["checks"][1]["comparison"],
+                         "exceeds_supplied_capacity")
+        data["groups"][0]["case_factors"][0]["factor"] = -1
+        with self.assertRaises(InputError):
+            review_roof_member_forces(data, model())
+
+    def test_missing_capacity_or_project_evidence_withholds_comparisons(self):
+        data = example()
+        data["groups"][0]["capacity_evidence"] = None
+        group = review_roof_member_forces(data, model())["groups"][0]
+        self.assertIn("capacity_evidence", group["missing_inputs"])
+        self.assertEqual(group["checks"][1]["factored_demand_kip"], 60)
+        self.assertEqual(group["checks"][1]["comparison"], "inconclusive_missing_evidence")
+        data["groups"][0]["capacity_evidence"] = "synthetic"
+        del data["evidence"]
+        report = review_roof_member_forces(data, model())
+        self.assertIn("evidence", report["missing_inputs"])
+        self.assertEqual(report["groups"][0]["checks"][0]["comparison"], "inconclusive_missing_evidence")
+        data["groups"][0]["capacity_evidence"] = ""
+        with self.assertRaises(InputError):
+            review_roof_member_forces(data, model())
+
+    def test_missing_model_bars_are_partial_but_bad_case_and_opening_fail(self):
         data = example()
         data["groups"][0]["bar_ids"].append("missing")
-        with self.assertRaisesRegex(InputError, "missing selected bars"):
-            review_roof_member_forces(data, model())
+        report = review_roof_member_forces(data, model())["groups"][0]["checks"]
+        wind, seismic = report
+        self.assertEqual(wind["missing_bar_ids"], ["missing"])
+        self.assertIsNone(wind["raw_demand_kip"])
+        self.assertEqual(wind["known_bar_demand_lower_bound_kip"], 10)
+        self.assertEqual(wind["known_factored_demand_lower_bound_kip"], 10)
+        self.assertIsNone(wind["factored_demand_kip"])
+        self.assertEqual(wind["comparison"], "inconclusive_missing_model_bars")
+        self.assertEqual(seismic["known_factored_demand_lower_bound_kip"], 60)
+        self.assertEqual(seismic["splice_arithmetic"], "exceeds_supplied_capacity")
+        self.assertEqual(seismic["comparison"], "exceeds_supplied_capacity")
         data = example()
         data["groups"][0]["case_factors"][0]["case_name"] = "missing"
         with self.assertRaisesRegex(InputError, "absent from the model"):
@@ -116,13 +188,14 @@ class RoofMemberReviewTests(unittest.TestCase):
 
             def __init__(self):
                 self.writes = {}
+                self.data = example()
 
             async def log(self, _message):
                 pass
 
             async def read_file(self, path):
                 if path == "in.yaml":
-                    return yaml.safe_dump(example()).encode()
+                    return yaml.safe_dump(self.data).encode()
                 if path == "model.json":
                     return json.dumps(model()).encode()
                 raise AssertionError(path)
@@ -138,6 +211,12 @@ class RoofMemberReviewTests(unittest.TestCase):
         self.assertIn("Checker status: partial", result)
         self.assertEqual(json.loads(session.writes["out.json"])["groups"][0]["checks"][1]
                          ["splice_arithmetic"], "exceeds_supplied_capacity")
+        session.data["groups"][0]["case_factors"][0]["factor"] = None
+        asyncio.run(agent.run_tool(
+            "review_roof_member_forces", {"input_path": "in.yaml", "output_path": "partial.json"}))
+        checks = json.loads(session.writes["partial.json"])["groups"][0]["checks"]
+        self.assertEqual(checks[0]["comparison"], "inconclusive_missing_factor")
+        self.assertEqual(checks[1]["comparison"], "exceeds_supplied_capacity")
         for path in ("./in.yaml", "./model.json"):
             result = asyncio.run(agent.run_tool(
                 "review_roof_member_forces", {"input_path": "in.yaml", "output_path": path}))

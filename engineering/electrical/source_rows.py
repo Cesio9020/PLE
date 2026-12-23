@@ -23,10 +23,11 @@ def extract_source_rows(data: object, source_bytes: bytes) -> dict[str, Any]:
         "source_path", "source_format", "source_evidence", "header_row",
         "first_data_row", "last_data_row", "columns",
     }
-    check_keys(data, keys, keys | {"sheet_name"}, "input")
+    check_keys(data, keys - {"source_evidence"}, keys | {"sheet_name"}, "input")
     path = text(data["source_path"], "source_path")
     source_format = text(data["source_format"], "source_format")
-    evidence = text(data["source_evidence"], "source_evidence")
+    evidence = text(data["source_evidence"], "source_evidence") if data.get("source_evidence") is not None else None
+    missing_inputs = ["source_evidence"] if evidence is None else []
     if source_format not in ("xlsx", "csv"):
         raise InputError("source_format must be xlsx or csv")
     if (source_format == "xlsx") != ("sheet_name" in data):
@@ -46,7 +47,7 @@ def extract_source_rows(data: object, source_bytes: bytes) -> dict[str, Any]:
         label = f"columns[{index}]"
         column = mapping(raw, label)
         fields = {"name", "column", "expected_header", "unit", "allow_blank"}
-        check_keys(column, fields, fields, label)
+        check_keys(column, fields - {"unit"}, fields, label)
         name = text(column["name"], f"{label}.name")
         letter = text(column["column"], f"{label}.column")
         if not letter.isascii() or not letter.isalpha() or letter != letter.upper():
@@ -64,10 +65,13 @@ def extract_source_rows(data: object, source_bytes: bytes) -> dict[str, Any]:
         allow_blank = column["allow_blank"]
         if not isinstance(allow_blank, bool):
             raise InputError(f"{label}.allow_blank must be a boolean")
+        unit = text(column["unit"], f"{label}.unit") if column.get("unit") is not None else None
+        if unit is None:
+            missing_inputs.append(f"{label}.unit")
         columns.append({
             "name": name, "index": column_index, "column": get_column_letter(column_index),
             "header": text(column["expected_header"], f"{label}.expected_header"),
-            "unit": text(column["unit"], f"{label}.unit"), "allow_blank": allow_blank,
+            "unit": unit, "allow_blank": allow_blank,
         })
 
     def literal(value: object, label: str, allow_blank: bool, is_formula: bool = False) -> object:
@@ -156,7 +160,7 @@ def extract_source_rows(data: object, source_bytes: bytes) -> dict[str, Any]:
         raise InputError("the selected source does not contain every requested data row")
     return {
         "status": "partial", "source_path": path, "source_format": source_format,
-        "source_evidence": evidence, "sha256": sha256(source_bytes).hexdigest(),
+        "source_evidence": evidence, "sha256": sha256(source_bytes).hexdigest(), "missing_inputs": missing_inputs,
         "rows": rows,
         "limitations": (
             "Copies selected literal source values only. CSV values remain text; units are "

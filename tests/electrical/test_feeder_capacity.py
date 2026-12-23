@@ -99,7 +99,7 @@ class FeederCapacityTests(unittest.TestCase):
         with self.assertRaisesRegex(InputError, "requires adjustment_cutoff"):
             review_feeder_capacity(data)
 
-    def test_rejects_duplicate_wrong_feeder_missing_capacity_and_future_dates(self):
+    def test_rejects_duplicate_wrong_feeder_and_future_dates(self):
         data = example()
         data["projects"].append(copy.deepcopy(data["projects"][0]))
         with self.assertRaisesRegex(InputError, "duplicates another project"):
@@ -109,15 +109,38 @@ class FeederCapacityTests(unittest.TestCase):
         obs["feeder"] = "F-2"
         with self.assertRaisesRegex(InputError, "different feeder"):
             review_feeder_capacity(data)
-        obs["feeder"], obs["capacity_kw"] = "F-1", None
-        with self.assertRaisesRegex(InputError, "selected capacity"):
-            review_feeder_capacity(data)
-        obs["capacity_kw"], obs["queue_date"] = 1000, "2025-07-15"
+        obs["feeder"], obs["queue_date"] = "F-1", "2025-07-15"
         with self.assertRaisesRegex(InputError, "queue_date must not be after"):
             review_feeder_capacity(data)
         obs["queue_date"], obs["as_of"] = "2025-02-06", "2025-07-15"
         with self.assertRaisesRegex(InputError, "as_of must not be after review_date"):
             review_feeder_capacity(data)
+
+    def test_missing_deduction_keeps_known_data_but_not_candidate_or_comparison(self):
+        data = example()
+        del data["projects"][1]["observations"][0]["capacity_kw"]
+        known = copy.deepcopy(data["projects"][1])
+        known["id"] = "C"
+        known["observations"][0]["capacity_kw"] = 250
+        data["projects"].append(known)
+        data["reported_claim"] = {
+            "value_kw": 550, "kind": "conditional_candidate", "tolerance_kw": 0, "evidence": "draft",
+        }
+        report = review_feeder_capacity(data)
+        self.assertEqual(report["baseline"]["capacity_kw"], 1800)
+        self.assertEqual(report["known_deductions_kw"], 250)
+        self.assertIsNone(report["deducted_kw"])
+        self.assertIsNone(report["candidate_kw"])
+        self.assertEqual(report["comparison"], "inconclusive")
+        self.assertEqual(report["missing_inputs"],
+                         [{"project_id": "B", "observation_id": "queue", "field": "capacity_kw"}])
+        self.assertEqual(report["reported_claim"]["value_comparison"], "not_evaluated_missing_capacity")
+        self.assertIn("candidate_comparison_inconclusive", report["reported_claim"]["issues"])
+        data["projects"][1]["observations"][0]["capacity_kw"] = 1000
+        report = review_feeder_capacity(data)
+        self.assertEqual(report["missing_inputs"], [])
+        self.assertEqual(report["candidate_kw"], 550)
+        self.assertEqual(report["reported_claim"]["value_comparison"], "matches_selected_candidate")
 
     def test_equal_number_does_not_verify_current_capacity_or_different_baseline(self):
         data = example()
@@ -173,12 +196,15 @@ class FeederCapacityTests(unittest.TestCase):
 
             def __init__(self):
                 self.writes = {}
+                self.missing_capacity = False
 
             async def log(self, _text):
                 pass
 
             async def read_file(self, _path):
                 data = example()
+                if self.missing_capacity:
+                    data["projects"][1]["observations"][0]["capacity_kw"] = None
                 data["reported_claim"] = {
                     "value_kw": 800, "kind": "current_available", "tolerance_kw": 0, "evidence": "letter",
                 }
@@ -197,6 +223,14 @@ class FeederCapacityTests(unittest.TestCase):
         report = json.loads(session.writes["report.json"])
         self.assertEqual(report["candidate_kw"], 800)
         self.assertIn("current_capacity_claim_not_established_by_screen", report["reported_claim"]["issues"])
+        session.missing_capacity = True
+        result = asyncio.run(agent.run_tool(
+            "review_feeder_capacity", {"input_path": "config.yaml", "output_path": "partial.json"},
+        ))
+        self.assertIn("Comparison: inconclusive", result)
+        report = json.loads(session.writes["partial.json"])
+        self.assertIsNone(report["candidate_kw"])
+        self.assertEqual(report["missing_inputs"][0]["project_id"], "B")
         result = asyncio.run(agent.run_tool(
             "review_feeder_capacity", {"input_path": "config.yaml", "output_path": "/work/config.yaml"},
         ))

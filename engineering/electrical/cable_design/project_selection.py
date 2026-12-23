@@ -37,6 +37,13 @@ def _cost_lines(raw_lines: object, prefix: str) -> list[dict[str, object]]:
     return converted
 
 
+def _complete_cost_ledger(data: object) -> dict[str, Any]:
+    ledger = calculate_cable_cost(data)
+    if ledger["missing_inputs"]:
+        raise InputError("cost inputs are incomplete: " + ", ".join(ledger["missing_inputs"]))
+    return ledger
+
+
 def optimize_raceway_project(data: object) -> dict[str, Any]:
     """Find a minimum among supplied individually screened options, within a fixed bound."""
     data = mapping(data, "input")
@@ -97,6 +104,10 @@ def optimize_raceway_project(data: object) -> dict[str, Any]:
             size = text(option["phase_size"], f"{option_label}.phase_size")
             raceway = check_raceway_circuit(option["raceway_check"])
             constraints = check_cable_constraints(option["constraints"])
+            for name, result in (("raceway_check", raceway), ("constraints", constraints)):
+                if result["missing_inputs"]:
+                    raise InputError(f"{option_label}.{name} inputs are incomplete: "
+                                     + ", ".join(result["missing_inputs"]))
             r_inputs = raceway["inputs"]
             c_inputs = constraints["inputs"]
             if ident != raceway["circuit"] or ident != constraints["circuit"] or r_inputs["sets"] != c_inputs["sets"]:
@@ -112,7 +123,7 @@ def optimize_raceway_project(data: object) -> dict[str, Any]:
             line_list = _cost_lines(option["cost_lines"], f"c{ci}o{oi}")
             if not line_list or not any(line.get("category") == "conductor" for line in line_list):
                 raise InputError(f"{option_label}.cost_lines must include conductor footage")
-            ledger = calculate_cable_cost({**cost_base, "lines": line_list})
+            ledger = _complete_cost_ledger({**cost_base, "lines": line_list})
             if Decimal(ledger["conductor_length_ft"]) <= 0:
                 raise InputError(f"{option_label}.cost_lines must include positive conductor footage")
             parsed_options.append({
@@ -124,7 +135,7 @@ def optimize_raceway_project(data: object) -> dict[str, Any]:
     if len(set(sizes.values())) != len(sizes):
         raise InputError("phase sizes with the same area must use one canonical label")
     if fixed:
-        calculate_cable_cost({**cost_base, "lines": fixed})
+        _complete_cost_ledger({**cost_base, "lines": fixed})
 
     parsed_paths = []
     referenced = set()
@@ -203,7 +214,7 @@ def optimize_raceway_project(data: object) -> dict[str, Any]:
         ):
             continue
         ledger_lines = fixed + [line for option in choice for line in option["cost_lines"]]
-        ledger = calculate_cable_cost({**cost_base, "lines": ledger_lines})
+        ledger = _complete_cost_ledger({**cost_base, "lines": ledger_lines})
         total = Decimal(ledger["listed_installed_usd"])
         feasible += 1
         if best_cost is None or total < best_cost:

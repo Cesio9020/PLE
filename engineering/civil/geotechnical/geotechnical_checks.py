@@ -9,6 +9,7 @@ import json
 import math
 from typing import Any
 
+from engineering.common.partial import MissingInputTracker
 from engineering.common.validation import (
     InputError,
     check_keys as _check_keys,
@@ -418,23 +419,53 @@ def calculate_primary_consolidation(data: object) -> dict[str, Any]:
     the foundation-induced stress distribution.
     """
     values = _mapping(data, "input")
-    required = {
+    fields = {
         "settlement_limit_mm",
         "settlement_limit_evidence",
         "numeric_provenance",
         "layers",
     }
-    _check_keys(values, required, required, "input")
-    limit = _number(values["settlement_limit_mm"], "settlement_limit_mm")
-    limit_provenance = _numeric_provenance_map(
-        values["numeric_provenance"],
-        "numeric_provenance",
-        {"settlement_limit_mm": limit},
-        {"settlement_limit_mm": "mm"},
+    _check_keys(values, {"layers"}, fields, "input")
+    missing_inputs = MissingInputTracker()
+    limit = missing_inputs.optional_number(
+        values,
+        "settlement_limit_mm",
+        path="settlement_limit_mm",
+        required_for="primary_component_vs_total_limit",
     )
-    limit_evidence = _text(
-        values["settlement_limit_evidence"], "settlement_limit_evidence"
+    evidence_missing = missing_inputs.is_missing(
+        values,
+        "settlement_limit_evidence",
+        path="settlement_limit_evidence",
+        required_for="primary_component_vs_total_limit",
     )
+    limit_evidence = (
+        None if evidence_missing
+        else _text(values["settlement_limit_evidence"], "settlement_limit_evidence")
+    )
+    limit_provenance: dict[str, dict[str, Any]] = {}
+    if limit is not None:
+        if values.get("numeric_provenance") is None:
+            missing_inputs.is_missing(
+                values,
+                "numeric_provenance",
+                path="numeric_provenance.settlement_limit_mm",
+                required_for="primary_component_vs_total_limit",
+            )
+        else:
+            provenance = _mapping(values["numeric_provenance"], "numeric_provenance")
+            if not missing_inputs.is_missing(
+                provenance,
+                "settlement_limit_mm",
+                path="numeric_provenance.settlement_limit_mm",
+                required_for="primary_component_vs_total_limit",
+            ):
+                limit_provenance = _numeric_provenance_map(
+                    provenance,
+                    "numeric_provenance",
+                    {"settlement_limit_mm": limit},
+                    {"settlement_limit_mm": "mm"},
+                )
     raw_layers = _sequence(values["layers"], "layers")
     if not raw_layers:
         raise InputError("layers must contain at least one layer")
@@ -458,8 +489,11 @@ def calculate_primary_consolidation(data: object) -> dict[str, Any]:
         "settlement_limit_evidence": limit_evidence,
         "numeric_provenance": limit_provenance,
         "primary_component_vs_total_limit": (
-            "exceeds_limit" if total > limit else "does_not_exceed_limit"
+            "not_assessed_missing_inputs"
+            if limit is None or limit_evidence is None or not limit_provenance
+            else "exceeds_limit" if total > limit else "does_not_exceed_limit"
         ),
+        "missing_inputs": missing_inputs.records,
         "comparison_note": (
             "This compares primary consolidation alone with the supplied "
             "total-settlement limit; it is not a total-settlement check."
@@ -493,11 +527,6 @@ def calculate_footing_settlement_review(data: object) -> dict[str, Any]:
         "required_footing_ids",
         "adjacency_schedule_evidence",
         "required_adjacent_pairs",
-        "total_settlement_limit_mm",
-        "total_settlement_limit_evidence",
-        "differential_settlement_limit_mm",
-        "differential_settlement_limit_evidence",
-        "numeric_provenance",
         "footings",
         "adjacent_pairs",
         "monitoring_schedule_evidence",
@@ -505,6 +534,11 @@ def calculate_footing_settlement_review(data: object) -> dict[str, Any]:
         "monitoring_points",
     }
     optional = {
+        "total_settlement_limit_mm",
+        "total_settlement_limit_evidence",
+        "differential_settlement_limit_mm",
+        "differential_settlement_limit_evidence",
+        "numeric_provenance",
         "angular_distortion_limit",
         "angular_distortion_limit_evidence",
         "monitoring_comparisons",
@@ -512,6 +546,7 @@ def calculate_footing_settlement_review(data: object) -> dict[str, Any]:
         "staged_load_history",
     }
     _check_keys(values, required, required | optional, "input")
+    missing_inputs: list[str] = []
 
     schedule_evidence = _text(
         values["footing_schedule_evidence"], "footing_schedule_evidence"
@@ -606,21 +641,31 @@ def calculate_footing_settlement_review(data: object) -> dict[str, Any]:
             "evidence": _text(history["evidence"], "staged_load_history.evidence"),
         }
 
-    total_limit = _number(
-        values["total_settlement_limit_mm"], "total_settlement_limit_mm"
+    total_limit = (
+        _number(values["total_settlement_limit_mm"], "total_settlement_limit_mm")
+        if values.get("total_settlement_limit_mm") is not None else None
     )
-    total_limit_evidence = _text(
-        values["total_settlement_limit_evidence"],
+    total_limit_evidence = (
+        _text(values["total_settlement_limit_evidence"], "total_settlement_limit_evidence")
+        if values.get("total_settlement_limit_evidence") is not None else None
+    )
+    differential_limit = (
+        _number(values["differential_settlement_limit_mm"], "differential_settlement_limit_mm")
+        if values.get("differential_settlement_limit_mm") is not None else None
+    )
+    differential_limit_evidence = (
+        _text(values["differential_settlement_limit_evidence"],
+              "differential_settlement_limit_evidence")
+        if values.get("differential_settlement_limit_evidence") is not None else None
+    )
+    for field in (
+        "total_settlement_limit_mm",
         "total_settlement_limit_evidence",
-    )
-    differential_limit = _number(
-        values["differential_settlement_limit_mm"],
         "differential_settlement_limit_mm",
-    )
-    differential_limit_evidence = _text(
-        values["differential_settlement_limit_evidence"],
         "differential_settlement_limit_evidence",
-    )
+    ):
+        if values.get(field) is None:
+            missing_inputs.append(f"{field} is not supplied")
     angular_limit: float | None = None
     angular_limit_evidence: str | None = None
     has_angular_limit = "angular_distortion_limit" in values
@@ -637,22 +682,52 @@ def calculate_footing_settlement_review(data: object) -> dict[str, Any]:
             values["angular_distortion_limit_evidence"],
             "angular_distortion_limit_evidence",
         )
-    criteria_values = {
-        "total_settlement_limit_mm": total_limit,
-        "differential_settlement_limit_mm": differential_limit,
-    }
-    criteria_units = {
-        "total_settlement_limit_mm": "mm",
-        "differential_settlement_limit_mm": "mm",
-    }
+    criteria_values: dict[str, float] = {}
+    criteria_units: dict[str, str] = {}
+    if total_limit is not None:
+        criteria_values["total_settlement_limit_mm"] = total_limit
+        criteria_units["total_settlement_limit_mm"] = "mm"
+    if differential_limit is not None:
+        criteria_values["differential_settlement_limit_mm"] = differential_limit
+        criteria_units["differential_settlement_limit_mm"] = "mm"
     if angular_limit is not None:
         criteria_values["angular_distortion_limit"] = angular_limit
         criteria_units["angular_distortion_limit"] = "dimensionless"
-    criteria_provenance = _numeric_provenance_map(
-        values["numeric_provenance"],
-        "numeric_provenance",
-        criteria_values,
-        criteria_units,
+    supplied_criteria_provenance = (
+        _mapping(values["numeric_provenance"], "numeric_provenance")
+        if values.get("numeric_provenance") is not None else {}
+    )
+    unmatched_provenance = set(supplied_criteria_provenance) - set(criteria_values)
+    if unmatched_provenance:
+        raise InputError(
+            "numeric_provenance contains values without supplied criteria: "
+            + ", ".join(sorted(unmatched_provenance))
+        )
+    criteria_provenance: dict[str, dict[str, Any]] = {}
+    for field, criterion_value in criteria_values.items():
+        if field not in supplied_criteria_provenance:
+            missing_inputs.append(f"numeric_provenance.{field} is not supplied")
+            continue
+        criteria_provenance.update(_numeric_provenance_map(
+            {field: supplied_criteria_provenance[field]},
+            "numeric_provenance",
+            {field: criterion_value},
+            {field: criteria_units[field]},
+        ))
+    total_criterion_ready = (
+        total_limit is not None
+        and total_limit_evidence is not None
+        and "total_settlement_limit_mm" in criteria_provenance
+    )
+    differential_criterion_ready = (
+        differential_limit is not None
+        and differential_limit_evidence is not None
+        and "differential_settlement_limit_mm" in criteria_provenance
+    )
+    angular_criterion_ready = (
+        angular_limit is not None
+        and angular_limit_evidence is not None
+        and "angular_distortion_limit" in criteria_provenance
     )
 
     raw_footings = _sequence(values["footings"], "footings")
@@ -708,7 +783,6 @@ def calculate_footing_settlement_review(data: object) -> dict[str, Any]:
             }
         footing_inputs[footing_id] = footing
 
-    missing_inputs: list[str] = []
     if expected_mappings is not None:
         for point_id in required_monitor_ids:
             if point_id not in expected_mappings:
@@ -738,17 +812,18 @@ def calculate_footing_settlement_review(data: object) -> dict[str, Any]:
                 if not layers:
                     missing.append("verified clay-layer inputs and stress increases")
                 else:
-                    candidate_report = calculate_primary_consolidation(
-                        {
-                            "settlement_limit_mm": total_limit,
-                            "settlement_limit_evidence": total_limit_evidence,
-                            "numeric_provenance": {
-                                "settlement_limit_mm": criteria_provenance[
-                                    "total_settlement_limit_mm"
-                                ]
-                            },
-                            "layers": layers,
+                    primary_input: dict[str, Any] = {"layers": layers}
+                    if "total_settlement_limit_mm" in values:
+                        primary_input["settlement_limit_mm"] = total_limit
+                    if "total_settlement_limit_evidence" in values:
+                        primary_input["settlement_limit_evidence"] = total_limit_evidence
+                    if "total_settlement_limit_mm" in supplied_criteria_provenance:
+                        primary_input["numeric_provenance"] = {
+                            "settlement_limit_mm":
+                                supplied_criteria_provenance["total_settlement_limit_mm"]
                         }
+                    candidate_report = calculate_primary_consolidation(
+                        primary_input
                     )
                     scope = footing_scopes.get(footing_id)
                     if scope is None:
@@ -811,9 +886,12 @@ def calculate_footing_settlement_review(data: object) -> dict[str, Any]:
             "predicted_total_vs_limit": (
                 "exceeds_limit"
                 if predicted_total_mm is not None
+                and total_criterion_ready
                 and predicted_total_mm > total_limit
                 else (
                     "does_not_exceed_limit"
+                    if predicted_total_mm is not None and total_criterion_ready
+                    else "not_assessed_missing_criteria"
                     if predicted_total_mm is not None
                     else "not_assessed_missing_inputs"
                 )
@@ -880,7 +958,9 @@ def calculate_footing_settlement_review(data: object) -> dict[str, Any]:
             differential_mm = abs(total_a - total_b)
             angular_distortion = differential_mm / (1000 * spacing_m)
             differential_status = (
-                "exceeds_limit"
+                "not_assessed_missing_criteria"
+                if not differential_criterion_ready
+                else "exceeds_limit"
                 if differential_mm > differential_limit
                 else "does_not_exceed_limit"
             )
@@ -888,7 +968,9 @@ def calculate_footing_settlement_review(data: object) -> dict[str, Any]:
                 "not_assessed_no_limit"
                 if angular_limit is None
                 else (
-                    "exceeds_limit"
+                    "not_assessed_missing_criteria"
+                    if not angular_criterion_ready
+                    else "exceeds_limit"
                     if angular_distortion > angular_limit
                     else "does_not_exceed_limit"
                 )

@@ -31,29 +31,41 @@ def analyze_cfd_log(data: object, source: bytes) -> dict[str, Any]:
     data = mapping(data, "input")
     required = {"log_path", "fields", "window_start", "time_basis", "diameter_m",
                 "frequency_coefficient", "correlation_source"}
-    check_keys(data, required, required | {"observed_period_s", "period_source"}, "input")
+    optional_inputs = {"window_start", "diameter_m", "frequency_coefficient"}
+    check_keys(data, required - optional_inputs, required | {"observed_period_s", "period_source"}, "input")
     path = text(data["log_path"], "log_path")
     time_basis = text(data["time_basis"], "time_basis")
     if time_basis not in {"iteration", "physical_s"}:
         raise InputError("time_basis must be iteration or physical_s")
-    window = number(data["window_start"], "window_start", allow_zero=True)
+    missing_inputs = [key for key in ("window_start", "diameter_m", "frequency_coefficient")
+                      if data.get(key) is None]
+    window = (number(data["window_start"], "window_start", allow_zero=True)
+              if data.get("window_start") is not None else None)
     fields = [text(x, "fields item") for x in sequence(data["fields"], "fields")]
     if not fields or len(fields) > 100 or len(set(fields)) != len(fields):
         raise InputError("fields must contain 1 to 100 distinct field names")
-    if ("observed_period_s" in data) != ("period_source" in data):
-        raise InputError("observed_period_s and period_source must be supplied together")
-    diameter = number(data["diameter_m"], "diameter_m")
-    coefficient = number(data["frequency_coefficient"], "frequency_coefficient")
-    frequency = _finite(coefficient / math.sqrt(diameter), "expected frequency")
-    if frequency <= 0:
+    diameter = number(data["diameter_m"], "diameter_m") if data.get("diameter_m") is not None else None
+    coefficient = (number(data["frequency_coefficient"], "frequency_coefficient")
+                   if data.get("frequency_coefficient") is not None else None)
+    frequency = (_finite(coefficient / math.sqrt(diameter), "expected frequency")
+                 if coefficient is not None and diameter is not None else None)
+    if frequency is not None and frequency <= 0:
         raise InputError("expected frequency is outside the supported numeric range")
-    period = _finite(1 / frequency, "expected period")
+    period = _finite(1 / frequency, "expected period") if frequency is not None else None
     observed = None
-    if "observed_period_s" in data:
-        value = number(data["observed_period_s"], "observed_period_s")
-        observed = {"period_s": value, "frequency_hz": _finite(1 / value, "observed frequency"),
-                    "period_difference_percent": _finite(100 * (value - period) / period, "period difference"),
-                    "source": text(data["period_source"], "period_source")}
+    if "observed_period_s" in data or "period_source" in data:
+        source_reference = text(data["period_source"], "period_source") if data.get("period_source") is not None else None
+        value = (number(data["observed_period_s"], "observed_period_s")
+                 if data.get("observed_period_s") is not None else None)
+        if value is not None and source_reference is None:
+            raise InputError("observed_period_s requires period_source")
+        if value is None:
+            missing_inputs.append("observed_period_s")
+        if source_reference is None:
+            missing_inputs.append("period_source")
+        observed = {"period_s": value, "frequency_hz": _finite(1 / value, "observed frequency") if value is not None else None,
+                    "period_difference_percent": _finite(100 * (value - period) / period, "period difference")
+                    if value is not None and period is not None else None, "source": source_reference}
     time_pattern = re.compile(rf"^\s*Time\s*=\s*({_NUMBER})\s*$")
     residual_pattern = re.compile(
         rf"^\s*[^:]+:\s*Solving for\s+(\S+),\s*Initial residual\s*=\s*({_NUMBER}),"
@@ -83,18 +95,21 @@ def analyze_cfd_log(data: object, source: bytes) -> dict[str, Any]:
             final = _finite(float(match.group(3)), "final residual")
             if initial < 0 or final < 0:
                 raise InputError("log residuals must be non-negative")
-            if current_time >= window:
+            if window is not None and current_time >= window:
                 summaries[match.group(1)].append({"time": current_time, "initial": initial, "final": final})
     result = []
     for field, samples in summaries.items():
-        if not samples:
+        if window is None:
+            result.append({"field": field, "status": "not_evaluated_missing_inputs", "sample_count": None})
+        elif not samples:
             result.append({"field": field, "status": "no_samples_in_window", "sample_count": 0})
         else:
             result.append({"field": field, "status": "observed", "sample_count": len(samples),
                            "initial_min": min(x["initial"] for x in samples),
                            "initial_max": max(x["initial"] for x in samples),
                            "first": samples[0], "last": samples[-1]})
-    return {"status": "partial", "log_path": path, "log_sha256": sha256(source).hexdigest(),
+    return {"status": "partial", "missing_inputs": missing_inputs, "log_path": path,
+            "log_sha256": sha256(source).hexdigest(),
             "time_basis": time_basis, "window_start": window, "residuals": result,
             "last_clock_time_s": clock, "diameter_m": diameter,
             "frequency_coefficient": coefficient, "correlation_source": text(data["correlation_source"], "correlation_source"),
@@ -153,40 +168,50 @@ def review_cfd_configuration(data: object, source: bytes) -> dict[str, Any]:
         raise InputError("rules must contain 1 to 100 entries")
     results = []
     seen = set()
+    missing_inputs = []
     for index, raw in enumerate(rules):
         label = f"rules[{index}]"
         item = mapping(raw, label)
         keys = {"key", "operator", "expected", "source"}
-        check_keys(item, keys, keys, label)
+        check_keys(item, {"key", "source"}, keys, label)
         key = text(item["key"], f"{label}.key")
-        operator = text(item["operator"], f"{label}.operator")
-        if (key, operator) in seen:
+        missing = [field for field in ("operator", "expected") if item.get(field) is None]
+        missing_inputs.extend(f"{label}.{field}" for field in missing)
+        operator = text(item["operator"], f"{label}.operator") if item.get("operator") is not None else None
+        if operator is not None and (key, operator) in seen:
             raise InputError(f"{label} duplicates a rule")
-        seen.add((key, operator))
-        if operator not in {"equals", "at_most", "at_least"}:
+        if operator is not None:
+            seen.add((key, operator))
+        if operator is not None and operator not in {"equals", "at_most", "at_least"}:
             raise InputError(f"{label}.operator must be equals, at_most or at_least")
-        expected: str | float
-        if operator == "equals":
+        expected: str | float | None = None
+        if item.get("expected") is not None and (operator == "equals" or (
+                operator is None and isinstance(item["expected"], str))):
             expected = text(item["expected"], f"{label}.expected")
-            actual = dictionary.get(key)
-            status = "missing" if actual is None else ("matches" if actual == expected else "differs")
-        else:
-            expected_number = number(item["expected"], f"{label}.expected", allow_zero=True)
-            expected = expected_number
-            actual = dictionary.get(key)
-            if actual is None:
-                status = "missing"
-            elif not re.fullmatch(_NUMBER, actual):
+        elif item.get("expected") is not None:
+            expected = number(item["expected"], f"{label}.expected", allow_zero=True)
+        actual = dictionary.get(key)
+        if missing:
+            status = "not_evaluated_missing_inputs"
+        elif actual is None:
+            status = "missing"
+        elif operator == "equals":
+            status = "matches" if actual == expected else "differs"
+        elif operator in {"at_most", "at_least"} and isinstance(expected, float):
+            if not re.fullmatch(_NUMBER, actual):
                 status = "not_numeric"
             else:
                 value = _finite(float(actual), f"dictionary {key}")
-                matches = value <= expected_number if operator == "at_most" else value >= expected_number
+                matches = value <= expected if operator == "at_most" else value >= expected
                 status = "matches" if matches else "differs"
+        else:
+            raise InputError(f"{label} has an invalid operator and expected value")
         results.append({"key": key, "operator": operator, "expected": expected,
                         "actual": actual, "comparison": status,
+                        "missing_inputs": missing,
                         "source": text(item["source"], f"{label}.source")})
     return {"status": "partial", "dictionary_path": path, "dictionary_sha256": sha256(source).hexdigest(),
-            "rules": results,
+            "missing_inputs": missing_inputs, "rules": results,
             "limitations": "Only listed caller-supplied rules and top-level scalar entries are checked. "
             "Nested dictionaries, other case files, solver behaviour, source applicability and full compliance "
             "are not evaluated. Includes, macros, quotes and complex top-level entries are rejected."}
@@ -220,7 +245,8 @@ def review_cfd_mesh(data: object) -> dict[str, Any]:
                 "run_treatment", "study_treatment", "heat_release_w", "density_kg_m3",
                 "specific_heat_j_kg_k", "temperature_k", "gravity_m_s2", "cell_size_m",
                 "index_min", "index_max", "criteria_source"}
-    check_keys(data, required, required | {
+    band_fields = {"index_min", "index_max"}
+    check_keys(data, required - band_fields, required | {
         "resolved_tke", "refinement", "probe_region", "ambient_scenarios", "reported_basis",
     }, "input")
     run_mesh = None if data["run_mesh_id"] is None else text(data["run_mesh_id"], "run_mesh_id")
@@ -232,9 +258,16 @@ def review_cfd_mesh(data: object) -> dict[str, Any]:
             raise InputError(f"{key} must be LES, RANS or unknown")
     values = {key: number(data[key], key) for key in (
         "heat_release_w", "density_kg_m3", "specific_heat_j_kg_k", "temperature_k",
-        "gravity_m_s2", "cell_size_m", "index_min", "index_max")}
-    if values["index_min"] > values["index_max"]:
+        "gravity_m_s2", "cell_size_m")}
+    missing_inputs = [key for key in ("index_min", "index_max") if data.get(key) is None]
+    index_min = number(data["index_min"], "index_min") if data.get("index_min") is not None else None
+    index_max = number(data["index_max"], "index_max") if data.get("index_max") is not None else None
+    if index_min is not None and index_max is not None and index_min > index_max:
         raise InputError("index_min must not exceed index_max")
+
+    def within_band(value: float) -> bool | None:
+        return index_min <= value <= index_max if index_min is not None and index_max is not None else None
+
     diameter = _plume_diameter(values["heat_release_w"], values["density_kg_m3"],
                                values["specific_heat_j_kg_k"], values["temperature_k"],
                                values["gravity_m_s2"])
@@ -264,7 +297,7 @@ def review_cfd_mesh(data: object) -> dict[str, Any]:
                       "linear_factor_per_level": factor, "nominal_local_cell_m": local_cell,
                       "background_resolution_index": _resolution_index(diameter, background),
                       "nominal_local_resolution_index": local_index,
-                      "local_index_within_supplied_band": values["index_min"] <= local_index <= values["index_max"],
+                      "local_index_within_supplied_band": within_band(local_index),
                       "representative_scale_review": (
                           "required" if local_cell != background else "no_scale_difference_reported"),
                       "source": text(raw["source"], "refinement.source")}
@@ -312,7 +345,7 @@ def review_cfd_mesh(data: object) -> dict[str, Any]:
                               "source": text(item["source"], f"{label}.source"),
                               "characteristic_diameter_m": new_diameter, "resolution_index": new_index,
                               "diameter_change_percent": _finite(100 * (new_diameter / diameter - 1), "diameter change"),
-                              "index_within_supplied_band": values["index_min"] <= new_index <= values["index_max"],
+                              "index_within_supplied_band": within_band(new_index),
                               "nominal_local_resolution_index": (
                                   _resolution_index(new_diameter, refinement["nominal_local_cell_m"])
                                   if refinement is not None else None)})
@@ -328,27 +361,36 @@ def review_cfd_mesh(data: object) -> dict[str, Any]:
     if "resolved_tke" in data:
         raw = mapping(data["resolved_tke"], "resolved_tke")
         keys = {"fraction", "minimum_fraction", "averaging_periods", "minimum_periods", "source"}
-        check_keys(raw, keys, keys, "resolved_tke")
-        fraction = number(raw["fraction"], "resolved_tke.fraction", allow_zero=True)
-        minimum = number(raw["minimum_fraction"], "resolved_tke.minimum_fraction", allow_zero=True)
-        periods = number(raw["averaging_periods"], "resolved_tke.averaging_periods", allow_zero=True)
-        required_periods = number(raw["minimum_periods"], "resolved_tke.minimum_periods")
-        if fraction > 1 or minimum > 1:
+        check_keys(raw, {"source"}, keys, "resolved_tke")
+        tke_missing = [key for key in ("fraction", "minimum_fraction", "averaging_periods", "minimum_periods")
+                       if raw.get(key) is None]
+        missing_inputs.extend(f"resolved_tke.{key}" for key in tke_missing)
+        fraction = (number(raw["fraction"], "resolved_tke.fraction", allow_zero=True)
+                    if raw.get("fraction") is not None else None)
+        minimum = (number(raw["minimum_fraction"], "resolved_tke.minimum_fraction", allow_zero=True)
+                   if raw.get("minimum_fraction") is not None else None)
+        periods = (number(raw["averaging_periods"], "resolved_tke.averaging_periods", allow_zero=True)
+                   if raw.get("averaging_periods") is not None else None)
+        required_periods = (number(raw["minimum_periods"], "resolved_tke.minimum_periods")
+                            if raw.get("minimum_periods") is not None else None)
+        if (fraction is not None and fraction > 1) or (minimum is not None and minimum > 1):
             raise InputError("resolved TKE fractions must be between 0 and 1")
         tke = {"fraction": fraction, "minimum_fraction": minimum, "averaging_periods": periods,
-               "minimum_periods": required_periods, "fraction_meets_limit": fraction >= minimum,
-               "window_meets_limit": periods >= required_periods,
+               "minimum_periods": required_periods, "missing_inputs": tke_missing,
+               "fraction_meets_limit": fraction >= minimum if fraction is not None and minimum is not None else None,
+               "window_meets_limit": periods >= required_periods if periods is not None and required_periods is not None else None,
                "source": text(raw["source"], "resolved_tke.source")}
     identity = "unknown" if run_mesh is None or study_mesh is None else (
         "matches_unverified" if run_mesh == study_mesh else "different")
-    return {"status": "partial", "run_mesh_id": run_mesh, "study_mesh_id": study_mesh,
+    return {"status": "partial", "missing_inputs": missing_inputs, "run_mesh_id": run_mesh, "study_mesh_id": study_mesh,
             "run_mesh_source": text(data["run_mesh_source"], "run_mesh_source"),
             "study_mesh_source": text(data["study_mesh_source"], "study_mesh_source"),
             "mesh_identity": identity, "run_treatment": treatments["run_treatment"],
-            "study_treatment": treatments["study_treatment"], "inputs": values,
+            "study_treatment": treatments["study_treatment"],
+            "inputs": {**values, "index_min": index_min, "index_max": index_max},
             "criteria_source": text(data["criteria_source"], "criteria_source"),
             "characteristic_diameter_m": diameter, "resolution_index": index,
-            "index_within_supplied_band": values["index_min"] <= index <= values["index_max"],
+            "index_within_supplied_band": within_band(index),
             "resolved_tke": tke, "refinement": refinement, "probe_region": probe_region,
             "ambient_scenarios": scenarios, "reported_basis": reported_basis,
             "les_evidence_applicable_to_run": "possible_unverified" if (
@@ -365,12 +407,16 @@ def estimate_cfd_runtime(data: object) -> dict[str, Any]:
     data = mapping(data, "input")
     required = {"benchmark_wall_s", "benchmark_simulated_s", "target_simulated_s",
                 "case_count", "benchmark_source", "conditions"}
-    check_keys(data, required, required | {"time_step", "courant"}, "input")
-    wall = number(data["benchmark_wall_s"], "benchmark_wall_s")
-    simulated = number(data["benchmark_simulated_s"], "benchmark_simulated_s")
-    target = number(data["target_simulated_s"], "target_simulated_s")
-    count = data["case_count"]
-    if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= 100000:
+    numeric_fields = {"benchmark_wall_s", "benchmark_simulated_s", "target_simulated_s", "case_count"}
+    check_keys(data, required - numeric_fields, required | {"time_step", "courant"}, "input")
+    missing_inputs = [key for key in ("benchmark_wall_s", "benchmark_simulated_s", "target_simulated_s", "case_count")
+                      if data.get(key) is None]
+    wall = number(data["benchmark_wall_s"], "benchmark_wall_s") if data.get("benchmark_wall_s") is not None else None
+    simulated = (number(data["benchmark_simulated_s"], "benchmark_simulated_s")
+                 if data.get("benchmark_simulated_s") is not None else None)
+    target = number(data["target_simulated_s"], "target_simulated_s") if data.get("target_simulated_s") is not None else None
+    count = data.get("case_count")
+    if count is not None and (isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= 100000):
         raise InputError("case_count must be an integer from 1 to 100000")
     conditions = []
     for i, raw in enumerate(sequence(data["conditions"], "conditions")):
@@ -390,19 +436,28 @@ def estimate_cfd_runtime(data: object) -> dict[str, Any]:
         if key in data:
             entry = mapping(data[key], key)
             keys = {"observed", "limit", "source"}
-            check_keys(entry, keys, keys, key)
-            observed = number(entry["observed"], f"{key}.observed", allow_zero=True)
-            limit = number(entry["limit"], f"{key}.limit")
+            check_keys(entry, {"source"}, keys, key)
+            missing = [field for field in ("observed", "limit") if entry.get(field) is None]
+            missing_inputs.extend(f"{key}.{field}" for field in missing)
+            observed = (number(entry["observed"], f"{key}.observed", allow_zero=True)
+                        if entry.get("observed") is not None else None)
+            limit = number(entry["limit"], f"{key}.limit") if entry.get("limit") is not None else None
             metrics[key] = {"observed": observed, "limit": limit,
-                            "margin": _finite(limit - observed, f"{key} margin"),
-                            "within_limit": observed <= limit,
+                            "missing_inputs": missing,
+                            "margin": _finite(limit - observed, f"{key} margin")
+                            if observed is not None and limit is not None else None,
+                            "within_limit": observed <= limit
+                            if observed is not None and limit is not None else None,
                             "source": text(entry["source"], f"{key}.source")}
-    per_case = _finite(wall / simulated * target, "projected case wall clock")
-    total = _finite(per_case * count, "projected matrix wall clock")
+    per_case = (_finite(wall / simulated * target, "projected case wall clock")
+                if wall is not None and simulated is not None and target is not None else None)
+    total = _finite(per_case * count, "projected matrix wall clock") if per_case is not None and count is not None else None
     state = "not_met" if (any(item["status"] == "not_met" for item in conditions)
-                          or any(not item["within_limit"] for item in metrics.values())) else (
-        "unknown" if any(item["status"] == "unknown" for item in conditions) else "met_by_caller")
-    return {"status": "partial", "benchmark_source": text(data["benchmark_source"], "benchmark_source"),
+                          or any(item["within_limit"] is False for item in metrics.values())) else (
+        "unknown" if (any(item["status"] == "unknown" for item in conditions)
+                      or any(item["within_limit"] is None for item in metrics.values())) else "met_by_caller")
+    return {"status": "partial", "missing_inputs": missing_inputs,
+            "benchmark_source": text(data["benchmark_source"], "benchmark_source"),
             "benchmark_wall_s": wall, "benchmark_simulated_s": simulated,
             "target_simulated_s": target, "case_count": count,
             "projected_case_wall_s": per_case, "projected_matrix_wall_s": total,

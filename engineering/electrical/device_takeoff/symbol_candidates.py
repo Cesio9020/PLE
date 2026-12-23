@@ -51,12 +51,16 @@ def find_symbol_candidates(data: object, template_bytes: bytes, plan_bytes: byte
         "template_path", "plan_path", "template_evidence", "plan_evidence", "symbol_label",
         "template_box_px", "search_box_px", "minimum_score", "minimum_spacing_px", "max_candidates",
     }
-    check_keys(data, fields, fields, "input")
+    optional = {"template_evidence", "plan_evidence", "symbol_label"}
+    check_keys(data, fields - optional, fields, "input")
     template_path = text(data["template_path"], "template_path")
     plan_path = text(data["plan_path"], "plan_path")
-    template_evidence = text(data["template_evidence"], "template_evidence")
-    plan_evidence = text(data["plan_evidence"], "plan_evidence")
-    symbol = text(data["symbol_label"], "symbol_label")
+    template_evidence = (text(data["template_evidence"], "template_evidence")
+                         if data.get("template_evidence") is not None else None)
+    plan_evidence = text(data["plan_evidence"], "plan_evidence") if data.get("plan_evidence") is not None else None
+    symbol = text(data["symbol_label"], "symbol_label") if data.get("symbol_label") is not None else None
+    missing_inputs = [key for key in ("template_evidence", "plan_evidence", "symbol_label")
+                      if data.get(key) is None]
     template_box = _box(data["template_box_px"], "template_box_px")
     search_box = _box(data["search_box_px"], "search_box_px")
     tw, th = template_box[2] - template_box[0], template_box[3] - template_box[1]
@@ -128,7 +132,7 @@ def find_symbol_candidates(data: object, template_bytes: bytes, plan_bytes: byte
     return {
         "status": "partial", "symbol_label": symbol, "template_path": template_path, "plan_path": plan_path,
         "template_sha256": sha256(template_bytes).hexdigest(), "plan_sha256": sha256(plan_bytes).hexdigest(),
-        "template_evidence": template_evidence, "plan_evidence": plan_evidence,
+        "template_evidence": template_evidence, "plan_evidence": plan_evidence, "missing_inputs": missing_inputs,
         "template_box_px": list(template_box), "search_box_px": list(search_box),
         "minimum_score": threshold, "minimum_spacing_px": spacing,
         "truncated": truncated, "candidates": candidates,

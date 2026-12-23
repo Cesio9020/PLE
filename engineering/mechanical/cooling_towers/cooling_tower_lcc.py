@@ -59,6 +59,9 @@ def calculate_cooling_tower_lcc(data: object) -> dict[str, Any]:
         initial = _amount(item["initial_cost_usd"], f"{label}.initial_cost_usd")
         periods = sequence(item["periods"], f"{label}.periods")
         annual = {}
+        missing_inputs = []
+        wastewater_incomplete_years = []
+        demand_incomplete_years = []
         period_fields = {
             "start_year", "end_year", "electricity_kwh", "electricity_usd_per_kwh",
             "water_m3", "water_usd_per_m3", "maintenance_usd", "other_usd", "evidence",
@@ -69,10 +72,6 @@ def calculate_cooling_tower_lcc(data: object) -> dict[str, Any]:
             name = f"{label}.periods[{n}]"
             period = mapping(raw_period, name)
             check_keys(period, period_fields, period_fields | wastewater_fields | demand_fields, name)
-            if bool(wastewater_fields & period.keys()) and not wastewater_fields <= period.keys():
-                raise InputError(f"{name} must supply both wastewater_m3 and wastewater_usd_per_m3")
-            if bool(demand_fields & period.keys()) and not demand_fields <= period.keys():
-                raise InputError(f"{name} must supply all demand-charge fields")
             start = _year(period["start_year"], f"{name}.start_year", years)
             end = _year(period["end_year"], f"{name}.end_year", years)
             if end < start:
@@ -82,27 +81,29 @@ def calculate_cooling_tower_lcc(data: object) -> dict[str, Any]:
             electricity_rate = _amount(period["electricity_usd_per_kwh"], f"{name}.electricity_usd_per_kwh")
             water = _amount(period["water_m3"], f"{name}.water_m3")
             water_rate = _amount(period["water_usd_per_m3"], f"{name}.water_usd_per_m3")
-            wastewater = (
-                _amount(period["wastewater_m3"], f"{name}.wastewater_m3")
-                if wastewater_fields <= period.keys() else None
-            )
-            wastewater_rate = (
-                _amount(period["wastewater_usd_per_m3"], f"{name}.wastewater_usd_per_m3")
-                if wastewater_fields <= period.keys() else None
-            )
-            peak_demand = (
-                _amount(period["peak_demand_kw"], f"{name}.peak_demand_kw")
-                if demand_fields <= period.keys() else None
-            )
-            demand_rate = (
-                _amount(period["demand_usd_per_kw_month"], f"{name}.demand_usd_per_kw_month")
-                if demand_fields <= period.keys() else None
-            )
+            wastewater_supplied = bool(wastewater_fields & period.keys())
+            wastewater_missing = ([key for key in sorted(wastewater_fields)
+                                   if key not in period or period[key] is None]
+                                  if wastewater_supplied else [])
+            wastewater = (_amount(period["wastewater_m3"], f"{name}.wastewater_m3")
+                          if period.get("wastewater_m3") is not None else None)
+            wastewater_rate = (_amount(period["wastewater_usd_per_m3"], f"{name}.wastewater_usd_per_m3")
+                               if period.get("wastewater_usd_per_m3") is not None else None)
+            demand_supplied = bool(demand_fields & period.keys())
+            demand_missing = ([key for key in sorted(demand_fields)
+                               if key not in period or period[key] is None]
+                              if demand_supplied else [])
+            peak_demand = (_amount(period["peak_demand_kw"], f"{name}.peak_demand_kw")
+                           if period.get("peak_demand_kw") is not None else None)
+            demand_rate = (_amount(period["demand_usd_per_kw_month"], f"{name}.demand_usd_per_kw_month")
+                           if period.get("demand_usd_per_kw_month") is not None else None)
             months = period.get("billing_months")
-            if demand_fields <= period.keys() and (
+            if months is not None and (
                 isinstance(months, bool) or not isinstance(months, int) or not 0 <= months <= 12
             ):
                 raise InputError(f"{name}.billing_months must be an integer from 0 to 12")
+            for key in wastewater_missing + demand_missing:
+                missing_inputs.append(f"{name}.{key}")
             maintenance = _amount(period["maintenance_usd"], f"{name}.maintenance_usd")
             other = _amount(period["other_usd"], f"{name}.other_usd")
             for year in range(start, end + 1):
@@ -118,7 +119,7 @@ def calculate_cooling_tower_lcc(data: object) -> dict[str, Any]:
                     "billing_months": months,
                     "demand_usd": (
                         peak_demand * demand_rate * months
-                        if peak_demand is not None and demand_rate is not None and months is not None else None
+                        if demand_supplied and not demand_missing else None
                     ),
                     "water_m3": water,
                     "water_usd_per_m3": water_rate,
@@ -127,12 +128,19 @@ def calculate_cooling_tower_lcc(data: object) -> dict[str, Any]:
                     "wastewater_usd_per_m3": wastewater_rate,
                     "wastewater_usd": (
                         wastewater * wastewater_rate
-                        if wastewater is not None and wastewater_rate is not None else None
+                        if wastewater_supplied and not wastewater_missing else None
                     ),
                     "maintenance_usd": maintenance,
                     "other_usd": other,
                     "events": [],
+                    "missing_inputs": [
+                        f"{name}.{key}" for key in wastewater_missing + demand_missing
+                    ],
                 }
+                if wastewater_missing:
+                    wastewater_incomplete_years.append(year)
+                if demand_missing:
+                    demand_incomplete_years.append(year)
         missing = [year for year in range(1, years + 1) if year not in annual]
         if missing:
             raise InputError(f"{label}.periods do not cover years: {', '.join(map(str, missing))}")
@@ -155,7 +163,7 @@ def calculate_cooling_tower_lcc(data: object) -> dict[str, Any]:
                 "evidence": text(event["evidence"], f"{name}.evidence"),
             })
 
-        total = initial
+        known_total = initial
         cash_flows = []
         present_values = {key: Decimal(0) for key in (
             "electricity", "demand", "water", "wastewater", "maintenance",
@@ -164,27 +172,28 @@ def calculate_cooling_tower_lcc(data: object) -> dict[str, Any]:
         for year in range(1, years + 1):
             flow = annual[year]
             factor = discount ** year
-            operating = sum(
+            known_operating = sum(
                 (flow[key] for key in ("electricity_usd", "water_usd", "maintenance_usd", "other_usd")),
                 Decimal(0),
             )
             if flow["wastewater_usd"] is not None:
-                operating += flow["wastewater_usd"]
+                known_operating += flow["wastewater_usd"]
             if flow["demand_usd"] is not None:
-                operating += flow["demand_usd"]
+                known_operating += flow["demand_usd"]
             for category in ("electricity", "demand", "water", "wastewater", "maintenance", "other"):
                 amount = flow[f"{category}_usd"]
                 if amount is not None:
                     present_values[category] += amount / factor
             for event in flow["events"]:
                 present_values[event["kind"]] += event["amount_usd"] / factor
-            net = operating + sum(
+            known_net = known_operating + sum(
                 (-event["amount_usd"] if event["kind"] == "salvage" else event["amount_usd"]
                  for event in flow["events"]),
                 Decimal(0),
             )
-            present = net / factor
-            total += present
+            known_present = known_net / factor
+            known_total += known_present
+            period_incomplete = bool(flow["missing_inputs"])
             cash_flows.append({
                 "year": year,
                 "evidence": flow["evidence"],
@@ -198,22 +207,37 @@ def calculate_cooling_tower_lcc(data: object) -> dict[str, Any]:
                 )},
                 "billing_months": flow["billing_months"],
                 "events": [{**event, "amount_usd": str(event["amount_usd"])} for event in flow["events"]],
-                "net_cost_usd": str(net),
-                "present_value_usd": str(present),
+                "missing_inputs": flow["missing_inputs"],
+                "known_net_cost_usd": str(known_net),
+                "known_present_value_usd": str(known_present),
+                "net_cost_usd": None if period_incomplete else str(known_net),
+                "present_value_usd": None if period_incomplete else str(known_present),
             })
+        complete_cost = not missing_inputs
         results.append({
             "id": ident,
             "evidence": alternative_evidence,
             "initial_cost_usd": str(initial),
             "annual_cash_flows": cash_flows,
-            "present_value_usd": str(total),
-            "present_value_components_usd": {key: str(value) for key, value in present_values.items()},
+            "known_present_value_usd": str(known_total),
+            "present_value_usd": str(known_total) if complete_cost else None,
+            "known_present_value_components_usd": {
+                key: str(value) for key, value in present_values.items()
+            },
+            "present_value_components_usd": {
+                key: (None if (key == "wastewater" and wastewater_incomplete_years)
+                      or (key == "demand" and demand_incomplete_years) else str(value))
+                for key, value in present_values.items()
+            },
+            "missing_inputs": missing_inputs,
             "wastewater_not_separately_provided_years": [
                 year for year in range(1, years + 1) if annual[year]["wastewater_usd"] is None
             ],
+            "wastewater_incomplete_years": wastewater_incomplete_years,
             "demand_not_separately_provided_years": [
                 year for year in range(1, years + 1) if annual[year]["demand_usd"] is None
             ],
+            "demand_incomplete_years": demand_incomplete_years,
         })
 
     result = {
@@ -223,6 +247,11 @@ def calculate_cooling_tower_lcc(data: object) -> dict[str, Any]:
         "dollar_basis": basis,
         "evidence": evidence,
         "alternatives": results,
+        "missing_inputs": [
+            missing
+            for alternative in results
+            for missing in alternative["missing_inputs"]
+        ],
         "limitations": (
             "Cash-flow arithmetic only; initial cost is at year 0 and all other costs "
             "and salvage are at year end. Supplied periods must already reflect the "
@@ -239,8 +268,11 @@ def calculate_cooling_tower_lcc(data: object) -> dict[str, Any]:
         basic = next((item for item in results if item["id"] == basic_id), None)
         if basic is None:
             raise InputError("basic_alternative_id does not match an alternative")
-        base_cost = Decimal(basic["present_value_usd"])
+        base_cost = Decimal(basic["present_value_usd"]) if basic["present_value_usd"] is not None else None
         result["basic_alternative_id"] = basic_id
         for item in results:
-            item["net_savings_usd"] = str(base_cost - Decimal(item["present_value_usd"]))
+            item_cost = Decimal(item["present_value_usd"]) if item["present_value_usd"] is not None else None
+            item["net_savings_usd"] = (
+                str(base_cost - item_cost) if base_cost is not None and item_cost is not None else None
+            )
     return result

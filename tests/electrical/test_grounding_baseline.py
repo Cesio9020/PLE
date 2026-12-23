@@ -36,6 +36,18 @@ def baseline_example():
 
 
 class GroundingBaselineTests(unittest.TestCase):
+    def test_missing_thermal_evidence_does_not_make_candidates_fail(self):
+        data = baseline_example()
+        data["duct_banks"][0]["config"]["evidence"] = None
+        report = check_grounding_baseline(data)
+        self.assertEqual(report["baseline_comparison"], "inconclusive")
+        self.assertIn("duct_banks[0].config.evidence", report["missing_inputs"])
+        self.assertEqual([row["thermal_comparison"] for row in report["candidates"]],
+                         ["inconclusive", "inconclusive"])
+        data["candidates"][0]["insulated_diameter_m"] = 0.1
+        report = check_grounding_baseline(data)
+        self.assertEqual(report["candidates"][0]["thermal_comparison"], "inconclusive")
+
     def test_baseline_changes_with_neighbour_heating(self):
         data = baseline_example()
         result = check_grounding_baseline(data)
@@ -72,6 +84,103 @@ class GroundingBaselineTests(unittest.TestCase):
 
 
 class AmpacityFloorTests(unittest.TestCase):
+    def test_missing_evidence_preserves_independent_floor_and_schedule_results(self):
+        data = {
+            "circuit": "F1", "design_current_a": 125, "corrected_ampacity_a": 140,
+            "device_rating_a": 200, "device_floor_applies": True,
+            "load_evidence": "load", "device_evidence": None,
+            "reported_design_current": {"value_a": 125, "sets": 1, "tolerance_a": 0.01},
+        }
+        report = check_ampacity_floor(data)
+        self.assertEqual(report["required_ampacity_a"], 200)
+        self.assertEqual(report["load_comparison"], "pass")
+        self.assertEqual(report["device_floor_comparison"], "not_evaluated")
+        self.assertEqual(report["ampacity_comparison"], "not_evaluated")
+        self.assertEqual(report["reported_design_current_review"]["load_comparison"], "not_evaluated")
+        self.assertEqual(report["missing_inputs"], [
+            "device_evidence", "applicability_evidence", "reported_design_current.evidence",
+        ])
+        data["applicability_evidence"] = "rule"
+        data["reported_design_current"]["evidence"] = "schedule"
+        report = check_ampacity_floor(data)
+        self.assertEqual(report["reported_design_current_review"]["load_comparison"], "matches")
+        self.assertEqual(report["reported_design_current_review"]["required_comparison"], "not_evaluated")
+        data["device_evidence"] = "device"
+        report = check_ampacity_floor(data)
+        self.assertEqual(report["device_floor_comparison"], "fail")
+        self.assertEqual(report["reported_design_current_review"]["required_comparison"], "below")
+        data["load_evidence"] = None
+        report = check_ampacity_floor(data)
+        self.assertEqual(report["ampacity_comparison"], "fail")
+        self.assertEqual(report["load_comparison"], "not_evaluated")
+        self.assertIsNone(report["reported_design_current_review"]["matches_load_per_set"])
+        data["load_evidence"] = "load"
+        data["device_floor_applies"] = False
+        data["applicability_evidence"] = None
+        self.assertEqual(check_ampacity_floor(data)["device_floor_comparison"], "not_evaluated")
+        data["load_evidence"] = ""
+        with self.assertRaises(InputError):
+            check_ampacity_floor(data)
+
+    def test_partial_inputs_keep_independent_comparisons(self):
+        data = {
+            "circuit": "F1", "design_current_a": 125, "corrected_ampacity_a": 140,
+            "device_rating_a": None, "device_floor_applies": True,
+            "load_evidence": "synthetic load", "device_evidence": "synthetic device",
+            "applicability_evidence": "synthetic criteria",
+        }
+        result = check_ampacity_floor(data)
+        self.assertEqual(result["missing_inputs"], ["device_rating_a"])
+        self.assertEqual(result["load_comparison"], "pass")
+        self.assertEqual(result["device_floor_comparison"], "not_evaluated")
+        self.assertEqual(result["ampacity_comparison"], "not_evaluated")
+        data["device_floor_applies"] = False
+        result = check_ampacity_floor(data)
+        self.assertEqual(result["required_ampacity_a"], 125)
+        self.assertEqual(result["device_floor_comparison"], "not_applicable")
+        self.assertEqual(result["ampacity_comparison"], "pass")
+        data["device_floor_applies"] = None
+        self.assertEqual(check_ampacity_floor(data)["ampacity_comparison"], "not_evaluated")
+        data["corrected_ampacity_a"] = 100
+        self.assertEqual(check_ampacity_floor(data)["ampacity_comparison"], "fail")
+        data.update(design_current_a=None, corrected_ampacity_a=140, device_rating_a=200, device_floor_applies=True)
+        result = check_ampacity_floor(data)
+        self.assertEqual(result["load_comparison"], "not_evaluated")
+        self.assertEqual(result["device_floor_comparison"], "fail")
+        self.assertEqual(result["ampacity_comparison"], "fail")
+        data.update(design_current_a=125, device_rating_a=200)
+        self.assertEqual(check_ampacity_floor(data)["missing_inputs"], [])
+        data["design_current_a"] = None
+        data["device_rating_a"] = 0
+        with self.assertRaises(InputError):
+            check_ampacity_floor(data)
+
+    def test_incomplete_reported_current_review(self):
+        data = {
+            "circuit": "F1", "design_current_a": 540, "corrected_ampacity_a": 650.64,
+            "device_rating_a": 600, "device_floor_applies": True,
+            "load_evidence": "synthetic load", "device_evidence": "synthetic device",
+            "applicability_evidence": "synthetic rule",
+            "reported_design_current": {"value_a": 270, "sets": None, "tolerance_a": 0.01,
+                                        "evidence": "synthetic schedule"},
+        }
+        result = check_ampacity_floor(data)
+        review = result["reported_design_current_review"]
+        self.assertEqual(result["missing_inputs"], ["reported_design_current.sets"])
+        self.assertEqual(review["load_comparison"], "below")
+        self.assertEqual(review["required_comparison"], "below")
+        self.assertIsNone(review["matches_load_per_set"])
+        data["reported_design_current"]["sets"] = 2
+        self.assertTrue(check_ampacity_floor(data)["reported_design_current_review"]["matches_load_per_set"])
+        data["reported_design_current"]["value_a"] = None
+        review = check_ampacity_floor(data)["reported_design_current_review"]
+        self.assertEqual(review["load_comparison"], "not_evaluated")
+        self.assertIsNone(review["matches_load_per_set"])
+        data["reported_design_current"] = None
+        result = check_ampacity_floor(data)
+        self.assertIn("reported_design_current", result["missing_inputs"])
+        self.assertIsNone(result["reported_design_current_review"])
+
     def test_applicable_device_floor_and_motor_exception(self):
         data = {
             "circuit": "F1", "design_current_a": 125, "corrected_ampacity_a": 140,
@@ -160,6 +269,13 @@ class AmpacityFloorTests(unittest.TestCase):
         review = json.loads(session.content)["reported_design_current_review"]
         self.assertEqual(review["required_comparison"], "below")
         self.assertTrue(review["matches_load_per_set"])
+        data["device_floor_applies"] = None
+        asyncio.run(Agent(session).run_tool(
+            "check_ampacity_floor", {"input_path": "in.yaml", "output_path": "out.json"},
+        ))
+        report = json.loads(session.content)
+        self.assertEqual(report["ampacity_comparison"], "not_evaluated")
+        self.assertEqual(report["load_comparison"], "pass")
 
 
 if __name__ == "__main__":

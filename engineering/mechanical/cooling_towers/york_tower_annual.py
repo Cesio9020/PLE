@@ -38,7 +38,7 @@ def calculate_york_tower_annual(
         "fan_motor_efficiency", "fan_drive_efficiency",
         "pump", "scenarios",
     }
-    check_keys(data, keys, keys | {"reset_control", "chiller_model", "water_balance"}, "input")
+    check_keys(data, keys, keys | {"reset_control", "chiller_model", "water_balance", "heat_balance_review"}, "input")
     path = text(data["coefficient_path"], "coefficient_path")
     name = text(data["object_name"], "object_name")
     evidence = text(data["evidence"], "evidence")
@@ -92,18 +92,18 @@ def calculate_york_tower_annual(
     water = None
     if "water_balance" in data:
         water = mapping(data["water_balance"], "water_balance")
-        water_keys = {"cycles_of_concentration", "drift_percent_of_design_flow", "evidence"}
+        water_keys = {"method", "cycles_of_concentration", "drift_percent_of_design_flow", "evidence"}
         check_keys(
             water, water_keys,
-            water_keys | {"method", "barometric_pressure_pa", "design_air_cfm_per_cell"}, "water_balance"
+            water_keys | {"barometric_pressure_pa", "design_air_cfm_per_cell"}, "water_balance"
         )
-        water_method = text(water.get("method", "LOSS-FACTOR"), "water_balance.method")
+        water_method = text(water["method"], "water_balance.method")
         if water_method not in {"LOSS-FACTOR", "SATURATED-EXIT"}:
             raise InputError("water_balance.method must be LOSS-FACTOR or SATURATED-EXIT")
         if water_method == "SATURATED-EXIT":
             check_keys(
-                water, water_keys | {"method", "barometric_pressure_pa", "design_air_cfm_per_cell"},
-                water_keys | {"method", "barometric_pressure_pa", "design_air_cfm_per_cell"}, "water_balance"
+                water, water_keys | {"barometric_pressure_pa", "design_air_cfm_per_cell"},
+                water_keys | {"barometric_pressure_pa", "design_air_cfm_per_cell"}, "water_balance"
             )
             pressure_pa = number(water["barometric_pressure_pa"], "water_balance.barometric_pressure_pa")
             if pressure_pa <= 1000:
@@ -135,6 +135,30 @@ def calculate_york_tower_annual(
     scenarios = sequence(data["scenarios"], "scenarios")
     if not scenarios or len(scenarios) > 10000:
         raise InputError("scenarios must contain between 1 and 10000 entries")
+    heat_review = None
+    if "heat_balance_review" in data:
+        heat_review = mapping(data["heat_balance_review"], "heat_balance_review")
+        fields = {"evidence", "tolerance_btuh"}
+        check_keys(heat_review, fields, fields | {"loads"}, "heat_balance_review")
+        heat_evidence = text(heat_review["evidence"], "heat_balance_review.evidence")
+        heat_tolerance = number(heat_review["tolerance_btuh"], "heat_balance_review.tolerance_btuh", allow_zero=True)
+        loads = {}
+        raw_loads = sequence(heat_review["loads"] if heat_review.get("loads") is not None else [],
+                             "heat_balance_review.loads")
+        if len(raw_loads) > len(scenarios):
+            raise InputError("heat_balance_review.loads cannot exceed the number of scenarios")
+        for raw_load in raw_loads:
+            load = mapping(raw_load, "heat_balance_review load")
+            fields = {"scenario_id", "evidence"}
+            check_keys(load, fields, fields | {"cooling_load_tons"}, "heat_balance_review load")
+            ident = text(load["scenario_id"], "heat_balance_review.scenario_id")
+            if ident in loads:
+                raise InputError("heat_balance_review has a duplicate scenario_id")
+            loads[ident] = {
+                "cooling_load_tons": (number(load["cooling_load_tons"], "cooling_load_tons", allow_zero=True)
+                                      if load.get("cooling_load_tons") is not None else None),
+                "evidence": text(load["evidence"], "heat_balance_review load evidence"),
+            }
     model = _object_from_idf(coefficient_file, name)
     _validate_model(model)
     effective_min = max(min_flow, model[6] * nominal_flow)
@@ -347,6 +371,41 @@ def calculate_york_tower_annual(
             "including standby."
         ),
     }
+    if heat_review is not None:
+        unknown = set(loads) - seen
+        if unknown:
+            raise InputError(f"heat_balance_review names unknown scenarios: {', '.join(sorted(unknown))}")
+        checks = []
+        for row in results:
+            load = loads.get(row["id"])
+            if load is None or load["cooling_load_tons"] is None:
+                checks.append({"scenario_id": row["id"], "comparison": "unverified_missing_load",
+                               "evidence": load["evidence"] if load is not None else None})
+                continue
+            expected = load["cooling_load_tons"] * 12000 + row["chiller_kw"] * 3412.141633
+            difference = row["heat_rejection_btuh"] - expected
+            if not math.isfinite(expected) or not math.isfinite(difference):
+                raise InputError(f"heat_balance_review scenario {row['id']} exceeds the supported numeric range")
+            checks.append({
+                "scenario_id": row["id"], **load, "compressor_kw": row["chiller_kw"],
+                "modeled_heat_rejection_btuh": row["heat_rejection_btuh"], "expected_btuh": expected,
+                "difference_btuh": difference,
+                "comparison": "within_supplied_tolerance" if abs(difference) <= heat_tolerance
+                              else "outside_supplied_tolerance",
+            })
+        report["heat_balance_review"] = {
+            "evidence": heat_evidence, "tolerance_btuh": heat_tolerance, "scenarios": checks,
+            "missing_inputs": [{"scenario_id": row["scenario_id"], "field": "cooling_load_tons"}
+                               for row in checks if row["comparison"] == "unverified_missing_load"],
+            "comparison": ("outside_supplied_tolerance" if any(
+                row["comparison"] == "outside_supplied_tolerance" for row in checks) else
+                "incomplete" if any(row["comparison"] == "unverified_missing_load" for row in checks)
+                else "within_supplied_tolerance"),
+            "limitations": "Checks only the explicitly assumed balance: tower heat equals cooling load plus "
+            "all supplied compressor electric power. It excludes pump heat, heat recovery and other loads. "
+            "Input loads, applicability and plant energy flows must be independently verified; this does not "
+            "change the computed scenarios or establish capacity, operation or compliance.",
+        }
     if water is not None:
         for row in results:
             properties = None
@@ -422,8 +481,8 @@ def calculate_york_tower_annual(
                 ],
             } if water_method == "SATURATED-EXIT" else {}),
             "limitations": (
-                ("LOSS-FACTOR is not the SATURATED-EXIT method required for the project's "
-                 "economic water quantities. " if water_method == "LOSS-FACTOR" else
+                ("LOSS-FACTOR is an approximate water balance; verify its suitability for "
+                 "the intended use. " if water_method == "LOSS-FACTOR" else
                  "SATURATED-EXIT uses supplied station pressure and equipment air flow; "
                  "verify both against the governing sources. ") +
                 "Drift uses the EnergyPlus design-flow and airflow "
@@ -433,7 +492,6 @@ def calculate_york_tower_annual(
         }
         report["limitations"] = report["limitations"].replace(
             "water balance, redundancy",
-            ("saturated-exit water balance, redundancy" if water_method == "LOSS-FACTOR" else
-             "peak-day water balance, redundancy")
+            "peak-day water balance, redundancy"
         )
     return report

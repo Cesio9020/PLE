@@ -41,6 +41,30 @@ def example():
 
 
 class RacewayCircuitTests(unittest.TestCase):
+    def test_missing_evidence_keeps_arithmetic_and_independent_upstream_failure(self):
+        data = example()
+        del data["candidate_evidence"]
+        data["load_evidence"] = None
+        data["upstream_drop_pct"] = 2.5
+        report = check_raceway_circuit(data)
+        self.assertIn("candidate_evidence", report["missing_inputs"])
+        self.assertIn("load_evidence", report["missing_inputs"])
+        self.assertEqual(report["corrected_ampacity_a_total"], 220)
+        self.assertGreater(report["drop_v"], 0)
+        self.assertEqual(report["ampacity_comparison"], "not_evaluated_missing_inputs")
+        self.assertEqual(report["circuit_drop_comparison"], "not_evaluated_missing_inputs")
+        self.assertEqual(report["cumulative_drop_comparison"], "fail")
+        data["upstream_drop_pct"] = 1.4
+        self.assertEqual(check_raceway_circuit(data)["cumulative_drop_comparison"], "not_evaluated_missing_inputs")
+        data["candidate_evidence"] = "candidate"
+        data["load_evidence"] = "load"
+        self.assertEqual(check_raceway_circuit(data)["ampacity_comparison"], "pass")
+        data["criteria_evidence"] = None
+        self.assertEqual(check_raceway_circuit(data)["circuit_drop_comparison"], "not_evaluated_missing_inputs")
+        data["criteria_evidence"] = ""
+        with self.assertRaises(InputError):
+            check_raceway_circuit(data)
+
     def test_derating_parallel_and_upstream_budget(self):
         result = check_raceway_circuit(example())
         self.assertAlmostEqual(result["ambient_factor"], math.sqrt(0.75))
@@ -89,16 +113,50 @@ class RacewayCircuitTests(unittest.TestCase):
             with self.subTest(field=field), self.assertRaisesRegex(InputError, message):
                 check_raceway_circuit(data)
 
+    def test_missing_ampacity_inputs_preserve_drop_and_known_failure(self):
+        data = example()
+        del data["ambient_c"]
+        report = check_raceway_circuit(data)
+        self.assertIn("ambient_c", report["missing_inputs"])
+        self.assertIsNone(report["corrected_ampacity_a_total"])
+        self.assertEqual(report["ampacity_comparison"], "not_evaluated_missing_inputs")
+        self.assertIsNotNone(report["drop_v"])
+        self.assertEqual(report["cumulative_drop_comparison"], "fail")
+        data["design_current_a"] = 221
+        self.assertEqual(check_raceway_circuit(data)["ampacity_comparison"], "fail")
+        data["ambient_c"] = 90
+        with self.assertRaisesRegex(InputError, "below the insulation"):
+            check_raceway_circuit(data)
+
+    def test_missing_drop_or_upstream_evidence_does_not_hide_ampacity(self):
+        data = example()
+        data["x_ohm_per_kft"] = None
+        report = check_raceway_circuit(data)
+        self.assertEqual(report["ampacity_comparison"], "pass")
+        self.assertIsNone(report["drop_v"])
+        self.assertEqual(report["circuit_drop_comparison"], "not_evaluated_missing_inputs")
+        data["x_ohm_per_kft"] = 0
+        data["upstream_evidence"] = None
+        self.assertEqual(check_raceway_circuit(data)["cumulative_drop_comparison"],
+                         "not_evaluated_missing_inputs")
+        data["cumulative_vd_limit_pct"] = 0.1
+        self.assertEqual(check_raceway_circuit(data)["cumulative_drop_comparison"], "fail")
+        data.update(vd_load_a=0, upstream_drop_pct=0, upstream_evidence="verified zero")
+        result = check_raceway_circuit(data)
+        self.assertEqual(result["drop_pct"], 0)
+        self.assertEqual(result["cumulative_drop_comparison"], "pass")
+
     def test_harness_dispatch(self):
         class FakeSession:
             def __init__(self):
                 self.writes = {}
+                self.data = example()
 
             async def log(self, _text):
                 pass
 
             async def read_file(self, _path):
-                return yaml.safe_dump(example()).encode()
+                return yaml.safe_dump(self.data).encode()
 
             async def write_file(self, path, data):
                 self.writes[path] = data
@@ -110,6 +168,14 @@ class RacewayCircuitTests(unittest.TestCase):
         ))
         self.assertIn("cumulative voltage drop: fail", message)
         self.assertEqual(json.loads(session.writes["result.json"])["ampacity_comparison"], "pass")
+        session.data["candidate_evidence"] = None
+        asyncio.run(Agent(session).run_tool(
+            "check_raceway_circuit", {"input_path": "circuit.yaml", "output_path": "partial.json"},
+        ))
+        report = json.loads(session.writes["partial.json"])
+        self.assertIn("candidate_evidence", report["missing_inputs"])
+        self.assertEqual(report["ampacity_comparison"], "not_evaluated_missing_inputs")
+        self.assertIsNotNone(report["drop_v"])
 
 
 if __name__ == "__main__":

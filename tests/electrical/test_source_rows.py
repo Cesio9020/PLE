@@ -44,6 +44,23 @@ def workbook(formula=False):
 
 
 class SourceRowTests(unittest.TestCase):
+    def test_missing_source_evidence_and_unit_preserve_literal_values(self):
+        data = config()
+        del data["source_evidence"]
+        data["columns"][1]["unit"] = None
+        result = extract_source_rows(data, workbook())
+        self.assertEqual(result["missing_inputs"], ["source_evidence", "columns[1].unit"])
+        self.assertEqual(result["rows"][0]["values"]["load"],
+                         {"value": 5, "source_cell": "Data!C3", "unit": None})
+        self.assertEqual(result["rows"][0]["values"]["circuit"]["unit"], "identifier")
+        data["columns"][1]["expected_header"] = "wrong"
+        with self.assertRaisesRegex(InputError, "header"):
+            extract_source_rows(data, workbook())
+        data["columns"][1]["expected_header"] = "load"
+        data["columns"][1]["unit"] = ""
+        with self.assertRaises(InputError):
+            extract_source_rows(data, workbook())
+
     def test_xlsx_coordinates_and_formula_rejection(self):
         result = extract_source_rows(config(), workbook())
         self.assertEqual(result["rows"][0]["values"]["load"], {

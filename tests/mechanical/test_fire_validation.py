@@ -87,6 +87,43 @@ class FireValidationTests(unittest.TestCase):
             with self.assertRaises(InputError):
                 analyze_fire_timeseries(series_request(), bad)
 
+    def test_incomplete_criterion_preserves_crossings_but_not_governance(self):
+        request = series_request()
+        del request["criteria"][0]["baseline"]
+        request["criteria"][0]["limit_rise"] = None
+        result = analyze_fire_timeseries(request, CSV)
+        mean, point = result["criteria"]
+        self.assertEqual(result["missing_inputs"], ["criteria[0].baseline", "criteria[0].limit_rise"])
+        self.assertEqual(mean["missing_inputs"], ["baseline", "limit_rise"])
+        self.assertEqual(mean["crossing_status"], "not_evaluated_missing_inputs")
+        self.assertIsNone(mean["crossing_time"])
+        self.assertEqual(point["crossing_time"], 5)
+        self.assertEqual(point["values_at_crossing"]["mean"], 25)
+        self.assertEqual(result["governing_criteria"], [])
+        self.assertEqual(result["governing_criteria_status"], "inconclusive_missing_inputs")
+
+        request["criteria"][0].update(baseline=20, limit_rise=20)
+        result = analyze_fire_timeseries(request, CSV)
+        self.assertEqual(result["missing_inputs"], [])
+        self.assertEqual(result["governing_criteria"], ["point"])
+        self.assertEqual(result["governing_criteria_status"], "observed")
+
+    def test_missing_column_and_invalid_supplied_criteria(self):
+        request = series_request()
+        request["criteria"][0]["column"] = None
+        result = analyze_fire_timeseries(request, CSV)
+        self.assertEqual(result["criteria"][0]["threshold"], 40)
+        self.assertEqual(result["criteria"][1]["crossing_time"], 5)
+        self.assertEqual(result["missing_inputs"], ["criteria[0].column"])
+        self.assertEqual(result["governing_criteria_status"], "inconclusive_missing_inputs")
+        request["criteria"][0]["column"] = "missing_column"
+        with self.assertRaisesRegex(InputError, "CSV missing columns"):
+            analyze_fire_timeseries(request, CSV)
+        request["criteria"][0]["column"] = None
+        request["criteria"][0]["limit_rise"] = 0
+        with self.assertRaises(InputError):
+            analyze_fire_timeseries(request, CSV)
+
     def test_validation_signed_error_independent_comparisons_and_boundary(self):
         result = compare_fire_validation(validation_request())
         self.assertEqual(result["signed_error"], 12)
@@ -125,6 +162,57 @@ class FireValidationTests(unittest.TestCase):
         self.assertEqual(result["adopted_test_value"], 110)
         self.assertIn("not verified", result["limitations"])
         data["test_value"] = 0
+        with self.assertRaises(InputError):
+            compare_fire_validation(data)
+
+    def test_incomplete_comparisons_are_independent(self):
+        data = validation_request()
+        data["acceptance_fraction"] = None
+        result = compare_fire_validation(data)
+        self.assertEqual(result["missing_inputs"], ["acceptance_fraction"])
+        self.assertEqual(result["signed_error"], 12)
+        self.assertIsNone(result["primary_criterion_met"])
+        self.assertIsNone(result["maximum_prediction_meeting_criterion"])
+        self.assertFalse(result["within_uncertainty"])
+        data["acceptance_fraction"] = 0.1
+        del data["uncertainty_components"][1]["value"]
+        result = compare_fire_validation(data)
+        self.assertEqual(result["missing_inputs"], ["uncertainty_components[1].value"])
+        self.assertFalse(result["primary_criterion_met"])
+        self.assertAlmostEqual(result["known_component_rss_subtotal"], math.hypot(4, 5))
+        self.assertIsNone(result["validation_uncertainty"])
+        self.assertIsNone(result["within_uncertainty"])
+        data["uncertainty_components"][1]["value"] = 6
+        self.assertEqual(compare_fire_validation(data)["missing_inputs"], [])
+        data["prediction"] = None
+        del data["uncertainty_components"]
+        result = compare_fire_validation(data)
+        self.assertEqual(result["missing_inputs"], ["prediction", "uncertainty_components"])
+        self.assertIsNone(result["uncertainty_components"])
+        self.assertEqual(result["maximum_prediction_meeting_criterion"], 110)
+        self.assertIsNone(result["signed_error"])
+        self.assertIsNone(result["primary_criterion_met"])
+        data["test_value"] = None
+        data["prediction"] = 0
+        data["acceptance_fraction"] = 0
+        result = compare_fire_validation(data)
+        self.assertIn("test_value", result["missing_inputs"])
+        self.assertNotIn("prediction", result["missing_inputs"])
+        self.assertNotIn("acceptance_fraction", result["missing_inputs"])
+        self.assertIsNone(result["maximum_prediction_meeting_criterion"])
+        data["amendment"] = {
+            "value": 110, "source": "client", "reissued_report": "reissue",
+            "calibration_certificate": "certificate", "supersession_statement": "statement",
+        }
+        data["use_amendment"] = True
+        result = compare_fire_validation(data)
+        self.assertEqual(result["signed_error"], -110)
+        self.assertFalse(result["primary_criterion_met"])
+        data["uncertainty_components"] = []
+        with self.assertRaises(InputError):
+            compare_fire_validation(data)
+        data["uncertainty_components"] = validation_request()["uncertainty_components"]
+        data["uncertainty_components"][0]["value"] = -1
         with self.assertRaises(InputError):
             compare_fire_validation(data)
 
@@ -213,6 +301,24 @@ class FireValidationTests(unittest.TestCase):
                              {"input_path": "series.yaml", "output_path": "./run.csv"}))
         self.assertIn("output_path must differ", result)
         self.assertNotIn("./run.csv", session.writes)
+        partial = validation_request()
+        partial["uncertainty_components"] = None
+        session.files["partial.yaml"] = yaml.safe_dump(partial).encode()
+        asyncio.run(agent.run_tool("compare_fire_validation",
+                    {"input_path": "partial.yaml", "output_path": "partial.json"}))
+        report = json.loads(session.writes["partial.json"])
+        self.assertEqual(report["missing_inputs"], ["uncertainty_components"])
+        self.assertFalse(report["primary_criterion_met"])
+        self.assertIsNone(report["within_uncertainty"])
+        series = series_request()
+        series["criteria"][0]["baseline"] = None
+        session.files["partial_series.yaml"] = yaml.safe_dump(series).encode()
+        asyncio.run(agent.run_tool("analyze_fire_timeseries",
+                    {"input_path": "partial_series.yaml", "output_path": "partial_series.json"}))
+        report = json.loads(session.writes["partial_series.json"])
+        self.assertEqual(report["missing_inputs"], ["criteria[0].baseline"])
+        self.assertEqual(report["criteria"][1]["crossing_time"], 5)
+        self.assertEqual(report["governing_criteria_status"], "inconclusive_missing_inputs")
 
 
 if __name__ == "__main__":

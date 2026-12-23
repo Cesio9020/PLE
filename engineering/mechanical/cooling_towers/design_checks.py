@@ -24,7 +24,8 @@ def check_cooling_design(data: object, coefficient_file: bytes, chiller_file: by
         "scheduled_supply_f", "minimum_entering_f", "maximum_entering_f",
         "design_wet_bulb_f", "failure_wet_bulb_f", "small_load_w", "supports",
     }
-    check_keys(data, keys, keys, "input")
+    check_keys(data, keys - {"supports"}, keys, "input")
+    missing_inputs = ["supports"] if data.get("supports") is None else []
     path = text(data["coefficient_path"], "coefficient_path")
     tower_name = text(data["object_name"], "object_name")
     chiller_path = text(data["chiller_path"], "chiller_path")
@@ -79,8 +80,8 @@ def check_cooling_design(data: object, coefficient_file: bytes, chiller_file: by
          "required_tons": load_tons, "status": "pass" if load_w <= chillers * scheduled["maximum_load_w"] else "fail"},
     ]
 
-    supports = sequence(data["supports"], "supports")
-    if len(supports) != cells:
+    supports = sequence(data["supports"], "supports") if data.get("supports") is not None else []
+    if data.get("supports") is not None and len(supports) != cells:
         raise InputError("supports must contain exactly one entry per installed cell")
     support_results = []
     seen = set()
@@ -88,22 +89,25 @@ def check_cooling_design(data: object, coefficient_file: bytes, chiller_file: by
         label = f"supports[{i}]"
         item = mapping(raw, label)
         support_keys = {"id", "operating_weight_lb", "support_area_sqft", "allowable_psf", "evidence"}
-        check_keys(item, support_keys, support_keys, label)
+        input_fields = {"operating_weight_lb", "support_area_sqft", "allowable_psf"}
+        check_keys(item, support_keys - input_fields, support_keys, label)
         ident = text(item["id"], f"{label}.id")
         if ident in seen:
             raise InputError("support ids must be unique")
         seen.add(ident)
-        weight = number(item["operating_weight_lb"], f"{label}.operating_weight_lb")
-        area = number(item["support_area_sqft"], f"{label}.support_area_sqft")
-        allowable = number(item["allowable_psf"], f"{label}.allowable_psf")
-        pressure = weight / area
-        margin = (allowable - pressure) / allowable
-        if not math.isfinite(pressure) or not math.isfinite(margin):
+        values = {field: number(item[field], f"{label}.{field}") if item.get(field) is not None else None
+                  for field in sorted(input_fields)}
+        missing_inputs.extend(f"supports[{ident}].{field}" for field, value in values.items() if value is None)
+        weight, area, allowable = values["operating_weight_lb"], values["support_area_sqft"], values["allowable_psf"]
+        pressure = weight / area if weight is not None and area is not None else None
+        margin = (allowable - pressure) / allowable if pressure is not None and allowable is not None else None
+        if any(value is not None and not math.isfinite(value) for value in (pressure, margin)):
             raise InputError(f"{label} pressure or margin is not finite")
+        status = ("pass" if pressure <= allowable else "fail") if pressure is not None and allowable is not None else "not_evaluated"
         support_results.append({
             "id": ident, "operating_weight_lb": weight, "support_area_sqft": area,
             "pressure_psf": pressure, "allowable_psf": allowable,
-            "relative_margin": margin, "status": "pass" if pressure <= allowable else "fail",
+            "relative_margin": margin, "status": status,
             "evidence": text(item["evidence"], f"{label}.evidence"),
         })
 
@@ -161,11 +165,15 @@ def check_cooling_design(data: object, coefficient_file: bytes, chiller_file: by
 
     design = condition("design", design_wb, design_cells, scheduled_f)
     redundancy = condition("one-cell-out", failure_wb, cells - 1, entering_max)
+    margins = [support["relative_margin"] for support in support_results if support["relative_margin"] is not None]
+    structural_complete = len(margins) == cells
     return {
         "status": "partial", "source": {"coefficient_path": path, "object_name": tower_name,
         "chiller_path": chiller_path, "chiller_name": chiller_name, "evidence": evidence},
         "checks": checks, "scheduled_chiller": scheduled, "design": design, "one_cell_out": redundancy,
-        "supports": support_results, "structural_relative_margin": min(x["relative_margin"] for x in support_results),
+        "supports": support_results, "missing_inputs": sorted(missing_inputs),
+        "structural_status": "evaluated" if structural_complete else "not_evaluated",
+        "structural_relative_margin": min(margins) if structural_complete else None,
         "limitations": (
             "Identical cells and chillers, equal flows and loads, full fans and steady design block load are assumed. "
             "One-cell-out available capacity is evaluated at the coupled design-load temperature, not a maximum-load search. "

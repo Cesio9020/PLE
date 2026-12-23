@@ -18,6 +18,7 @@ from tests.mechanical.test_york_tower_annual import example
 def simulations(method="LOSS-FACTOR"):
     data = example()
     data["water_balance"] = {
+        "method": method,
         "cycles_of_concentration": 3,
         "drift_percent_of_design_flow": 0.1,
         "evidence": "synthetic equipment",
@@ -109,6 +110,27 @@ class PlantLimitsTests(unittest.TestCase):
             with self.subTest(case=case), self.assertRaises(InputError):
                 check_cooling_plant_limits(request(), bad_annual, bad_day)
 
+    def test_missing_limits_preserve_values_and_independent_comparisons(self):
+        annual, day = simulations()
+        data = request()
+        del data["limits"]["annual_makeup_gal"]
+        data["limits"]["daily_blowdown_gal"] = None
+        report = check_cooling_plant_limits(data, annual, day)
+        self.assertEqual(report["missing_inputs"], ["limits.annual_makeup_gal", "limits.daily_blowdown_gal"])
+        checks = {item["id"]: item for item in report["checks"]}
+        self.assertAlmostEqual(checks["annual_makeup_gal"]["value"], 876096)
+        self.assertIsNone(checks["annual_makeup_gal"]["relative_margin"])
+        self.assertEqual(checks["annual_makeup_gal"]["status"], "not_evaluated")
+        self.assertEqual(checks["peak_day_makeup_gal"]["status"], "pass")
+        data["limits"]["annual_makeup_gal"] = 900000
+        data["limits"]["daily_blowdown_gal"] = 500
+        report = check_cooling_plant_limits(data, annual, day)
+        self.assertEqual(report["missing_inputs"], [])
+        self.assertTrue(all(item["status"] == "pass" for item in report["checks"]))
+        data["limits"]["daily_blowdown_gal"] = -1
+        with self.assertRaises(InputError):
+            check_cooling_plant_limits(data, annual, day)
+
     def test_saturated_exit_warnings_and_air_inputs(self):
         annual, day = simulations("SATURATED-EXIT")
         annual["water_balance"]["humidity_fallback_scenarios"] = ["part"]
@@ -124,13 +146,14 @@ class PlantLimitsTests(unittest.TestCase):
         class FakeSession:
             def __init__(self):
                 self.writes = {}
+                self.data = request()
 
             async def log(self, _text):
                 pass
 
             async def read_file(self, path):
                 if path == "in.yaml":
-                    return yaml.safe_dump(request()).encode()
+                    return yaml.safe_dump(self.data).encode()
                 return json.dumps({"annual.json": annual, "day.json": day}[path]).encode()
 
             async def write_file(self, path, contents):
@@ -143,6 +166,12 @@ class PlantLimitsTests(unittest.TestCase):
         ))
         self.assertIn("Checker status: partial", message)
         self.assertEqual(len(json.loads(session.writes["out.json"])["checks"]), 4)
+        session.data["limits"]["annual_makeup_gal"] = None
+        message = asyncio.run(Agent(session).run_tool(
+            "check_cooling_plant_limits", {"input_path": "in.yaml", "output_path": "partial.json"}
+        ))
+        self.assertIn("Checker status: partial", message)
+        self.assertEqual(json.loads(session.writes["partial.json"])["missing_inputs"], ["limits.annual_makeup_gal"])
         session.writes.clear()
         day["hours"] = 23
         message = asyncio.run(Agent(session).run_tool(

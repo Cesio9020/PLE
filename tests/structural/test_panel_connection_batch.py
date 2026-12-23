@@ -117,6 +117,32 @@ class PanelConnectionBatchTests(unittest.TestCase):
         self.assertEqual(workbook["Panel cases"]["E2"].value, "not_evaluated")
         self.assertEqual(workbook["Spring reactions"].max_row, 7)
 
+    def test_missing_criteria_propagate_to_panels_and_workbook(self):
+        config, analysis, pier = example()
+        del config["criteria"]["base_capacity_kip_per_ft"]
+        report = run(config, analysis, pier)
+        self.assertIn("criteria.base_capacity_kip_per_ft", report["panels"][0]["missing_inputs"])
+        self.assertEqual(report["panels"][0]["load_cases"][0]["base_shear"]["status"], "not_evaluated")
+        workbook = load_workbook(BytesIO(create_panel_connection_review_workbook(
+            config, json.dumps(analysis).encode(), json.dumps(pier).encode())))
+        self.assertIn("criteria.base_capacity_kip_per_ft", workbook["Panels"]["P2"].value)
+        self.assertEqual(workbook["Panel cases"]["G2"].value, "not_evaluated")
+
+    def test_missing_panel_evidence_propagates_to_batch_and_workbook(self):
+        config, analysis, pier = example()
+        config["panels"][0]["geometry"]["evidence"] = None
+        report = run(config, analysis, pier)
+        first, second = report["panels"]
+        self.assertIn("geometry.evidence", first["missing_inputs"])
+        self.assertEqual(first["load_cases"][0]["panel_shear_kip"], 1)
+        self.assertEqual(first["load_cases"][0]["base_shear"]["status"], "not_evaluated")
+        self.assertEqual(second["load_cases"][0]["base_shear"]["status"], "pass")
+        workbook = load_workbook(BytesIO(create_panel_connection_review_workbook(
+            config, json.dumps(analysis).encode(), json.dumps(pier).encode())))
+        self.assertIn("geometry.evidence", workbook["Panels"]["P2"].value)
+        self.assertEqual(workbook["Panel cases"]["G2"].value, "not_evaluated")
+        self.assertEqual(workbook["Panel cases"]["G4"].value, "pass")
+
     def test_weld_review_preserves_unknowns_and_compares_only_supplied_notation(self):
         config, analysis, pier = example()
         config["weld_review"] = weld_review()

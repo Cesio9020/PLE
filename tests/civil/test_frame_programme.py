@@ -61,6 +61,33 @@ def example():
 
 
 class FrameProgrammeTests(unittest.TestCase):
+    def test_missing_one_mix_row_preserves_other_zone_and_resource_checks(self):
+        config, sources, _, _ = example()
+        zones = list(csv.DictReader(sources["zone_work_schedule_path"].decode().splitlines()))
+        zones[1]["mix_id"] = "MISSING"
+        sources["zone_work_schedule_path"] = csv_bytes(zones)
+
+        report = check_frame_programme(config, sources)
+        by_id = {item["zone_lift"]: item for item in report["zone_lifts"]}
+        self.assertEqual(by_id["L2-A"]["strike_comparison"], "pass")
+        self.assertEqual(by_id["L2-B"]["comparison"], "inconclusive")
+        self.assertEqual(by_id["L2-B"]["strike_comparison"], "inconclusive")
+        self.assertEqual(by_id["L2-B"]["reshore_comparison"], "inconclusive")
+        self.assertIsNone(by_id["L2-B"]["required_age_days"])
+        self.assertIn("mix schedule", " ".join(by_id["L2-B"]["missing_inputs"]))
+        self.assertIn("mix schedule", " ".join(report["missing_inputs"]))
+        self.assertTrue(report["resource_inventory_complete"])
+        self.assertEqual(report["completion_comparison"], "inconclusive")
+        self.assertEqual(report["daily_resources"][0]["comparisons"]["crane"], "fail")
+
+    def test_invalid_present_mix_values_remain_errors(self):
+        config, sources, _, _ = example()
+        mixes = list(csv.DictReader(sources["mix_schedule_path"].decode().splitlines()))
+        mixes[0]["strike_days"] = "invalid"
+        sources["mix_schedule_path"] = csv_bytes(mixes)
+        with self.assertRaises(InputError):
+            check_frame_programme(config, sources)
+
     def test_detects_daily_shared_limits_and_correct_strike_age(self):
         config, sources, _, _ = example()
         result = check_frame_programme(config, sources)

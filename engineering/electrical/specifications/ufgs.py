@@ -53,12 +53,14 @@ def _read_guide(source: bytes) -> tuple[ET.Element, list[dict]]:
 def inspect_ufgs(data: object, source: bytes) -> dict:
     data = mapping(data, "input")
     fields = {"source_path", "source_evidence"}
-    check_keys(data, fields, fields, "input")
+    check_keys(data, {"source_path"}, fields, "input")
     root, blocks = _read_guide(source)
+    evidence = text(data["source_evidence"], "source_evidence") if data.get("source_evidence") is not None else None
     return {
         "status": "partial",
         "source_path": text(data["source_path"], "source_path"),
-        "source_evidence": text(data["source_evidence"], "source_evidence"),
+        "source_evidence": evidence,
+        "missing_inputs": ["source_evidence"] if evidence is None else [],
         "sha256": sha256(source).hexdigest(),
         "section_number": root.findtext("SCN"),
         "section_title": root.findtext("STL"),
@@ -76,11 +78,12 @@ def inspect_ufgs(data: object, source: bytes) -> dict:
 def review_ufgs_flags(data: object, source: bytes, draft: bytes) -> dict:
     data = mapping(data, "input")
     fields = {"source_path", "source_evidence", "draft_path", "draft_evidence"}
-    check_keys(data, fields, fields, "input")
+    check_keys(data, {"source_path", "draft_path"}, fields, "input")
     source_path = text(data["source_path"], "source_path")
-    source_evidence = text(data["source_evidence"], "source_evidence")
+    source_evidence = text(data["source_evidence"], "source_evidence") if data.get("source_evidence") is not None else None
     draft_path = text(data["draft_path"], "draft_path")
-    draft_evidence = text(data["draft_evidence"], "draft_evidence")
+    draft_evidence = text(data["draft_evidence"], "draft_evidence") if data.get("draft_evidence") is not None else None
+    missing_inputs = [key for key in ("source_evidence", "draft_evidence") if data.get(key) is None]
     root, indexed = _read_guide(source)
     blocks = [block for block in indexed if "NTE" not in block["ancestors"]]
     if len(blocks) > 20000:
@@ -143,7 +146,7 @@ def review_ufgs_flags(data: object, source: bytes, draft: bytes) -> dict:
         "source_sha256": sha256(source).hexdigest(), "draft_path": draft_path,
         "draft_evidence": draft_evidence, "draft_sha256": sha256(draft).hexdigest(),
         "section_number": expected, "flagged_count": len(flagged), "truncated": len(flagged) > 200,
-        "flags": results,
+        "flags": results, "missing_inputs": missing_inputs,
         "limitations": (
             "Flags bracket, underscore-blank and NOTE: markers only. Similarity-ranked guide blocks "
             "are candidates, not verified provenance; no match does not mean text is new. Neighboring "
@@ -157,9 +160,10 @@ def review_ufgs_flags(data: object, source: bytes, draft: bytes) -> dict:
 def review_ufgs_decisions(data: object, source: bytes) -> dict:
     data = mapping(data, "input")
     fields = {"source_path", "source_evidence", "source_sha256", "decisions"}
-    check_keys(data, fields, fields, "input")
+    check_keys(data, {"source_path", "source_sha256"}, fields, "input")
     path = text(data["source_path"], "source_path")
-    evidence = text(data["source_evidence"], "source_evidence")
+    evidence = text(data["source_evidence"], "source_evidence") if data.get("source_evidence") is not None else None
+    missing_inputs = [key for key in ("source_evidence", "decisions") if data.get(key) is None]
     digest = sha256(source).hexdigest()
     if text(data["source_sha256"], "source_sha256") != digest:
         raise InputError("source_sha256 does not match the guide")
@@ -167,24 +171,32 @@ def review_ufgs_decisions(data: object, source: bytes) -> dict:
     eligible = {block["id"]: block for block in blocks if "NTE" not in block["ancestors"]}
     reviewed = {}
     issues = []
-    for index, raw in enumerate(sequence(data["decisions"], "decisions")):
+    decisions_known = data.get("decisions") is not None
+    raw_decisions = sequence(data["decisions"], "decisions") if decisions_known else []
+    for index, raw in enumerate(raw_decisions):
         label = f"decisions[{index}]"
         row = mapping(raw, label)
-        check_keys(row, {"source_id", "action", "evidence"}, {"source_id", "action", "evidence", "text"}, label)
+        check_keys(row, {"source_id"}, {"source_id", "action", "evidence", "text"}, label)
         ident = text(row["source_id"], f"{label}.source_id")
         if ident not in eligible or ident in reviewed:
             raise InputError(f"{label}.source_id must uniquely identify a non-note guide block")
-        action = text(row["action"], f"{label}.action")
-        if action not in {"retain", "edit", "omit"}:
+        action = text(row["action"], f"{label}.action") if row.get("action") is not None else None
+        if action is not None and action not in {"retain", "edit", "omit"}:
             raise InputError(f"{label}.action must be retain, edit or omit")
-        decision_evidence = text(row["evidence"], f"{label}.evidence")
+        decision_evidence = text(row["evidence"], f"{label}.evidence") if row.get("evidence") is not None else None
+        row_missing = [key for key in ("action", "evidence") if row.get(key) is None]
         if action == "edit":
-            value = text(row.get("text"), f"{label}.text")
-        else:
+            value = text(row["text"], f"{label}.text") if row.get("text") is not None else None
+            if value is None:
+                row_missing.append("text")
+        elif action in {"retain", "omit"}:
             if "text" in row:
                 raise InputError(f"{label}.text is only allowed for edit decisions")
             value = eligible[ident]["text"] if action == "retain" else ""
-        if action != "omit" and re.search(r"[\[\]]|_{3,}", value):
+        else:
+            value = text(row["text"], f"{label}.text") if row.get("text") is not None else None
+        missing_inputs.extend(f"{label}.{key}" for key in row_missing)
+        if action in {"retain", "edit"} and value is not None and re.search(r"[\[\]]|_{3,}", value):
             issues.append(f"{ident}: retained text contains brackets or a blank")
         block = eligible[ident]
         if action == "retain" and (re.search(r"<(?:MET|ENG|TAI)\b", block["xml"])
@@ -192,12 +204,12 @@ def review_ufgs_decisions(data: object, source: bytes) -> dict:
                                    or re.match(r"\s*\]", block["following_text"])):
             issues.append(f"{ident}: retained guide block has unit, tailoring or adjacent choice markup")
         reviewed[ident] = {"source_id": ident, "action": action, "evidence": decision_evidence,
-                           "text": value if action != "omit" else None}
-    missing = [ident for ident in eligible if ident not in reviewed]
+                           "text": value if action != "omit" else None, "missing_inputs": row_missing}
+    missing = [ident for ident in eligible if ident not in reviewed or reviewed[ident]["missing_inputs"]]
     return {"status": "partial", "source_path": path, "source_evidence": evidence, "sha256": digest,
-            "indexed_blocks": len(eligible), "decisions": list(reviewed.values()),
-            "undecided_source_ids": missing, "issues": issues,
-            "comparison": "decisions_incomplete_or_flagged" if missing or issues else "all_indexed_blocks_decided",
+            "indexed_blocks": len(eligible), "decisions": list(reviewed.values()) if decisions_known else None,
+            "undecided_source_ids": missing, "issues": issues, "missing_inputs": missing_inputs,
+            "comparison": "decisions_incomplete_or_flagged" if missing or issues or missing_inputs else "all_indexed_blocks_decided",
             "limitations": "Checks decisions on indexed non-note text blocks, not all XML semantics. "
             "It cannot establish that omitted provisions, cross-block alternatives, notes, tables, references, "
             "units, technical edits or project choices are correct. Evidence and completeness require review."}

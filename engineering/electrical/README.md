@@ -55,6 +55,10 @@ there is no timed restoration. A dependent node has at least one prerequisite;
 each edge is `power`, `data` or `other` and has its own evidence. The graph
 must be acyclic, with unique node IDs and no repeated prerequisite. The
 `backup_hours` value must be a nonnegative number or `null` for unknown.
+Unknown `state` and `backup_hours` can also be omitted or set to `null`; the
+report lists them by node in `missing_inputs` and uses uncertainty bounds,
+not zero or a presumed available source. A known dependency may still govern
+a calculable modeled loss while another input is unknown.
 It is the time the **entire node** can remain functional after its first
 dependency is lost, with backup initially ready and no recharge. Thus a UPS
 can back up the RTU power node, but must not be assigned to a telemetry
@@ -66,8 +70,10 @@ an infinite bound, not zero. The first dependency loss governs each node;
 known node backup delays that loss. A loss exactly at the horizon is
 `modeled_loss_by_horizon`, because the node cannot support an observation
 at that instant. An unknown range crossing the horizon is `inconclusive`.
-An incomplete inventory prevents an overall modeled-available result;
-modeled loss still describes the supplied graph, not the actual site.
+An incomplete or unknown inventory, or missing inventory evidence, prevents
+an overall modeled-available result; node bounds still run and modeled loss
+still describes the supplied graph, not the actual site. Missing inventory
+fields appear in `missing_inputs` with `node_id: null`.
 
 The checker does not simulate switching, alternative paths, restoration,
 load sharing, recharging, transfer time, battery state, data freshness or
@@ -84,14 +90,23 @@ AMI workbook.
 
 ### `review_solar_minimum`
 
-This explicitly selects **SRP-3 Rev 3 Screen D**, not a universal DER rule.
-It reuses `check_interval_load`'s XLSX parser, cadence, completeness,
-endpoint and evidenced-exclusion checks, and adds twelve-calendar-month
-validation plus a prior-memo comparison. Required input:
+This applies caller-supplied criteria, not a universal DER rule. It reuses
+`check_interval_load`'s XLSX parser, cadence, completeness, endpoint and
+evidenced-exclusion checks, and adds complete-calendar-month validation plus
+a prior-memo comparison. This example's values are illustrative:
 
 ```yaml
-method: "SRP-3 Rev 3 Screen D"
+method: "selected example procedure"
 review_date: "2025-07-14"
+review_criteria:
+  evidence: "reviewed procedure and disposition criteria"
+  months: 12
+  cadence_minutes: 15
+  window_start: "10:00"
+  window_end: "16:00"
+  end_at_review_month: true
+  study_on_failure: [E]
+  study_on_inconclusive: true
 interval_review:
   xlsx_path: /filesystem/ami.xlsx
   sheet_name: "AMI Interval Load"
@@ -100,7 +115,7 @@ interval_review:
   first_data_row: 5
   last_data_row: 35044
   source_evidence: "source workbook and verified cells/units"
-  criteria_evidence: "SRP-3 Rev 3 section 4"
+  criteria_evidence: "reviewed interval selection criteria"
   period_start: "2024-07-01T00:00:00"
   period_end_exclusive: "2025-07-01T00:00:00"
   cadence_minutes: 15
@@ -122,9 +137,10 @@ prior_memo:
 
 Illustrative configuration only. Confirm the workbook, capacity, complete
 record range, local-clock basis and endpoint interpretation independently.
-The period ends at midnight on the first of the review month. Shorter
-records permitted by the procedure's fallback are intentionally rejected;
-they require a separate longest-continuous-complete-period review. The
+The period must begin and end at midnight on the first of a month and match
+the supplied number of months; `end_at_review_month` specifies whether its
+end must coincide with the review month. Longest-continuous-period fallback
+is not implemented and requires separate review. The
 fixed-clock parser does not handle DST.
 
 The output embeds the interval report and workbook SHA-256. If the
@@ -134,9 +150,13 @@ does not suppress that recommendation. Missing intervals or unconfirmed
 exclusions instead yield `recompute_review_required`. The tool does not
 authenticate earlier signatures, flag or cross-reference source documents,
 or file/sign the new memo.
+If the prior memo or its minimum is unavailable, omit it or set it to `null`;
+the interval screen still runs and `missing_inputs` identifies the missing
+comparison basis. `minimum_differs` is `null`, and the prior-memo comparison
+is `not_evaluated_missing_prior_minimum`; inspect the interval report separately.
 
 To compare the memo's disposition with Screen D and caller-reviewed results
-for the other SRP-3 screens, optionally add:
+for the other supported screens, optionally add:
 
 ```yaml
 supplemental_review:
@@ -150,14 +170,15 @@ supplemental_review:
 
 Other screen results are `pass`, `fail`, `inconclusive` or `not_applicable`;
 each needs evidence. Omitted screens are `not_reviewed`, not passes. Screen D
-comes from the interval calculation, not caller transcription. Under the
-selected procedure an inconclusive result or Screen E failure indicates a
-study; other screen failures are study candidates. A claimed
+comes from the interval calculation, not caller transcription. The supplied
+criteria determine which failed screens and whether inconclusive screens
+indicate a study; other failures are study candidates. An inconclusive screen
+never counts as passed. A claimed
 `advance_without_study` is flagged if any screen fails, is inconclusive, or
 was not reviewed. Other supported reported values are `advance_to_study`,
 `return_for_deficiency` and `undetermined`. Other screen outcomes,
 applicability, the memo, and evidence are not independently verified. Even
-when all applicable screens pass, other DIS-01 requirements and overall
+when all applicable screens pass, other requirements and overall
 interconnection approval remain unchecked.
 
 ### `review_interconnection_readiness`
@@ -188,8 +209,11 @@ requirements:
     forecast_evidence: null
 ```
 
-Each row requires every displayed field; `action` may be null only for
-nonpending rows. IDs must be unique ignoring case. Scope is `in_scope` or
+Each row requires the displayed fields except that `owner`, `action` and
+forecast fields may
+be omitted or null when unknown. A missing owner, or a missing action for a
+pending item, is reported in `missing_inputs` and retained as null in the
+handoff. IDs must be unique ignoring case. Scope is `in_scope` or
 `separate_review`; state is `satisfied`, `blocked`, `unresolved` or
 `not_applicable`. Cite the authority for any separate review or
 nonapplicability; the tool does not validate that choice. It requires at
@@ -197,8 +221,9 @@ least one in-scope row and rejects record dates after the review cutoff.
 Owners are caller-transcribed assignments or explicitly proposed owners,
 not inferred from source authorship.
 
-For pending in-scope rows, an optional `forecast_date` and
-`forecast_evidence` must be provided together. These mean a recorded
+For pending in-scope rows, `forecast_date` and `forecast_evidence` are
+independently retained when available; missing fields are listed and the
+deadline comparison stays unknown until both are supplied. These mean a recorded
 **completion forecast**, not an inspection booking or supplier lead time
 alone. Forecasts never clear a blocker or establish actual completion.
 Unknown forecasts remain unknown; dates equal to the target are included.
@@ -219,17 +244,22 @@ optionally add:
 actual operation time or its evidence. For `date_bound`, the selected
 `verified_through` date must cover the target date; `null` means coverage is
 unknown. The supplied date describes evidence coverage, not an inferred expiry
-or proof the condition failed. Reconfirmation requires an owner and action,
-keeps the result inconclusive, and may have a separately evidenced forecast.
+or proof the condition failed. Reconfirmation keeps the result inconclusive,
+requires an owner and action to be identified, and may have a separately evidenced forecast.
 Omitting `verification` leaves timing unassessed; date-bound coverage is not
 proof that a condition remains true or is valid at a particular time of day.
 
-Known blockers return `blocked_on_record`. Unresolved requirements or an
-incomplete inventory return `inconclusive` when no blocker is recorded.
-Only a complete, caller-confirmed inventory with no pending in-scope rows
+Known blockers return `blocked_on_record`. An omitted or null inventory
+completeness determination or inventory evidence is recorded in
+`missing_inputs`; it is not treated as a complete inventory. Unresolved
+requirements, missing in-scope owner/action details, or an incomplete or
+unsupported inventory return `inconclusive` when no blocker is recorded.
+Only a complete, caller-confirmed inventory with evidence and no pending or
+missing in-scope details
 returns `documented_requirements_satisfied`, still with `status: partial`.
-An incomplete inventory always prevents a positive overall deadline
-assessment; individual row forecasts remain visible.
+An incomplete or unsupported inventory always prevents a positive overall
+deadline assessment; individual row forecasts remain visible, even if an
+owner or action has yet to be identified.
 
 To compare an explicitly transcribed memo conclusion with the ledger, add:
 
@@ -305,6 +335,8 @@ valid for that exact file. This is an inspection index, not a fully flattened
 guide: consult the original XML, including specifier notes, tables, adjacent
 bracket text, tailoring tags, and English/metric alternatives. Inline
 `MET`/`ENG` and `TAI` text is not automatically selected.
+Omitted or null source evidence is listed in `missing_inputs`; the source
+hash and inspection index remain available for independent review.
 
 `review_ufgs_decisions` checks an explicit disposition for every indexed
 non-note guide block, tied to the inspection hash:
@@ -324,6 +356,12 @@ brackets or blanks, and retained unit, tailoring or adjacent-choice markup.
 It does not decide which options are correct, establish that a deletion is
 appropriate, or account for all cross-block and table semantics. A complete
 decision list is not proof of a complete or correct specification.
+An omitted or null decision inventory, action, decision evidence, edit text
+or source evidence is listed in `missing_inputs`. Blocks with incomplete
+individual decisions remain in `undecided_source_ids`; missing source evidence
+also prevents the comparison from reporting all blocks decided.
+Other supplied decisions and detectable markup issues remain visible. A
+matching source hash is still required.
 
 `review_ufgs_flags` helps review a draft against the corresponding supplied
 guide without editing either file:
@@ -345,6 +383,8 @@ alternatives. Inspect the original guide and project criteria before recording
 explicit retain/edit/omit decisions. Missing markers do not prove a choice was
 resolved correctly; deleted options, contradictory alternatives and damaged
 wording may not be detected.
+Missing guide or draft evidence is listed in `missing_inputs` without blocking
+marker detection or similarity candidates; those candidates remain unverified.
 
 `create_ufgs_docx` requires the original guide plus a manually authored,
 ordered paragraph list. Each paragraph has the exact literal text, an
@@ -417,6 +457,12 @@ Segments must be unique, supported and connected in the given order; either
 axis direction is accepted with a 0.00001-ft endpoint tolerance. Route
 selection, missing elements, branches, feeder assignment, parallel sets,
 fittings, and model currency remain the user's responsibility.
+Omitted or null source evidence, route evidence or segment selections are
+listed in `missing_inputs` without blocking model extraction or other routes.
+An unknown selection has no route length; when selected segments are known
+but evidence is missing, `length_ft` is null and `conditional_length_ft`
+shows their geometric sum. Omitted `routes` requests no route review;
+explicitly null `routes` records an unknown route inventory.
 
 ### Generator step screen
 
@@ -442,7 +488,13 @@ steps: [[E], [M]]
 
 Each listed load must appear once; emergency loads must be in step 1. The
 report flags missing loads and exceeded supplied dip, recovery or total-running
-limits. Optional source-backed ordering constraints can require all loads in
+limits. Omitted or null generator model values and numerical limits are listed
+in `missing_inputs`, as are omitted load starting/running kVA or emergency
+classification. Unaffected sequence and running-load calculations
+continue, while dependent values and comparisons remain unknown. Missing
+generator or limit evidence is also reported: numerical dip, recovery and
+running-load results remain available, but affected limit comparisons are
+withheld until the relevant evidence is supplied. Optional source-backed ordering constraints can require all loads in
 one group to occur in an earlier step than all loads in another:
 
 ```yaml
@@ -462,8 +514,8 @@ optimize step count, or check restoration timing.
 
 ### Package review
 
-`review_spec_package` checks an explicitly listed nested package against the
-seven Division 26 workbook header sets and selected DOCX structure:
+`review_spec_package` checks an explicitly listed nested package against a
+caller-supplied workbook contract and selected DOCX structure:
 
 ```yaml
 archive_path: /filesystem/submission.zip
@@ -471,6 +523,12 @@ source_evidence: "reviewed package and task scope"
 sections:
   - {path: "specs/26 20 00.docx", number: "26 20 00"}
 known_sections: ["26 20 00", "26 08 00"]
+workbook_contract:
+  path: design_basis.xlsx
+  sheets:
+    Summary: [id, value]
+    Notes: [item, comment]
+  require_rows: [Summary]
 ```
 
 List **all** required delivered section paths and all known project section
@@ -518,6 +576,11 @@ already-accumulated upstream total. The report lists contributing motor buses
 and chooses the first caller-supplied standard rating at or above the computed
 total and applicable minimum. Unavailable ratings are flagged. The example
 values and topology are illustrative, not a project design.
+Omitted or null motor FLA, minimum ratings or standard-rating lists are
+reported in `missing_inputs`. Utility fault current remains available, but a
+bus with an unknown relevant motor contribution has no total fault current or
+selected rating. A missing rating input also prevents rating selection. Known
+motor contributions are listed separately, not substituted for missing motors.
 
 These are bolted three-phase symmetrical results for the supplied topology.
 They do not determine cable sizes or topology, resolve conflicting motor data,
@@ -568,6 +631,10 @@ header wattage is flagged for review: it does not prove that the photometry is
 wrong, but the listed candela distribution cannot be assumed to describe a
 different luminaire merely because its input wattage was changed. A match also
 does not establish that the photometry applies.
+Omitted or null luminaire input watts are listed in `missing_inputs`.
+Illuminance still runs, but power comparison and room LPD are not evaluated.
+If watts are supplied without `watts_evidence`, illumination and the numerical
+room LPD remain available, but the photometry-watts comparison is not evaluated.
 
 `calculate_photometric_project` takes a list of these room calculations and
 the relevant target and maximum uniformity for each. It applies PCB-01's 10%
@@ -592,10 +659,16 @@ The abbreviated `calculation` above must be replaced with a complete room
 mapping. Include all additional connected interior lighting loads not already
 counted in the room calculations, with verified counts, watts and evidence;
 avoid double counting. Supply `additional_loads: []` only after confirming
-there are none. An unconfirmed inventory, an omitted `additional_loads` field,
-or a room whose supplied watts do not match a positive LM-63 header wattage
-makes the building LPD comparison inconclusive. The calculated LPD remains a
-partial subtotal if data are missing. Neither tool extracts IFC geometry or criteria automatically,
+there are none. Omitted or null room criteria, building limit, inventory
+confirmation, additional loads or watts are listed in `missing_inputs`.
+Independent illuminance and target comparisons continue. Missing room or
+additional-load watts leaves total watts and building LPD unknown; known wattage
+subtotals are separately reported. An unconfirmed inventory or a room whose
+supplied watts lack evidence or do not match a positive LM-63 header wattage
+makes the building LPD comparison inconclusive even when an LPD subtotal is
+available. Missing room criteria evidence withholds only that room's target
+comparisons; missing building-limit evidence withholds the building comparison.
+Neither tool extracts IFC geometry or criteria automatically,
 checks obstructions, selects a minimum fixture count, establishes whether a
 re-layout is buildable, or approves the lighting design.
 
@@ -686,7 +759,9 @@ not infer a treatment from a date or status. Do not
 deduct a project already reflected in the baseline. If a baseline project has
 changed, been withdrawn or moved and its effect on the baseline is uncertain,
 use `unresolved` or obtain a revised authoritative baseline; this tool cannot
-add capacity back. Missing selected capacities cannot be deducted.
+add capacity back. If a selected deduction's capacity is omitted or null, the report lists
+the missing value and known deductions but leaves the total deduction, candidate
+capacity and claim comparison unevaluated. It does not substitute zero.
 
 The report includes all observations, differences in feeder, capacity, status
 or queue date, treatment evidence and the arithmetic candidate. Different
@@ -801,10 +876,18 @@ Set `exclusions_confirmed` true only after reviewing the relevant event records
 and entering all applicable exclusions. Cite that review even when no events
 are excluded.
 
-The report includes the minimum, its timestamp, interval counts, exclusions,
-missing timestamps and cited evidence. Missing **nonexcluded** intervals
-anywhere in the period, an unconfirmed exclusion review, or no selected readings
-makes the comparison inconclusive. Malformed, duplicate, nonfinite, off-grid
+The report includes the observed minimum, its timestamp, interval counts, exclusions,
+missing timestamps and cited evidence. Missing capacity or capacity evidence,
+source or criteria evidence, exclusion confirmation or exclusion-review evidence is listed in
+`missing_inputs` and leaves the comparison inconclusive without blocking the
+observed minimum. `minimum_complete` requires all nonexcluded intervals in the
+configured period, source and criteria evidence, evidenced exclusion
+confirmation and a selected reading.
+A missing interval prevents a pass, but a confirmed eligible reading below the
+requested capacity establishes a failure even if other intervals are missing.
+Unconfirmed exclusions or no selected readings make the comparison inconclusive.
+The solar review will not supersede a prior minimum using an incomplete minimum.
+Malformed, duplicate, nonfinite, off-grid
 or out-of-period readings are errors. An excluded reading need not be present.
 The tool does not check whether the project data, exclusions or assumptions
 are correct; its status remains partial even when the comparison passes.
@@ -857,6 +940,8 @@ match exactly. The report lists all matching cells, including duplicates.
 Set `current_edition_confirmed` true only after checking for a later edition
 effective on the review date. Set `catalog_complete` true only after verifying
 that the selected ranges include all relevant listings for an absence check.
+Omitted or null confirmation flags are listed in `missing_inputs`; the report
+still records matching rows, without treating unknown confirmation as true.
 An unconfirmed current edition makes every comparison inconclusive; an
 incomplete catalog makes an unmatched model inconclusive. A model found in a
 confirmed current edition is only a model match, even if other rows are missing:
@@ -901,6 +986,9 @@ and results are **not counts**: backgrounds or similar symbols can match, and
 small, rotated, obscured or low-scoring symbols can be missed. Review every
 candidate and inspect the whole relevant drawing independently, including
 match lines, addenda, keyed notes and enlarged plans.
+Omitted or null symbol labels and template or plan evidence are listed in
+`missing_inputs`; the returned boxes remain unverified image matches, not
+identified device counts.
 
 `aggregate_device_observations` aggregates explicitly reviewed observations
 into takeoff, location and condition totals. The following is synthetic:
@@ -940,6 +1028,10 @@ counted. Legend marks without counted observations appear with zero quantity.
 `condition_totals` can be used to prepare assembly inputs. The tool does
 **not** read drawings, identify symbols, verify conditions or establish that
 the observations are complete.
+An omitted or null observation count is listed in `missing_inputs`. Affected
+totals are null, with `known_quantity` or `known_count` retaining the sum of
+known counted observations; unrelated marks and groups remain calculable.
+Missing counts on excluded observations do not affect counted totals.
 
 After producing the final ZIP, optionally compare selected marks with its
 root-level `takeoff.csv` by adding:
@@ -956,8 +1048,16 @@ takeoff_reconciliation:
 
 `minimum` flags a reported quantity below the caller-reviewed counted
 observations; use it only when those observations are distinct devices.
-`exact` flags any difference and is appropriate only after a complete review
-of the selected type or group. Location checks compare `locations.csv`
+`exact` requires a complete review of the selected type or group. If an
+unresolved symbol could belong to that scope, an exact check is inconclusive,
+unless the reported count is already below the known reviewed count. The
+same rule applies to missing counted quantities for both minimum and exact
+checks; `known_reviewed_count` records the lower bound. A missing unresolved
+count also makes an exact check inconclusive within its scope, but does not
+block a minimum check based on complete counted observations. The report gives
+`unresolved_count_in_scope`: all unresolved symbols for type and
+condition checks, or those on the selected sheet for sheet checks, and counts
+inconclusive checks separately from issues. Location checks compare `locations.csv`
 totals for the selected (sheet, type mark), across bays and conditions, or
 (type mark, condition), across sheets and bays. Specify exactly one of `sheet`
 and `condition` per check; `checks` may be empty when location checks are
@@ -1005,6 +1105,12 @@ attribution rows; the separate purchase total is informational. Price
 selection uses the combined **required** quantity, not the purchased
 quantity. The supplied spare fraction applies to every item, including labour:
 independently determine whether that rule is appropriate to the task.
+Omitted or null spare fractions, spare evidence, carton sizes and band prices
+are listed in `missing_inputs`. Missing spares, their evidence or an item's
+carton size leaves affected purchase quantities unknown without blocking
+installed attribution. Missing prices leave affected extended prices unknown.
+Complete totals are withheld when a row is unknown; `known_basket_total_usd`
+and `known_purchase_total_usd` sum only calculable rows.
 
 For an optional assembly screen, add `capabilities` and `capability_evidence`
 to every item in the assembly, and add `review` to the assembly. It uses the
@@ -1025,13 +1131,14 @@ missing or forbidden capabilities. Unreviewed pairs stay unreviewed, and a
 match only reflects caller-supplied tags and requirements. Missing tags mean
 not demonstrated, not proof of failure; verify product listings and the
 applicable requirements. Pricing is unchanged, even if an assembly has issues.
+If selected review inputs or product capability evidence are missing, pricing
+can still proceed, but the assembly review summary records the missing inputs
+and cannot claim that all selected requirements matched.
 For example, a dry-only box must not be assumed suitable for a damp location,
 and an unavailable required hood must be identified rather than invented.
 
-For the data-hall task, the manual's pricing method and price list describe
-item-specific bands, while clause E-20 also states uniform bands. This
-discrepancy needs explicit review; the tool accepts supplied bands and does
-not resolve source conflicts. It does not choose compliant assemblies,
+The tool accepts supplied bands and does not resolve source conflicts.
+It does not choose compliant assemblies,
 verify counts, determine whether the catalogue contains required accessories,
 or prove completeness, safety or cost optimality. Exporting the returned
 rows and writing the full submission remain separate work.
@@ -1063,12 +1170,18 @@ forbidden: []
 Each requirement's tags and minimum must be satisfied by the **same item**.
 `forbidden` can list objects with `token` and `evidence` to flag selected
 items with a documented prohibited property. Missing tags are
-`not_demonstrated`, not proof of failure; an item with a forbidden tag is
-reported as present. All requirements, item properties and quantities are
-caller-supplied and require independent verification. This comparison does not
-establish catalogue completeness, suitability or code compliance. In the
-issued data-hall task, the catalogue carries no required while-in-use hood;
-the brief requires documenting that gap rather than inventing a priced item.
+`not_demonstrated`, not proof of failure; an evidenced item with a forbidden
+tag and known quantity is reported as present. All requirements, item
+properties and quantities are caller-supplied and require independent
+verification. This comparison does not
+establish catalogue completeness, suitability or code compliance. Document
+unavailable required items rather than inventing a priced item.
+Omitted or null inventories, item quantities, capability tags, product
+evidence, review evidence or requirement fields are listed in `missing_inputs`.
+Unevidenced item capabilities cannot establish forbidden presence or absence.
+Known matches remain visible; checks that could change with missing data
+are inconclusive or not evaluated. An explicitly empty forbidden list remains
+different from an unknown list.
 
 ## Raceway circuit comparison
 
@@ -1120,6 +1233,14 @@ the tool adds it without converting or verifying it. Supply separate ampacity
 design and voltage-drop currents, limits, and evidence from the project.
 The tool compares unrounded values, without automatically applying any
 tolerance.
+
+Missing numerical inputs and supporting evidence are listed in `missing_inputs`.
+Available ampacity and voltage-drop calculations run independently and remain
+conditional when evidence is missing. An evidenced ampacity bound below design
+current or an evidenced nonnegative drop contribution above the cumulative limit
+remains a failure; otherwise a comparison requiring missing inputs is not
+evaluated. Upstream evidence is required for a cumulative pass or for relying
+on the supplied upstream value.
 
 This is a partial comparison, not a cable sizing, code compliance or safety
 approval. It does not model duct-bank mutual heating or cable tray, select
@@ -1207,6 +1328,14 @@ comparisons, not proof of an error: inputs, set coverage and value scope
 must be independently verified. The model does not verify operating currents,
 inventory completeness, thermal-model validity, fill, protection, grounding,
 voltage drop, or overall compliance.
+Set `thermal_inventory_complete: true` only after all occupied ducts and
+thermal sources in the bank are represented. Without that confirmation,
+calculated ampacities remain available, but a known failure is the only
+conclusive comparison; a pass is withheld. A reported comparison with missing
+ampacity, tolerance or reported evidence is inconclusive. Missing bank evidence
+retains conditional numerical results but withholds thermal and reported
+comparisons. An incomplete or unevidenced bank is not reported as having a
+definitive limiting ampacity.
 
 ## Shared roof-tray thermal and width comparison
 
@@ -1246,8 +1375,13 @@ carrying single conductor, including grounds, in `additional_cables` as
 width test sums diameters, not cross-sectional areas. Set
 `fill_inventory_complete` true only after verifying the entire tray inventory.
 A known width exceedance fails even with an incomplete inventory; otherwise an
-incomplete inventory is inconclusive. The thermal calculation also requires a
-complete current-carrying inventory, even though the tool cannot verify it.
+incomplete inventory is inconclusive. Missing fill limits or fill evidence leave
+that check unevaluated without blocking thermal calculations. Missing shared
+model evidence also withholds both comparisons while retaining conditional
+numeric results. Set
+`thermal_inventory_complete: true` only after all current-carrying circuits are
+represented. Without it, calculated ampacities remain available, but a known
+failure is the only conclusive comparison; a pass is withheld.
 Neither diameter-sum fill nor the heat model verifies actual physical spacing
 or single-layer installation. Other electrical checks remain necessary.
 
@@ -1311,6 +1445,16 @@ diameters or nominal sizes. Choose the correct fill limit for the actual
 conductor count. The jam comparison is inclusive at the supplied endpoints,
 only applies to exactly three conductors, and is inconclusive for differing
 diameters or incomplete inventories. An incomplete inventory cannot pass fill.
+Missing conductor, terminal, grounding and raceway inputs or evidence are listed
+in `missing_inputs`; independent comparisons remain available. Numeric
+grounding, fill and jam results remain conditional when their evidence is
+missing. A known fill
+subtotal is reported as `known_raceway_fill_fraction` and is not a complete
+fill when inventory, counts or areas are missing. An evidenced oversize conductor
+or evidenced fill subtotal over the limit still fails when raceway evidence is
+present; unverified conductor values cannot establish a pass or failure.
+An explicitly empty terminal or
+conductor list remains invalid.
 The tool does not verify lug material compatibility, reduced termination tails,
 protective-device coordination, source evidence or overall compliance.
 
@@ -1347,6 +1491,10 @@ rules apply. The tool does not verify the selected route, drawing scale,
 vertical lengths, completeness across sheets, evidence, or compliance.
 Do not add another allowance when using its total in voltage-drop or cost
 calculations.
+Omitted or null termination allowances, vertical lengths or their evidence are
+listed in `missing_inputs`. Measured horizontal segments and available
+allowances remain visible, while the affected complete and rounded route
+lengths are null. Missing inputs for one route do not block other routes.
 
 `check_route_coverage` reads riser callouts and checks the selected schedule
 rows against selected plans before measuring supported routes:
@@ -1380,9 +1528,13 @@ sheet`, and the selected cells must be literal, nonblank text. The riser
 parser supports modelspace TEXT in the form `B-01 RISE 12'` on the selected
 layer, including decimal feet. It reports unrecognized RISE text and
 unsupported text-bearing block entities; it does not interpret other riser
-formats. A route is measured only when the schedule entry, riser callout and
-plan layer are unique, the layer is on the scheduled supplied sheet, and the
-geometry meets the `measure_dxf_routes` requirements. Duplicates, missing
+formats. A horizontal route is measured when the schedule entry and plan layer
+are unique, the layer is on the scheduled supplied sheet, and the geometry
+meets the `measure_dxf_routes` requirements. A missing or ambiguous riser
+callout leaves the full route length unknown without blocking that horizontal
+measurement. Missing termination allowances or their evidence likewise leave
+full lengths unknown but do not change the source-coverage comparison.
+Duplicates, missing
 or unexpected items and unsupported route geometry are reported rather than
 guessed. The result includes schedule cell coordinates, riser and route
 entity handles, source hashes and each measured segment.
@@ -1431,6 +1583,13 @@ The report includes the tension at each section, bend sidewall pressures,
 minimum-radius comparisons, inclusive jam-ratio check and three-cable fill.
 The lower-tension direction is not an approval: review **both** tension and
 sidewall limits, radius, fill and jamming.
+
+The tension-limit inputs, sidewall limit, minimum bend radius, fill limit and
+jam bounds may be omitted or null; the report lists them in `missing_inputs`
+while retaining calculations that do not depend on them. A tension exceeding
+either known tension limit is a failure even if the other limit is missing;
+a pass requires both. Other comparisons with missing limits are not evaluated.
+Approximate vertical-bend results remain qualified.
 
 The issued MV task's approved installation letter sets a 600 lb/ft sidewall
 limit for its tape-shielded cable; the general data sheet's 1,000 lb/ft value
@@ -1483,11 +1642,27 @@ later. The tool does not verify the external calculation or its bend radii.
 ## MV conveyance route screen
 
 `check_conveyance_route` checks lengths and endpoint continuity of caller-selected
-site segments and screens selected retained-tree zones using the issued MV
-installation standard 4.14. For example:
+site segments and screens selected retained-tree zones using explicitly
+supplied criteria. These inputs are illustrative, not design criteria:
 
 ```yaml
 evidence: "reviewed plan and tree survey"
+route_criteria:
+  evidence: "reviewed tree protection criteria"
+  tree_radius_ft_per_dbh_in: 1
+  excavation_tree_zone: prohibited
+  methods:
+    CE:
+      location: underground
+      excavation_width_required: true
+      tree_zone: prohibited
+      evidence: "reviewed trench requirement"
+    HDD:
+      location: underground
+      excavation_width_required: false
+      tree_zone: minimum_cover
+      minimum_cover_in: 48
+      evidence: "reviewed bore requirement"
 segments:
   - id: S1
     method: CE
@@ -1509,15 +1684,22 @@ utility_checks:
     route_top_depth_in: 36
     utility_diameter_in: 12
     utility_top_depth_in: 72
+    minimum_clearance_in: 12
+    criteria_evidence: "reviewed crossing requirement"
     evidence: "reviewed utility trace and crossing profile"
 ```
 
-Coordinates are site feet. Each segment supplies its full polyline, method
-(`CE`, `UE`, `DB`, `HDD`, `JB`, `JS`, or `OH`), symmetric excavation width
-and minimum cover in inches; use null cover for overhead. Only `retained` and
-`removed` are accepted tree statuses. A trench overlapping a retained tree
-zone fails; HDD and JB through a zone require at least 48 in cover throughout
-the crossing. JS in a zone is inconclusive. Include bore pits, manholes and pole
+Coordinates are site feet. Each segment supplies its full polyline, a method
+declared in `route_criteria.methods`, symmetric excavation width and minimum
+cover in inches; use null cover for overhead. Method names are caller-defined.
+The protection radius is supplied as feet per inch of tree diameter. A method
+declares whether it is overhead or underground, whether positive excavation
+width is required, and its tree-zone rule: `prohibited`, `minimum_cover`,
+`inconclusive`, or `not_evaluated`. Only `minimum_cover` takes a positive
+`minimum_cover_in`; it compares the supplied minimum cover through the zone.
+Overhead interactions must be `not_evaluated`. Unchecked interactions do not
+become passes. `excavation_tree_zone` is `prohibited` or `inconclusive`.
+Only `retained` and `removed` are accepted tree statuses. Include bore pits, manholes and pole
 excavations separately as conservative circular footprints. These examples do
 not represent an actual route. Inventory completeness, utility crossings,
 other clearances, construction limits, cover profiles, route feasibility and
@@ -1525,12 +1707,20 @@ approvals remain unchecked.
 
 Optionally supply explicitly selected `utility_checks`, with a reviewed utility
 polyline, relation (`parallel` or `crossing`), outside dimensions and top
-depths in inches from the same grade datum. Parallel checks compare plan
-centerline distance minus half the two widths with 5 ft. Crossing checks
-require point intersections and compare the vertical edges at the crossing
-with 12 in. Depths and dimensions must apply at the relevant location; the
+depths in inches from the same grade datum. Supply `minimum_clearance_ft`
+for a parallel check or `minimum_clearance_in` for a crossing, plus
+`criteria_evidence`. Each minimum must be positive. Parallel checks compare
+plan centerline distance minus half the two widths with the supplied minimum.
+Crossing checks require point intersections and compare the vertical edges at
+the crossing with the supplied minimum. Depths and dimensions must apply at the relevant location; the
 tool does not infer a utility alignment from isolated survey points, classify
 the relationship, verify changing grades or check unlisted utilities.
+Omitted or null underground cover or a `minimum_cover` criterion is listed
+in `missing_inputs`; the affected tree comparison is inconclusive while route
+lengths and independent interactions remain available. For utility checks,
+only dimensions needed for the selected relation are required to calculate
+clearance. Missing dimensions, minimum clearance or criteria evidence withhold
+the affected comparison; calculable clearance remains visible.
 
 ## Selected DXF bend geometry
 
@@ -1557,6 +1747,10 @@ optional terminal elbow is 90 degrees: its horizontal tangent is removed
 from the adjacent plan straight, its arc is added, and its separately supplied
 vertical straight length must be measured **beyond** the vertical tangent.
 The output includes the total centerline length, not termination allowances.
+Omitted or null bend radii and riser vertical straight lengths appear in
+`missing_inputs`. Independent angles, elbows and unaffected straights remain
+available, but affected tangencies and the total length are null. A known
+tangency that already exceeds an adjacent segment is still rejected.
 Plan vertices must be theoretical intersections, not already drawn tangent
 points. The tool does not verify the selected route, actual arc clearances,
 risers, structures, criteria or constructability. In particular, the separate
@@ -1574,8 +1768,23 @@ supply computed `Items` cost columns, `Alternatives` labor and cost columns
 For every entered alternative supply at least one `Takeoff` row with numeric
 quantity, hours and cost fields; linked labor costs are the exception below.
 Exactly one admissible recommended
-alternative for each of C01–C07 is required to establish the project bond
+alternative for each supplied item is required to establish the bond
 basis. The tool does not invent routes, quantities, rates or recommendations.
+
+Supply source-backed requirements and bond terms; these values are illustrative:
+
+```yaml
+requirements:
+  evidence: reviewed project requirements
+  alternatives: {route-a: [type-a, type-b]}
+bond_schedule:
+  evidence: reviewed surety terms
+  tiers:
+    - {upper_bound_usd: 100000, rate: 0.02}
+    - {upper_bound_usd: null, rate: 0.01}
+  included_months: 12
+  additional_monthly_rate: 0.001
+```
 
 `markups` requires `jooh_pct`, `hooh_pct`, `profit_pct`, `escalation_factor`,
 `contingency_pct`, `sioh_pct`, `area_cost_factor_applied`, and
@@ -1604,28 +1813,29 @@ tool does not derive hours or crew composition.
 
 The generated formulas sum takeoff costs by item and alternative, calculate
 loaded labor as base × (1 + burden) + fringe, and roll up JOOH, HOOH, profit,
-bond, escalation, contingency and SIOH. Bond uses the graduated rates in the
-issued surety letter and the sum of all seven recommended pre-bond amounts;
-the additional monthly premium applies after 12 months. SIOH includes
+bond, escalation, contingency and SIOH. Bond uses the supplied graduated rates
+and sum of recommended pre-bond amounts; the additional monthly premium
+applies after the supplied included duration. SIOH includes
 contingency. Bond duration and all markups are editable. A zero bond basis
 produces a spreadsheet error rather than a fabricated zero rate. The workbook
 does not calculate formula caches; recalculate with a spreadsheet or evaluator.
 It is a partial cost framework, not the complete required workbook or report:
-takeoffs, rates, admissibility, seven routes, pulls, findings, and source
+takeoffs, rates, admissibility, routes, pulls, findings, and source
 applicability require independent engineering and estimating review.
 
 `review_conveyance_coverage` reads an existing workbook using YAML
-`workbook_path` and `evidence`. It checks for C01–C07, the 34 specified
-item/type alternatives, a recommendation, route segments, pulls and takeoff
-rows, and Register citations explicitly assigned to an item, `ALL`, or
-`C01-C07`. It compares numeric Items and recommended-alternative route lengths
+`workbook_path`, `evidence` and the `requirements` mapping shown above.
+It checks the supplied item/type alternatives, a recommendation, route
+segments, pulls and takeoff rows, and Register citations explicitly assigned
+to an item or `ALL`. It compares numeric Items and recommended-alternative route lengths
 (differences over 0.1 ft are flagged for reconciliation), parses supplied
 plan-route polylines, and flags endpoint gaps or structures over 0.15 ft
 from the supplied plan route. These tolerances accommodate coordinate rounding,
 not construction tolerances; the plan check does not account for elevations,
 risers or swept bends and cannot verify that the route itself is correct.
-It flags manholes without a declared slope or box under the issued
-PCSFA-IEDS 4.12 basis of an 8 ft excavation. The selected protection, soil,
+Optionally supply `protection_requirements` with `structure_kinds`,
+`allowed_systems` and `evidence` to screen listed structures against those
+criteria. Without it, protection is reported as not evaluated. Soil,
 groundwater and excavation limits still require independent review.
 For non-overhead routes it checks that all listed pull endpoints form
 a connected simple chain including listed manholes and pull boxes; duplicate
@@ -1637,7 +1847,7 @@ value. This is a limited static screen: it does not calculate the workbook or
 check other bad references or arithmetic. Even `selected_coverage_present`
 does not verify row values, formula results, source applicability, omitted
 structures or engineering correctness. Optionally supply `report_path` for a
-UTF-8 Markdown report (up to 1 MB). The screen looks for C01–C07 Markdown
+UTF-8 Markdown report (up to 1 MB). The screen looks for supplied item Markdown
 headings, standalone placeholders, and textual signals for each required
 alternative, labor hours, rates, and cost per linear foot within each section.
 Other report formats are unsupported. Shared tables or other layouts may not
@@ -1692,6 +1902,14 @@ termination allowance exactly once. This tool does not calculate the upstream
 drop, establish which loads or limits apply, model leading power factor or
 verify source values.
 
+Omitted or null segment, circuit or case inputs are listed in `missing_inputs`.
+Available segment drops and independent cases remain visible; incomplete totals
+and dependent comparisons are not evaluated. Missing circuit, segment or case
+evidence preserves numerical drops as conditional results but withholds affected
+comparisons; one case's missing evidence does not block other cases.
+The shared-thermal optimizer
+requires complete voltage-drop inputs and explicitly rejects incomplete ones.
+
 ## Cost ledger and candidate screening
 
 `calculate_cable_cost` totals explicitly supplied quantities and prices:
@@ -1730,10 +1948,15 @@ for a project total. If the inventory is incomplete and below the break, the
 break is inconclusive and the listed subtotal is provisional and undiscounted.
 Existing duct banks and trays should only be costed where the scope requires it.
 Dollar amounts are decimal strings, without rounding.
+Omitted or null inventory status, break, discount, quantities or prices are
+listed in `missing_inputs`. Independent line costs remain available; incomplete
+listed totals are null. Available subtotals exclude uncalculated amounts and
+may be provisional; `listed_cost_status` distinguishes incomplete and
+provisional totals. The selectors require complete cost inputs before ranking.
 
 `screen_raceway_candidates` accepts the following wrapper. Each
-`raceway_check` is a complete `check_raceway_circuit` input, and `constraints`
-is a complete `check_cable_constraints` input:
+`raceway_check` uses `check_raceway_circuit` inputs, and `constraints` uses
+`check_cable_constraints` inputs. Supply complete inputs for a final ranking:
 
 ```yaml
 evidence: "documented candidate list and costs"
@@ -1748,9 +1971,14 @@ candidates:
 Replace the placeholder mappings with the full inputs above. Circuit and set
 count must match within each option, and circuit, load, path and voltage-drop
 criteria must match across options. Candidates with a failed **or
-inconclusive** implemented check are not ranked. The cheapest passing option
-is only the cheapest among the supplied options under supplied costs; it is not
-a finding of compliance or a whole-project cost minimum. Manually account for
+inconclusive** implemented check are not ranked. Missing cost or cost evidence
+is listed in `missing_inputs` without blocking the engineering checks. If any
+candidate has inconclusive checks, or a passing candidate lacks cost or cost
+evidence, the ranking is inconclusive and `lowest_cost_passing_candidate` is
+null. `lowest_priced_confirmed_passing_candidate` remains available as a
+provisional result among the known passing and priced options. The cheapest
+passing option is only the cheapest among the supplied options under supplied
+costs; it is not a finding of compliance or a whole-project cost minimum. Manually account for
 shared duct/tray heating, project-wide size standardization, voltage-drop path
 budgets, quantity-break coupling, protective coordination and all other
 requirements not included in this screen.
@@ -1821,6 +2049,15 @@ without a reset. Supply separate paths and relevant loads/limits for different
 operating conditions, such as fire-pump running and locked-rotor cases. Path
 connectivity, complete inventory, source evidence, conductor sizing and the
 appropriateness of each reset are not verified.
+
+Missing inventory confirmation, size or set limits, per-circuit sets, paths,
+initial upstream drop, segment drops and comparison limits are listed in
+`missing_inputs`. Independent checks still run. A missing drop makes the
+cumulative drop unknown until a documented reset; the reported
+`cumulative_drop_lower_bound_pct` sums only known nonnegative contributions
+and is not a complete drop. A lower bound above a known limit fails; otherwise
+an incomplete cumulative comparison is inconclusive. An explicitly empty
+path list remains invalid.
 
 ## Joint interior-raceway selection
 
@@ -2106,7 +2343,10 @@ resistance at that rating, insulated diameter and current-carrying conductor
 count per set for the selected cable. The supplied termination limit may
 differ between bank and tray; use the applicable raceway and free-air table
 values respectively. Group geometry, thermal properties and limitations are
-the same as the individual shared-thermal tools described above.
+the same as the individual shared-thermal tools described above. Missing group
+evidence is listed in `missing_inputs`; unevidenced duct fit or thermal
+comparisons keep the search inconclusive instead of proving infeasibility.
+The report counts `thermal_inconclusive_combinations`.
 
 With `require_calculated_checks: true`, supply each circuit's `phases` and
 `voltage_drop_cases`, each option's `voltage_segments`, and its complete
@@ -2115,7 +2355,8 @@ voltage-drop cases with `check_voltage_drop_circuit`, and screens its
 grounding, parallel-set and terminal inputs with
 `check_common_cable_constraints`. Circuit, sets and phase area must match the
 option, and voltage segments must describe the same route across options.
-Any failed common comparison excludes that option. Each path segment must
+Incomplete common constraints are rejected before selection; any failed
+common comparison excludes that option. Each path segment must
 name its circuit's `case_id`, and every supplied case must occur in a path.
 Different circuits can use different case IDs in the same path, but the
 currents must represent the **same simultaneous operating condition**.
@@ -2179,6 +2420,9 @@ For CSV use `source_format: csv` and omit `sheet_name`. CSV values remain
 text, and row numbers are CSV record indices, not necessarily physical line
 numbers. XLSX formulas are rejected rather than relying on cached results.
 Unit labels are supplied by the caller and do not convert or validate units.
+Omitted or null source evidence or column unit labels are listed in
+`missing_inputs`; literal values and source coordinates remain available,
+with an unknown unit shown as null.
 Review the source, selected rows and meaning of each value before use.
 
 ## Device-rating ampacity floor
@@ -2215,13 +2459,22 @@ basis the deliverable requires. Omit the mapping to preserve the original
 ampacity-only review. This is not a protective coordination,
 interrupting-rating, fault-duty or overall code-compliance check. A service
 bus requirement, if applicable, must be separately established.
+Omitted or null current, ampacity, device rating, applicability, supporting
+evidence, or optional reported-current fields are flagged in `missing_inputs`.
+The numerical required floor remains conditional on the supplied values;
+comparisons depending on missing evidence are not evaluated. Independent
+comparisons remain available. The overall result is `not_evaluated` unless
+all applicable checks pass, or a known applicable check already fails. If the
+device floor is explicitly inapplicable, its rating is not needed for the
+load comparison.
 
 The shared-thermal selector can check this floor by adding a `protection_basis`
 mapping to each circuit, with `device_rating_a`, `device_floor_applies`,
 `device_evidence`, and `applicability_evidence`. The circuit's design current
 and evidence and each selected group's calculated ampacity are used. Missing
 bases are reported in `device_floor_not_checked_circuits`; they are not
-silently treated as verified.
+silently treated as verified. An explicitly supplied but incomplete
+`protection_basis` is rejected rather than used to select an option.
 
 ## Full-fault cable review
 
@@ -2255,6 +2508,13 @@ revision, table completeness or applicability, cable identity, thermal
 corrections, termination ratings, fault assumptions or coordination. It
 does not select or approve a cable. Extract and check current source rows
 before supplying them; don't rely on an older draft's setting.
+Omitted or null current, set count, clearing-time, rating-list, rating-row or
+supporting evidence inputs are listed in `missing_inputs`. Numerical total
+ampacity and rating selection remain conditional on supplied values; the
+fault comparison requires evidence for every listed rating used in selection.
+Independent current and ampacity
+comparisons remain available. A missing rating duration prevents selection;
+a selected rating without a withstand value cannot establish a fault pass.
 
 ## Shared-thermal grounding baseline audit
 
@@ -2289,7 +2549,9 @@ failed proposed baseline gives `fail`; incomplete inventory or a potentially
 smaller inconclusive candidate gives `inconclusive`. A proposed baseline
 with only failed candidates gives `fail` only if the inventory is complete.
 Otherwise an explicitly passing proposed baseline gives `pass` only when the
-inventory is complete. This only searches the supplied
+inventory is complete. Missing thermal evidence is listed in `missing_inputs`;
+dependent candidate checks remain inconclusive, rather than being treated as
+failures. This only searches the supplied
 candidates of the stated material, set count and route. Other materials, set
 counts, routes, termination and material admissibility, and completeness
 remain independent review responsibilities.

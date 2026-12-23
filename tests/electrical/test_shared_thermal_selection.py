@@ -136,6 +136,54 @@ def audited_example():
 
 
 class SharedThermalSelectionTests(unittest.TestCase):
+    def test_missing_thermal_or_fill_evidence_does_not_prove_infeasibility(self):
+        data = example()
+        del data["duct_banks"][0]["config"]["evidence"]
+        report = optimize_shared_thermal_project(data)
+        self.assertEqual(report["search_outcome"], "inconclusive")
+        self.assertIn("duct_banks[0].config.evidence", report["missing_inputs"])
+        self.assertEqual(report["option_reviews"][0]["options"][0]["individual_duct_fit_comparison"], "inconclusive")
+        self.assertIsNone(report["lowest_cost_passing_combination"])
+        data["circuits"][0]["options"][0]["insulated_diameter_m"] = 0.1
+        report = optimize_shared_thermal_project(data)
+        self.assertEqual(report["search_outcome"], "inconclusive")
+        self.assertEqual(report["option_reviews"][0]["options"][0]["individual_duct_fit_comparison"], "inconclusive")
+        data = example()
+        data["trays"][0]["config"]["fill_evidence"] = None
+        report = optimize_shared_thermal_project(data)
+        self.assertEqual(report["search_outcome"], "inconclusive")
+        self.assertIn("trays[0].config.fill_evidence", report["missing_inputs"])
+        self.assertGreater(report["thermal_inconclusive_combinations"], 0)
+
+    def test_incomplete_common_constraints_are_rejected_before_selection(self):
+        data = calculated_example()
+        data["circuits"][0]["options"][0]["common_constraints"]["selected_egc_area_cmil"] = None
+        with self.assertRaisesRegex(InputError, "common_constraints inputs are incomplete"):
+            optimize_shared_thermal_project(data)
+
+    def test_calculated_voltage_drop_requires_complete_inputs(self):
+        data = calculated_example()
+        del data["circuits"][0]["options"][0]["voltage_segments"][0]["r_ohm_per_kft"]
+        with self.assertRaisesRegex(InputError, "voltage-drop inputs are incomplete"):
+            optimize_shared_thermal_project(data)
+        data = calculated_example()
+        data["circuits"][0]["options"][0]["voltage_segments"][0]["evidence"] = None
+        with self.assertRaisesRegex(InputError, "voltage-drop inputs are incomplete"):
+            optimize_shared_thermal_project(data)
+
+    def test_selection_rejects_incomplete_cost_inputs(self):
+        data = example()
+        data["circuits"][0]["options"][0]["cost_lines"][0]["labor_usd_per_unit"] = None
+        with self.assertRaisesRegex(InputError, "cost inputs are incomplete"):
+            optimize_shared_thermal_project(data)
+        data = example()
+        data["fixed_cost_lines"] = [{
+            "id": "fixed", "category": "raceway", "quantity": 10,
+            "material_usd_per_unit": None, "labor_usd_per_unit": 1, "evidence": "synthetic",
+        }]
+        with self.assertRaisesRegex(InputError, "cost inputs are incomplete"):
+            optimize_shared_thermal_project(data)
+
     def test_mutual_heating_changes_joint_choice(self):
         result = optimize_shared_thermal_project(example())
         self.assertEqual(result["combinations_examined"], 2)
@@ -371,6 +419,13 @@ class SharedThermalSelectionTests(unittest.TestCase):
         result = optimize_shared_thermal_project(data)
         self.assertEqual(result["passing_combinations"], 2)
         self.assertEqual(result["lowest_cost_passing_combination"]["selected_options"][0]["option"], "cheap")
+        data["circuits"][0]["protection_basis"]["device_floor_applies"] = None
+        with self.assertRaisesRegex(InputError, "protection_basis inputs are incomplete"):
+            optimize_shared_thermal_project(data)
+        data["circuits"][0]["protection_basis"]["device_floor_applies"] = False
+        data["circuits"][0]["protection_basis"]["device_rating_a"] = None
+        with self.assertRaisesRegex(InputError, "protection_basis inputs are incomplete"):
+            optimize_shared_thermal_project(data)
 
     def test_missing_case_and_inconsistent_constraints_rejected(self):
         data = calculated_example()

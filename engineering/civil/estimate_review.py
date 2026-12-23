@@ -41,7 +41,7 @@ def _review_estimate(data: object) -> dict[str, Any]:
         fields = {"id", "unit", "original_quantity", "original_unit_price", "original_amount",
                   "planned_quantity", "quantity_rounding", "price_mode", "scheduled_unit_price",
                   "plan_evidence", "price_evidence"}
-        check_keys(row, fields, fields, label)
+        check_keys(row, fields - {"scheduled_unit_price"}, fields, label)
         ident = text(row["id"], f"{label}.id")
         if ident.casefold() in seen:
             raise InputError(f"{label}.id must be unique")
@@ -62,9 +62,10 @@ def _review_estimate(data: object) -> dict[str, Any]:
         mode = text(row["price_mode"], f"{label}.price_mode")
         if mode not in {"unit_rate", "actual", "unmatched"}:
             raise InputError(f"{label}.price_mode must be unit_rate, actual or unmatched")
-        rate = None if row["scheduled_unit_price"] is None else _decimal(row["scheduled_unit_price"], f"{label}.scheduled_unit_price")
-        if (mode == "unit_rate") != (rate is not None):
-            raise InputError(f"{label}: scheduled_unit_price is required only for unit_rate")
+        rate = (None if row.get("scheduled_unit_price") is None
+                else _decimal(row["scheduled_unit_price"], f"{label}.scheduled_unit_price"))
+        if mode != "unit_rate" and rate is not None:
+            raise InputError(f"{label}: scheduled_unit_price is allowed only for unit_rate")
         plan_source = text(row["plan_evidence"], f"{label}.plan_evidence")
         price_source = text(row["price_evidence"], f"{label}.price_evidence")
         amount = ((qty * rate).quantize(quantum, rounding=ROUND_HALF_UP)
@@ -83,6 +84,9 @@ def _review_estimate(data: object) -> dict[str, Any]:
             "plan_evidence": plan_source, "price_evidence": price_source,
         })
     unresolved_row_ids = [row["id"] for row in results if row["unresolved"]]
+    missing_unit_rate_row_ids = [
+        row["id"] for row in results if row["price_mode"] == "unit_rate" and row["scheduled_unit_price"] is None
+    ]
     known_amounts = [
         Decimal(row["reconciled_amount"])
         for row in results if row["reconciled_amount"] is not None
@@ -90,26 +94,35 @@ def _review_estimate(data: object) -> dict[str, Any]:
     known_subtotal = sum(known_amounts, Decimal(0)) if known_amounts else None
     subtotal = None if unresolved_row_ids else known_subtotal
     bond_result = None
+    missing_bond_inputs: list[str] = []
     if data["bond"] is not None:
         bond = mapping(data["bond"], "bond")
         fields = {"other_sections_total", "multiplier", "rounding_increment", "rounding", "evidence"}
-        check_keys(bond, fields, fields, "bond")
-        other = _decimal(bond["other_sections_total"], "bond.other_sections_total")
-        multiplier = _decimal(bond["multiplier"], "bond.multiplier", positive=True)
-        increment = _decimal(bond["rounding_increment"], "bond.rounding_increment", positive=True)
-        method = text(bond["rounding"], "bond.rounding")
-        if method not in {"up", "nearest"}:
+        check_keys(bond, {"evidence"}, fields, "bond")
+        missing_bond_inputs = [f"bond.{key}" for key in sorted(fields - {"evidence"}) if bond.get(key) is None]
+        other = (_decimal(bond["other_sections_total"], "bond.other_sections_total")
+                 if bond.get("other_sections_total") is not None else None)
+        multiplier = (_decimal(bond["multiplier"], "bond.multiplier", positive=True)
+                      if bond.get("multiplier") is not None else None)
+        increment = (_decimal(bond["rounding_increment"], "bond.rounding_increment", positive=True)
+                     if bond.get("rounding_increment") is not None else None)
+        method = text(bond["rounding"], "bond.rounding") if bond.get("rounding") is not None else None
+        if method is not None and method not in {"up", "nearest"}:
             raise InputError("bond.rounding must be up or nearest")
         bond_evidence = text(bond["evidence"], "bond.evidence")
-        raw_bond = None if subtotal is None else (subtotal + other) * multiplier
-        rounded = None if raw_bond is None else (raw_bond / increment).to_integral_value(
+        raw_bond = ((subtotal + other) * multiplier
+                    if subtotal is not None and other is not None and multiplier is not None else None)
+        rounded = ((raw_bond / increment).to_integral_value(
             rounding=ROUND_CEILING if method == "up" else ROUND_HALF_UP) * increment
+            if raw_bond is not None and increment is not None and method is not None else None)
         bond_result = {"unrounded": None if raw_bond is None else str(raw_bond),
                        "rounded": None if rounded is None else str(rounded), "evidence": bond_evidence}
     return {
-        "status": "incomplete" if unresolved_row_ids else "partial",
+        "status": "incomplete" if unresolved_row_ids or missing_bond_inputs else "partial",
         "basis_evidence": evidence, "extension_rounding": extension_rounding, "rows": results,
         "unresolved_row_ids": unresolved_row_ids,
+        "missing_unit_rate_row_ids": missing_unit_rate_row_ids,
+        "missing_bond_inputs": missing_bond_inputs,
         "known_amounts_subtotal": None if known_subtotal is None else str(known_subtotal),
         "reconciled_subtotal": None if subtotal is None else str(subtotal), "bond": bond_result,
         "limitations": "Uses caller-transcribed quantities, pricing matches and evidence. It does not "

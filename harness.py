@@ -179,9 +179,8 @@ Its project parameters and geometry must be verified; it does not establish a co
 coordinates, openings and uniform stiffness must be verified independently.
 - build_diaphragm_pier_springs calculates candidate springs from supplied panel and opening dimensions. \
 It does not extract or verify geometry, check panel capacity or resolve ambiguous mesh nodes without input.
-- For applicable NORDECK B-36 roof tasks, use review_roof_deck_zones on the final workbook or ZIP with \
-verified roof bounds and opening-edge zone IDs; resolve each flagged row. Use screen_roof_deck for \
-candidate-specific loads and capacities. Neither establishes coverage, complete load paths or design adequacy.
+- Roof deck tools use caller-supplied properties, attachment rules and calculation coefficients; \
+verify their applicability before using them. Neither establishes coverage, complete load paths or design adequacy.
 - check_panel_connections screens supplied ASD panel shear against supplied embed, base and stability criteria. \
 It does not verify geometry, individual embeds, foundation, or complete connection design.
 - screen_panel_connection_batch and create_panel_connection_review_workbook map coincident spring reactions \
@@ -205,9 +204,17 @@ review workbook, not a finished task deliverable.
 - review_diaphragm_response and create_diaphragm_response_workbook add signed wall-load aggregation and \
 support-relative drift from supplied matching reports; all inputs and the model require independent review.
 - review_submission_package compares an archive to a caller-supplied file, workbook-header or key-value and top-level JSON \
-field contract. Use issued CSV schema columns and XLSX templates directly when available, or transcribe required \
+field contract. Its optional row_coverage checks caller-selected workbook row keys and literal numeric values, \
+including optional demand-versus-capacity comparisons; use it to check required combinations in final schedules, \
+including missing and duplicate rows. Verify the values, matching units and the applicability of the capacities. \
+Use issued CSV schema columns and XLSX templates directly when available, or transcribe required \
 keys and types from the owner schema; it does not check nested JSON \
 schemas, evaluate engineering contents or prove task compliance.
+- Use review_design_workflow to maintain an explicit source-linked requirement/case ledger and compare candidate \
+observations only after checking their evidence, units and model applicability. Link reviewed final deliverables \
+to the requirements; missing hard cases, unknown hard checks or unreviewed deliverables must not become a passing design. \
+Select by cost only after all declared hard checks pass. The ledger does not infer the full task requirements \
+or verify caller-supplied verification labels; use source and package reviews to establish consistency. \
 - create_review_document assembles an unsigned Word draft from authored sections and cited files with SHA-256 \
 hashes. It does not verify claims, issue approvals, sign documents or create external work packages.
 - fill_review_template replaces uniquely identified simple template paragraphs and preserves selected headings. \
@@ -227,15 +234,17 @@ conflict from its unverified details. Identify the responsible parties, remainin
 schedule implications without claiming authorization. This tool does not solve wall equilibrium or approve excavation. \
 review_frontage_trees compares supplied frontage \
 counts and a sourced ratio and can estimate irrigation using an explicit annual rate and baseline; it does not \
-verify actual tree placement, water supply or code compliance. Where rules apply separately to individual \
+verify actual tree placement, water supply or code compliance. Use known length/tree subtotals only as partial \
+sums; do not report them as complete inventory totals or a count comparison. Where rules apply separately to individual \
 frontages, use segment-specific rounding and comparison, and do not offset a deficit with surplus elsewhere. \
 For landscape resubmittals check the full tracker, not just the requested tree comment: reconcile plan counts \
 and locations, irrigation, other open landscape comments, responsible reviewers, and schedule dependencies. \
 Distinguish an agency determination still needed from an approval, hearing or waiver already granted. Verify \
 which revisions could trigger review; do not conclude a target date is secure solely because one issue is resolved.
 - review_layered_settlement screens rectangular footings using supplied 2:1 layered elastic inputs and optional \
-aggregate-pier treatment; it is not \
-a complete foundation design. Verify layer boundaries relative to the footing base, service loads and complete \
+aggregate-pier treatment; one missing footing load must not block other footing calculations, and must leave that \
+footing's load-dependent results unavailable; it is not a complete foundation design. Verify layer boundaries relative \
+to the footing base, service loads and complete \
 profiles for each foundation; assess all required adjacent pairs, including improved-to-unimproved interfaces. \
 Compare feasible alternatives and shared mobilization costs only after checking all project constraints. Do not \
 claim global optimality or assign a fabricated cost to an infeasible or unevaluated alternative; identify the \
@@ -254,16 +263,20 @@ carried amounts, additions and each quantity or price change. If an added item c
 label the subtotal of known amounts as incomplete; do not imply that it or a bond figure is final.
 - review_footing_stress superposes explicitly supplied net footing pressures at selected points using a homogeneous \
 elastic half-space. Verify geometry, common base elevation, load basis and omitted loads; different drawing revisions \
-can conflict. Missing declared footings make totals inconclusive, and calculated totals are not independently verified. \
+can conflict. Missing declared footings make complete totals unavailable; known-contribution subtotals are incomplete \
+and cannot be treated as totals. Calculated results are not independently verified. \
 review_staged_consolidation is conditional on a complete cited history of dated stress and ultimate-settlement increments \
-and a justified constant-cv, linear 1-D model. Never invent actual loads or use its linear superposition as a general \
-nonlinear consolidation solution; incomplete histories produce no timing estimate.
+and a justified constant-cv, linear 1-D model. It reports omitted/null stage inputs and their dependencies; calculated \
+known-stage subtotals are not complete-history estimates. Never invent actual loads or use its linear superposition as a \
+general nonlinear consolidation solution.
 - review_wall_footing_stability screens separately supplied sliding, uplift and eccentricity load cases. \
 Select load combinations, forces, moments, soil resistance and criteria from project evidence; it does not \
-derive these inputs or establish foundation safety.
+derive these inputs or establish foundation safety. Preserve known resistance subtotals when inputs are missing, \
+but do not treat them as complete resistance or use them to report a factor of safety or pass.
 - review_roof_member_forces compares selected roof-model bar forces with supplied member and splice \
 capacities using explicit per-case factors. Verify bar groups, factor applicability, force signs, capacities \
-and model validity independently; a comparison is not structural approval.
+and model validity independently. Missing model bars leave complete demands and passes withheld; a known lower \
+bound exceeding capacity remains an exceedance. A comparison is not structural approval.
 - For layered-clay settlement, use check_clay_settlement only for the 1-D primary consolidation component, and only \
 when the task fits its documented scope. Supply verified per-layer effective stress increases and cite their project \
 evidence in the YAML. Select and cite the compression method required by the project basis; never choose one silently. \
@@ -273,8 +286,10 @@ The checker verifies supported length and pressure conversions within 0.1% and r
 open the cited source file or parse the conversion note. \
 A result below a limit is not overall settlement compliance; the tool does not calculate stress distribution, immediate \
 settlement, secondary compression, or consolidation rate.
-- For multiple footing comparisons, use check_footing_settlement_review only when the footing schedule, immediate \
-settlements, per-footing stress increases, adjacent pairs and spacings, and criteria are supported by project evidence. \
+- For multiple footing comparisons, use check_footing_settlement_review when the footing schedule, immediate \
+settlements, per-footing stress increases, adjacent pairs and spacings are supported by project evidence. If total or \
+differential criteria are missing, retain independent settlement and monitoring calculations but mark affected \
+comparisons unassessed. \
 Supply each footing's stress_scope and load basis; a combined stress at another point is not automatically applicable \
 under every footing. Reconcile monitoring-to-footing mappings against their cited schedule and distinguish design \
 service loads from actual dated construction loads. A qualitative construction timeline is not a quantitative staged \
@@ -312,10 +327,11 @@ passing results and approvals; identify prior-lift reports and other hold-point 
 In the requested record, show per-test density and moisture checks and support the disposition, outstanding evidence \
 and required retests without claiming authority to approve work.
 - For an interval-load minimum comparison, check_interval_load requires an accurately transcribed CSV or explicitly \
-selected XLSX sheet, columns and rows, plus period, cadence, daytime boundary, capacity, and exclusion review evidence. \
+selected XLSX sheet, columns and rows, plus period, cadence, daytime boundary and exclusion review evidence. \
+Missing capacity or its evidence leaves the comparison inconclusive, but does not block the observed minimum. \
 Do not infer spreadsheet units or use formula cells; verify the selected range against the source. Check for time-zone and daylight-saving \
 ambiguity independently. It cannot establish the governing rule, verify its inputs or approve interconnection.
-- For SRP-3 supplemental review, distinguish Screen D's computed minimum from the other applicable screens; \
+- For supplemental review, distinguish Screen D's computed minimum from the other applicable screens; \
 use review_solar_minimum's supplemental review to compare explicitly evidenced results and any draft disposition. \
 Do not treat unreviewed or inconclusive screens as passed, or assume passing D alone permits advancement without study.
 - For equipment-list reviews, check_equipment_list compares documented installed manufacturer/model identities with \
@@ -354,7 +370,8 @@ geometry criteria. All values and applicability require independent review; it d
 - calculate_cable_cost totals a caller-supplied conductor, termination and raceway inventory with a specified \
 conductor quantity break; incomplete inventories yield provisional listed costs, not a project minimum.
 - screen_raceway_candidates ranks supplied interior-raceway alternatives that pass the implemented individual \
-checks by supplied cost; it is not a global optimizer or compliance approval.
+checks by supplied cost. Missing costs or inconclusive checks prevent a final ranking; a priced confirmed option \
+is provisional. It is not a global optimizer or compliance approval.
 - check_cable_project compares supplied size counts, set limits, and explicit voltage-drop paths with documented \
 resets. It cannot establish complete inventory, source values or whether a transformer reset is permitted.
 - optimize_raceway_project exhaustively combines up to 10,000 individually screened interior-raceway options, \
@@ -390,7 +407,8 @@ assuming the priced assembly is suitable. The tool does not verify listings or c
 including excluded and unresolved symbols; it does not recognize or validate them. After packaging, \
 reconcile selected reviewed type, sheet/type and type/condition counts against the final ZIP. \
 Use minimum mode for distinct but incomplete observations and exact mode only for fully reviewed \
-groups; match sheet names exactly. A match does not prove completeness or validate bay placement.
+groups; unresolved symbols in scope can make exact comparisons inconclusive. Match sheet names \
+exactly. A match does not prove completeness or validate bay placement.
 - find_symbol_candidates searches one supplied PNG plan region for a supplied symbol crop; \
 its matches and nearby suppressed peaks are review candidates, not verified counts. \
 Review close symbols individually: a spacing filter can suppress distinct devices. Do not deduplicate \
@@ -432,9 +450,11 @@ These require independently verified inputs and do not establish overall feasibi
 see engineering/civil/README.md.
 - check_frame_programme compares a proposed concrete-frame programme to the issued activity and zone schedules, \
 mixes, temporary works reshoring decisions and resource parameter schedule. It is partial and does not approve \
-temporary works or site safety; see engineering/civil/README.md.
+temporary works or site safety. A missing mix row makes only the affected zone's age checks and an otherwise-on-time \
+completion comparison inconclusive; independent resource checks remain available. See engineering/civil/README.md.
 - check_frame_temporary compares selected proposed shoring, scaffold, bracing and crane values with supplied \
-project records. It leaves critical construction and safety checks unverified and is not an approval.
+project records. Missing geometry, storey or slab rows make only the affected zone inconclusive; continue checking \
+independent zones and leave critical construction and safety checks unverified.
 - generate_frame_schedule proposes a programme using issued records and caller-supplied temporary-works choices. \
 Its partial review does not establish construction safety or actual curing time; see engineering/civil/README.md.
 - calculate_cooling_tower_lcc discounts supplied annual energy, demand charges, water, wastewater, maintenance, other costs and \
@@ -445,12 +465,13 @@ supplied YorkCalc coefficient object. It does not simulate controls, chiller per
 - calculate_york_tower_annual evaluates supplied annual bins, stages tower cells and calculates tower, \
 fan and pump results. It can optionally model reset control and couple the supplied chiller EIR data \
 to the tower; otherwise chiller heat, power and staging are inputs. Its optional water balance \
-supports loss-factor and saturated-exit methods; the project's economics requires saturated-exit.
+supports loss-factor and saturated-exit methods; select and cite the method applicable to each use. \
+Different uses may require different methods. If required inputs are missing, report the gap rather than substitute a method.
 - calculate_chiller_eir evaluates a water-cooled electric EIR chiller point from supplied IDF data; \
 it does not establish equipment flow limits or project compliance.
 - calculate_federal_factors reads a supplied NIST supplement workbook to calculate DOE energy, nonfuel, \
 escalating water, and single-cost present-value factors. Verify the workbook, selections, escalation and dates.
-- calculate_federal_cooling_lcc prices SATURATED-EXIT annual scenario reports with supplied tariffs and \
+- calculate_federal_cooling_lcc prices annual scenario reports using the explicitly selected water method, tariffs and \
 DOE/FEMP factors and compares listed alternatives. It does not establish feasibility or compliance.
 - Before comparing cooling alternatives, use review_source_claims requirements and workbook_claims to compare \
 each plant's final workbook design load with the transcribed governing load criterion in identical units. \
@@ -473,7 +494,8 @@ flags simultaneous use by different circuits, but does not verify the schedule o
 - analyze_fire_timeseries interpolates supplied temperature-rise limits; compare_fire_validation computes \
 signed error, uncertainty and supplied acceptance limits; review_fire_assembly compares transcribed model, \
 test and certification attributes. Specify a source-based required-attribute list and distinguish the companion \
-run from the main model where relevant. Verify sources, units and applicability; none certifies fire performance. \
+run from the main model where relevant. A known-component RSS subtotal is not complete uncertainty. Verify sources, \
+units and applicability; none certifies fire performance. \
 Use create_review_document to assemble an unsigned source-cited memo from reviewed results.
 - analyze_cfd_log summarizes printed residuals and compares a supplied observed period with a supplied \
 correlation; iteration labels are not necessarily physical time. review_cfd_configuration checks only \
@@ -1482,7 +1504,9 @@ class Agent:
           if issues and verification_retries < 2:
             verification_retries += 1
             detail = "; ".join(issues)
-            await self.session.log(f"deliverable verification: {detail}")
+            await self.session.log(
+                f"deliverable verification: {len(issues)} issue(s); retrying"
+            )
             self.messages.append({
                 "role": "user",
                 "content": (
@@ -1494,7 +1518,9 @@ class Agent:
             continue
           if issues:
             detail = "; ".join(issues)
-            await self.session.log(f"deliverable verification incomplete: {detail}")
+            await self.session.log(
+                f"deliverable verification incomplete: {len(issues)} issue(s)"
+            )
             return (
                 f"Deliverable verification: {detail}.\n\n"
                 "Unverified agent summary:\n" + (text or self.session.final_message)
@@ -1605,13 +1631,13 @@ class Agent:
       try:
         await server.start()
       except (taskbridge.TaskError, RuntimeError, ValueError) as exc:
-        await self.session.log(f"MCP server {server.name} unavailable: {exc}")
+        await self.session.log(f"MCP server unavailable: {type(exc).__name__}")
         continue
       for t in server.tools:
         name = re.sub(r"[^A-Za-z0-9_-]", "_", f"{server.name}__{t['name']}")
         self.mcp[unique_name(name, self.mcp)] = (server, t)
       await self.session.log(
-          f"MCP server {server.name}: {len(server.tools)} tools"
+          f"MCP server connected: {len(server.tools)} tools"
       )
     if not self.mcp:
       return ""
@@ -1748,12 +1774,12 @@ class Agent:
       left = self.session.time_left()
       if left is not None and left - wait < reserve:
         await self.session.log(
-            f"model call failed ({str(failure)[:300]}); no time left to wait"
+            f"model call failed ({taskbridge.error_label(failure)}); no time left to wait"
             f" {wait}s"
         )
-        raise OutOfTime(str(failure)[:300]) from failure
+        raise OutOfTime(taskbridge.error_label(failure)) from failure
       await self.session.log(
-          f"model call failed ({str(failure)[:300]}); again in {wait}s"
+          f"model call failed ({taskbridge.error_label(failure)}); again in {wait}s"
       )
       await asyncio.sleep(wait)
 
@@ -2174,7 +2200,12 @@ class Agent:
     Returns:
       The tool output or error string.
     """
-    await self.session.log(f"{name} {json.dumps(args)[:400]}")
+    known_tools = {
+        "bash", "read_file", "view_image", "write_file", "edit_file",
+        "mcp_find", "mcp_call",
+    }
+    label = name if name in known_tools or name in ENGINEERING_DISPATCH else "other"
+    await self.session.log(f"tool call: {label}")
     try:
       if name == "mcp_call":
         name, args = str(args.get("tool", "")), args.get("arguments") or {}
@@ -2486,27 +2517,6 @@ class Agent:
                 raise ValueError(clip(str(cleanup.get("output") or "no output"), 1000))
             except (taskbridge.TaskError, ValueError) as exc:
               issues.append(f"{generator}: temporary IFC cleanup failed for {directory}: {exc}")
-    if not issues:
-      from engineering.structural.diaphragms.a2_package_contract import a2_package_contract
-      from engineering.electrical.device_takeoff.package_contract import device_takeoff_package_contract
-
-      contract = a2_package_contract(self.session.instruction, names)
-      contract_label = "A2"
-      if contract is None:
-        contract = device_takeoff_package_contract(self.session.instruction, names)
-        contract_label = "device takeoff"
-      if contract is not None:
-        path = self.path(contract["archive_path"])
-        try:
-          from engineering.common.package_review import review_package
-
-          contents = await asyncio.wait_for(self.session.read_file(path), timeout=20)
-          report = review_package(contract, contents)
-          issues.extend(f"{contract['archive_path']}: {issue}" for issue in report["issues"])
-        except TimeoutError:
-          issues.append(f"{contract['archive_path']}: {contract_label} package verification timed out reading the archive")
-        except (taskbridge.TaskError, ImportError, InputError) as exc:
-          issues.append(f"{contract['archive_path']}: {contract_label} package verification failed: {exc}")
     return issues
 
   async def read_file(self, path: str) -> str:
@@ -2671,9 +2681,7 @@ class Agent:
           self.finish_margin,
       )
     except (openai.APIError, StreamCut, asyncio.TimeoutError) as exc:
-      await self.session.log(
-          f"context: notes failed ({str(exc)[:200] or 'out of time'})"
-      )
+      await self.session.log(f"context: notes failed ({taskbridge.error_label(exc)})")
       return bool(cuts)
     await self.report(notes)
     if notes.finish is None:
@@ -2743,11 +2751,7 @@ async def solve(session: taskbridge.Session) -> str:
   Returns:
     The final summary string returned by the agent.
   """
-  print(
-      f"task: workdir {session.workdir}, model {MODEL},"
-      f" {len(session.mcp_servers)} MCP server(s)",
-      file=sys.stderr,
-  )
+  print(f"task started: {len(session.mcp_servers)} MCP server(s)", file=sys.stderr)
   return await Agent(session).run()
 
 

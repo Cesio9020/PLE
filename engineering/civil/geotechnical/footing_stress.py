@@ -64,6 +64,8 @@ def review_footing_stress(data: object) -> dict[str, Any]:
         raise InputError("required_footing_ids must contain 1 to 100 unique IDs")
 
     footings: dict[str, dict[str, Any]] = {}
+    missing_geometry_fields: dict[str, list[str]] = {}
+    geometry_fields = ("center_x_ft", "center_y_ft", "width_ft", "length_ft")
     for i, raw in enumerate(sequence(data["footings"], "footings")):
         label = f"footings[{i}]"
         item = mapping(raw, label)
@@ -71,22 +73,31 @@ def review_footing_stress(data: object) -> dict[str, Any]:
             "id", "center_x_ft", "center_y_ft", "width_ft", "length_ft",
             "net_pressure_psf", "evidence",
         }
-        check_keys(item, fields, fields, label)
+        check_keys(item, {"id", "evidence"}, fields, label)
         ident = text(item["id"], f"{label}.id")
         if ident not in ids or ident in footings:
             raise InputError(f"{label}.id must be a unique required footing ID")
+        missing_geometry = [field for field in geometry_fields if item.get(field) is None]
+        if missing_geometry:
+            missing_geometry_fields[ident] = missing_geometry
         footings[ident] = {
             "id": ident,
-            "center_x_ft": signed_number(item["center_x_ft"], f"{label}.center_x_ft"),
-            "center_y_ft": signed_number(item["center_y_ft"], f"{label}.center_y_ft"),
-            "width_ft": number(item["width_ft"], f"{label}.width_ft"),
-            "length_ft": number(item["length_ft"], f"{label}.length_ft"),
-            "net_pressure_psf": number(item["net_pressure_psf"], f"{label}.net_pressure_psf", allow_zero=True),
+            "center_x_ft": (signed_number(item["center_x_ft"], f"{label}.center_x_ft")
+                            if item.get("center_x_ft") is not None else None),
+            "center_y_ft": (signed_number(item["center_y_ft"], f"{label}.center_y_ft")
+                            if item.get("center_y_ft") is not None else None),
+            "width_ft": (number(item["width_ft"], f"{label}.width_ft")
+                         if item.get("width_ft") is not None else None),
+            "length_ft": (number(item["length_ft"], f"{label}.length_ft")
+                          if item.get("length_ft") is not None else None),
+            "net_pressure_psf": (number(item["net_pressure_psf"], f"{label}.net_pressure_psf", allow_zero=True)
+                                 if item.get("net_pressure_psf") is not None else None),
             "evidence": text(item["evidence"], f"{label}.evidence"),
         }
     known = list(footings.values())
-    for i, a in enumerate(known):
-        for b in known[i + 1:]:
+    known_geometry = [footing for footing in known if footing["id"] not in missing_geometry_fields]
+    for i, a in enumerate(known_geometry):
+        for b in known_geometry[i + 1:]:
             if (
                 abs(a["center_x_ft"] - b["center_x_ft"]) < (a["width_ft"] + b["width_ft"]) / 2
                 and abs(a["center_y_ft"] - b["center_y_ft"]) < (a["length_ft"] + b["length_ft"]) / 2
@@ -97,6 +108,13 @@ def review_footing_stress(data: object) -> dict[str, Any]:
     if not 1 <= len(raw_points) <= 100:
         raise InputError("points must contain 1 to 100 entries")
     missing = [ident for ident in ids if ident not in footings]
+    missing_pressures = [ident for ident in ids if ident in footings and footings[ident]["net_pressure_psf"] is None]
+    missing_geometry_ids = [ident for ident in ids if ident in missing_geometry_fields]
+    missing_reasons = (
+        (["footings"] if missing else []) +
+        (["pressures"] if missing_pressures else []) +
+        (["geometry"] if missing_geometry_ids else [])
+    )
     points: list[dict[str, Any]] = []
     seen: set[str] = set()
     for i, raw in enumerate(raw_points):
@@ -117,7 +135,8 @@ def review_footing_stress(data: object) -> dict[str, Any]:
         }
         contributions = [
             {"footing_id": ident, "stress_psf": _rectangle_stress(footings[ident], point)}
-            for ident in ids if ident in footings
+            for ident in ids if ident in footings and ident not in missing_geometry_fields
+            and footings[ident]["net_pressure_psf"] is not None
         ]
         try:
             total = math.fsum(c["stress_psf"] for c in contributions)
@@ -128,11 +147,12 @@ def review_footing_stress(data: object) -> dict[str, Any]:
         points.append({
             **point,
             "contributions": contributions,
-            "total_stress_psf": None if missing else total,
-            "status": "incomplete_missing_footings" if missing else "calculated",
+            "known_contribution_subtotal_psf": total if contributions else None,
+            "total_stress_psf": None if missing_reasons else total,
+            "status": f"incomplete_missing_{'_and_'.join(missing_reasons)}" if missing_reasons else "calculated",
         })
     return {
-        "status": "incomplete" if missing else "partial",
+        "status": "incomplete" if missing_reasons else "partial",
         "method": "Boussinesq superposition of uniformly loaded rectangles",
         "basis_evidence": basis,
         "footing_schedule_evidence": schedule_evidence,
@@ -140,11 +160,15 @@ def review_footing_stress(data: object) -> dict[str, Any]:
         "load_basis_evidence": load_evidence,
         "footings": known,
         "missing_footing_ids": missing,
+        "missing_pressure_footing_ids": missing_pressures,
+        "missing_geometry_footing_ids": missing_geometry_ids,
+        "missing_geometry_fields": missing_geometry_fields,
         "points": points,
         "limitations": (
             "Homogeneous isotropic linear elastic half-space; uniformly loaded, "
             "axis-aligned rectangles on a common base. Totals include only declared "
             "footings, not other loads. Geometry, load basis, source records and "
-            "model applicability are not verified; no foundation approval is given."
+            "model applicability are not verified; overlap is checked only between "
+            "footings with complete geometry. No foundation approval is given."
         ),
     }

@@ -105,15 +105,13 @@ class EquipmentWindTests(unittest.TestCase):
                          {"value": 0, "case_ids": ["wind-x"]})
 
     def test_validation_rejects_bad_directions_and_missing_parameters(self):
-        for invalid in ("direction", "area", "missing", "duplicate", "nonfinite"):
+        for invalid in ("direction", "area", "duplicate", "nonfinite"):
             data = copy.deepcopy(example())
             component = data["cases"][0]["components"][0]
             if invalid == "direction":
                 component["direction"] = [1, 1, 0]
             elif invalid == "area":
                 component["area_sqft"] = 0
-            elif invalid == "missing":
-                del data["velocity"]["kd"]
             elif invalid == "duplicate":
                 data["cases"][0]["components"][1]["id"] = "lateral"
             else:
@@ -121,16 +119,92 @@ class EquipmentWindTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(InputError):
                 calculate_equipment_wind(data)
 
+    def test_missing_component_force_inputs_preserve_other_components(self):
+        data = example()
+        del data["cases"][0]["components"][0]["area_sqft"]
+        report = calculate_equipment_wind(data)
+        self.assertEqual(report["missing_inputs"], ["cases[wind-x].components[lateral].area_sqft"])
+        case = report["cases"][0]
+        self.assertAlmostEqual(case["components"][0]["velocity_pressure_psf"], 25.6)
+        self.assertEqual(case["components"][0]["force_status"], "not_evaluated")
+        self.assertEqual(case["components"][1]["force_lb"], [0, 0, 256])
+        self.assertEqual(case["known_resultant_force_lb"], [0, 0, 256])
+        self.assertIsNone(case["resultant_force_lb"])
+        self.assertIsNone(case["resultant_moment_lb_ft"])
+        self.assertEqual(report["case_summary"]["force_status"], "not_evaluated")
+        self.assertIsNone(report["case_summary"]["component_extremes"]["resultant_force_lb"])
+        data["cases"][0]["components"][0]["area_sqft"] = 10
+        report = calculate_equipment_wind(data)
+        self.assertEqual(report["missing_inputs"], [])
+        self.assertEqual(report["cases"][0]["resultant_force_lb"], [256, 0, 256])
+        self.assertEqual(report["case_summary"]["force_status"], "evaluated")
+        data["cases"][0]["components"][0]["area_sqft"] = -1
+        with self.assertRaises(InputError):
+            calculate_equipment_wind(data)
+
+    def test_missing_application_point_does_not_block_force_resultant(self):
+        data = example()
+        data["cases"][0]["components"][0]["application_point_ft"] = None
+        report = calculate_equipment_wind(data)
+        case = report["cases"][0]
+        self.assertEqual(case["resultant_force_lb"], [256, 0, 256])
+        self.assertEqual(case["force_status"], "evaluated")
+        self.assertEqual(case["moment_status"], "not_evaluated")
+        self.assertIsNone(case["resultant_moment_lb_ft"])
+        self.assertEqual(report["case_summary"]["force_status"], "evaluated")
+        self.assertIsNone(report["case_summary"]["maximum_horizontal_moment_lb_ft"])
+
+    def test_missing_reference_keeps_force_resultants_but_not_moments(self):
+        data = example()
+        del data["reference_point_ft"]
+        report = calculate_equipment_wind(data)
+        self.assertIn("reference_point_ft", report["missing_inputs"])
+        self.assertEqual(report["cases"][0]["resultant_force_lb"], [256, 0, 256])
+        self.assertIsNone(report["cases"][0]["resultant_moment_lb_ft"])
+        self.assertEqual(report["case_summary"]["force_status"], "evaluated")
+        self.assertEqual(report["case_summary"]["moment_status"], "not_evaluated")
+        data["reference_point_ft"] = [0, 0]
+        with self.assertRaises(InputError):
+            calculate_equipment_wind(data)
+
+    def test_missing_direction_keeps_component_force_magnitude(self):
+        data = example()
+        data["cases"][0]["components"][0]["direction"] = None
+        report = calculate_equipment_wind(data)
+        component = report["cases"][0]["components"][0]
+        self.assertEqual(component["force_magnitude_lb"], 256)
+        self.assertIsNone(component["force_lb"])
+        self.assertEqual(report["cases"][0]["known_resultant_force_lb"], [0, 0, 256])
+        self.assertIsNone(report["cases"][0]["resultant_force_lb"])
+
+    def test_missing_velocity_parameter_retains_input_inventory_and_validates_other_fields(self):
+        data = example()
+        del data["velocity"]["kd"]
+        report = calculate_equipment_wind(data)
+        self.assertIn("velocity.kd", report["missing_inputs"])
+        self.assertIsNone(report["velocity"]["kd"])
+        self.assertEqual(report["cases"][0]["components"][0]["area_sqft"], 10)
+        self.assertIsNone(report["cases"][0]["components"][0]["velocity_pressure_psf"])
+        self.assertIsNone(report["cases"][0]["resultant_force_lb"])
+        data["cases"][0]["components"][0]["direction"] = [1, 1, 0]
+        with self.assertRaises(InputError):
+            calculate_equipment_wind(data)
+        data["cases"][0]["components"][0]["direction"] = [1, 0, 0]
+        data["velocity"]["kd"] = -1
+        with self.assertRaises(InputError):
+            calculate_equipment_wind(data)
+
     def test_harness_dispatch(self):
         class FakeSession:
             def __init__(self):
                 self.writes = {}
+                self.data = example()
 
             async def log(self, _text):
                 pass
 
             async def read_file(self, _path):
-                return yaml.safe_dump(example()).encode()
+                return yaml.safe_dump(self.data).encode()
 
             async def write_file(self, path, contents):
                 self.writes[path] = contents
@@ -142,6 +216,21 @@ class EquipmentWindTests(unittest.TestCase):
         ))
         self.assertIn("Checker status: partial", message)
         self.assertEqual(json.loads(session.writes["out.json"])["cases"][0]["resultant_force_lb"], [256, 0, 256])
+        session.data["cases"][0]["components"][0]["area_sqft"] = None
+        message = asyncio.run(Agent(session).run_tool(
+            "calculate_equipment_wind", {"input_path": "in.yaml", "output_path": "partial.json"}
+        ))
+        self.assertIn("Checker status: partial", message)
+        self.assertIsNone(json.loads(session.writes["partial.json"])["cases"][0]["resultant_force_lb"])
+        session.data = example()
+        session.data["reference_point_ft"] = None
+        message = asyncio.run(Agent(session).run_tool(
+            "calculate_equipment_wind", {"input_path": "in.yaml", "output_path": "missing-reference.json"}
+        ))
+        self.assertIn("Checker status: partial", message)
+        case = json.loads(session.writes["missing-reference.json"])["cases"][0]
+        self.assertEqual(case["resultant_force_lb"], [256, 0, 256])
+        self.assertIsNone(case["resultant_moment_lb_ft"])
 
 
 if __name__ == "__main__":

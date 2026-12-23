@@ -43,6 +43,7 @@ class ChillerEIRTests(unittest.TestCase):
         self.assertAlmostEqual(result["compressor_power_w"], 129.6)
         self.assertAlmostEqual(result["condenser_heat_rejection_w"], 643.68)
         self.assertEqual(result["false_load_w"], 0)
+        self.assertEqual(result["missing_inputs"], [])
         off = point(0)
         self.assertEqual(off["compressor_power_w"], 0)
         self.assertEqual(off["cycling_ratio"], 0)
@@ -50,10 +51,17 @@ class ChillerEIRTests(unittest.TestCase):
         self.assertAlmostEqual(off["available_capacity_w"], 1080)
 
     def test_small_load_threshold_is_source_input(self):
-        with self.assertRaisesRegex(InputError, "SmallLoad"):
-            point(108)
+        result = point(108)
+        self.assertIn("small_load_w", result["missing_inputs"])
+        self.assertAlmostEqual(result["available_capacity_w"], 1080)
+        self.assertAlmostEqual(result["compressor_power_w"], 56.16)
+        self.assertAlmostEqual(result["potential_false_load_w"], 108)
+        self.assertIsNone(result["false_load_w"])
+        self.assertIsNone(result["condenser_heat_rejection_w"])
         self.assertEqual(point(108, small_load_w=109)["false_load_w"], 0)
         self.assertEqual(point(108, small_load_w=108)["false_load_w"], 108)
+        with self.assertRaises(InputError):
+            point(108, small_load_w=-1)
 
     def test_curve_output_limits_and_negative_modifier(self):
         data = IDF.replace(b"0, 10, 10, 30;", b"0, 10, 10, 30, , 0.75;", 1)
@@ -97,6 +105,7 @@ class ChillerEIRTests(unittest.TestCase):
         class FakeSession:
             def __init__(self):
                 self.writes = {}
+                self.load = 540
 
             async def log(self, _text):
                 pass
@@ -106,7 +115,7 @@ class ChillerEIRTests(unittest.TestCase):
                     return yaml.safe_dump({
                         "idf_path": "chiller.idf", "object_name": "Example",
                         "leaving_chilled_water_c": 5, "entering_condenser_water_c": 50,
-                        "load_w": 540,
+                        "load_w": self.load,
                     }).encode()
                 return IDF
 
@@ -120,6 +129,14 @@ class ChillerEIRTests(unittest.TestCase):
         ))
         self.assertIn("Checker status: partial", message)
         self.assertAlmostEqual(json.loads(session.writes["out.json"])["compressor_power_w"], 129.6)
+        session.load = 108
+        asyncio.run(Agent(session).run_tool(
+            "calculate_chiller_eir", {"input_path": "in.yaml", "output_path": "partial.json"}
+        ))
+        partial = json.loads(session.writes["partial.json"])
+        self.assertAlmostEqual(partial["compressor_power_w"], 56.16)
+        self.assertIsNone(partial["condenser_heat_rejection_w"])
+        self.assertEqual(partial["missing_inputs"], ["small_load_w"])
 
 
 if __name__ == "__main__":

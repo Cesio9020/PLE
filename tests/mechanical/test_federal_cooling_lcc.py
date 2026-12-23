@@ -22,6 +22,8 @@ def inputs():
     return {
         "evidence": "economic criteria",
         "annual_hours": 8760,
+        "water_method": "SATURATED-EXIT",
+        "water_method_evidence": "synthetic criteria",
         "factor_request": factors,
         "tariff": {
             "evidence": "tariff and treatment agreement",
@@ -62,6 +64,23 @@ def reports():
 
 
 class FederalCoolingLccTests(unittest.TestCase):
+    def test_prices_explicitly_selected_loss_factor_without_assuming_project_method(self):
+        data = inputs()
+        data["water_method"] = "LOSS-FACTOR"
+        data["water_method_evidence"] = "synthetic criteria"
+        request = annual_request()
+        request["water_balance"] = {
+            "method": "LOSS-FACTOR", "cycles_of_concentration": 3,
+            "drift_percent_of_design_flow": 0.1, "evidence": "synthetic water inputs",
+        }
+        annual = calculate_york_tower_annual(request, idf([10] + [0] * 26))
+        report = calculate_federal_cooling_lcc(
+            data, workbook_bytes(), {"basic.json": annual, "option.json": copy.deepcopy(annual)},
+        )
+        self.assertEqual(report["water_method"], "LOSS-FACTOR")
+        self.assertEqual(report["alternatives"][0]["water_limitations"],
+                         annual["water_balance"]["limitations"])
+
     def test_integrated_tariffs_factors_and_net_savings(self):
         source = reports()
         report = calculate_federal_cooling_lcc(inputs(), workbook_bytes(), source)
@@ -98,6 +117,40 @@ class FederalCoolingLccTests(unittest.TestCase):
         self.assertEqual(report["alternatives"][1]["water_warnings"]["unattainable_target_scenarios"], ["full"])
         self.assertEqual(report["status"], "partial")
 
+    def test_missing_annual_reports_preserve_other_costs_without_inventing_savings(self):
+        data, source = inputs(), reports()
+        data["alternatives"][0]["annual_report_path"] = None
+        data["alternatives"][0]["annual_report_missing_reason"] = "reference simulation unresolved"
+        report = calculate_federal_cooling_lcc(data, workbook_bytes(), source)
+        basic, option = report["alternatives"]
+        self.assertEqual(basic["cost_calculation"], "not_evaluated")
+        self.assertEqual(basic["missing_inputs"], ["annual_report_path"])
+        self.assertEqual(basic["reason"], "reference simulation unresolved")
+        self.assertIsNone(basic["present_value_usd"])
+        self.assertEqual(option["cost_calculation"], "calculated")
+        self.assertIsNotNone(option["present_value_usd"])
+        self.assertTrue(all(row["net_savings_calculation"] == "not_evaluated"
+                            and row["net_savings_usd"] is None for row in (basic, option)))
+        self.assertEqual(option["net_savings_missing_inputs"],
+                         [{"alternative_id": "basic", "field": "annual_report_path"}])
+        data["alternatives"][0]["annual_report_path"] = "basic.json"
+        del data["alternatives"][0]["annual_report_missing_reason"]
+        completed = calculate_federal_cooling_lcc(data, workbook_bytes(), source)["alternatives"]
+        self.assertTrue(all(row["cost_calculation"] == "calculated"
+                            and row["net_savings_calculation"] == "calculated" for row in completed))
+
+        data, source = inputs(), reports()
+        del data["alternatives"][1]["annual_report_path"]
+        basic, option = calculate_federal_cooling_lcc(data, workbook_bytes(), source)["alternatives"]
+        self.assertEqual(float(basic["net_savings_usd"]), 0)
+        self.assertEqual(option["cost_calculation"], "not_evaluated")
+        self.assertIsNone(option["net_savings_usd"])
+        self.assertEqual(option["net_savings_missing_inputs"],
+                         [{"alternative_id": "option", "field": "annual_report_path"}])
+        data["alternatives"][1]["annual_report_path"] = "unavailable.json"
+        with self.assertRaisesRegex(InputError, "annual report was not supplied"):
+            calculate_federal_cooling_lcc(data, workbook_bytes(), source)
+
     def test_rejects_wrong_water_method_hours_events_and_baseline(self):
         data, source = inputs(), reports()
         for scenario in ("method", "hours", "warnings", "event", "baseline"):
@@ -119,6 +172,8 @@ class FederalCoolingLccTests(unittest.TestCase):
         data, source = inputs(), reports()
 
         class FakeSession:
+            workdir = "/work"
+
             def __init__(self):
                 self.writes = {}
 
@@ -149,6 +204,46 @@ class FederalCoolingLccTests(unittest.TestCase):
         ))
         self.assertIn("error:", message)
         self.assertEqual(session.writes, {})
+
+    def test_harness_dispatch_runs_available_alternative_and_protects_sources(self):
+        data, source = inputs(), reports()
+        data["alternatives"][0]["annual_report_path"] = None
+
+        class FakeSession:
+            workdir = "/work"
+
+            def __init__(self):
+                self.writes = {}
+
+            async def log(self, _text):
+                pass
+
+            async def read_file(self, path):
+                if path == "in.yaml":
+                    return yaml.safe_dump(data).encode()
+                if path == "tables.xlsx":
+                    return workbook_bytes()
+                return json.dumps(source[path]).encode()
+
+            async def write_file(self, path, contents):
+                self.writes[path] = contents
+                return len(contents)
+
+        session = FakeSession()
+        agent = Agent(session)
+        result = asyncio.run(agent.run_tool(
+            "calculate_federal_cooling_lcc", {"input_path": "in.yaml", "output_path": "out.json"}
+        ))
+        self.assertIn("Checker status: partial", result)
+        basic, option = json.loads(session.writes["out.json"])["alternatives"]
+        self.assertEqual(basic["cost_calculation"], "not_evaluated")
+        self.assertEqual(option["cost_calculation"], "calculated")
+        for path in ("./in.yaml", "./tables.xlsx", "./option.json"):
+            result = asyncio.run(agent.run_tool(
+                "calculate_federal_cooling_lcc", {"input_path": "in.yaml", "output_path": path}
+            ))
+            self.assertIn("output_path must differ", result)
+            self.assertNotIn(path, session.writes)
 
 
 if __name__ == "__main__":

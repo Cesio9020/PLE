@@ -149,6 +149,69 @@ def sample_review() -> dict[str, object]:
 
 
 class FootingSettlementReviewTests(unittest.TestCase):
+    def test_missing_total_limit_preserves_settlement_calculations(self) -> None:
+        data = sample_review()
+        del data["total_settlement_limit_mm"]
+        del data["total_settlement_limit_evidence"]
+        del data["numeric_provenance"]["total_settlement_limit_mm"]
+
+        report = calculate_footing_settlement_review(data)
+
+        self.assertEqual(report["status"], "incomplete")
+        for footing in report["footings"]:
+            self.assertIsNotNone(footing["primary_consolidation_settlement_mm"])
+            self.assertIsNotNone(footing["predicted_immediate_plus_primary_mm"])
+            self.assertEqual(footing["predicted_total_vs_limit"], "not_assessed_missing_criteria")
+        self.assertIsNotNone(report["adjacent_pairs"][0]["differential_settlement_mm"])
+        self.assertEqual(
+            report["adjacent_pairs"][0]["differential_vs_limit"],
+            "does_not_exceed_limit",
+        )
+        self.assertTrue(any("total_settlement_limit_mm" in item for item in report["missing_inputs"]))
+        self.assertEqual(report["monitoring"]["points"][0]["status"], "summarized")
+
+    def test_missing_differential_limit_preserves_pair_difference(self) -> None:
+        data = sample_review()
+        del data["differential_settlement_limit_mm"]
+        del data["differential_settlement_limit_evidence"]
+        del data["numeric_provenance"]["differential_settlement_limit_mm"]
+
+        report = calculate_footing_settlement_review(data)
+
+        pair = report["adjacent_pairs"][0]
+        self.assertEqual(report["status"], "incomplete")
+        self.assertIsNotNone(pair["differential_settlement_mm"])
+        self.assertEqual(pair["differential_vs_limit"], "not_assessed_missing_criteria")
+        self.assertIsNotNone(pair["angular_distortion_ratio"])
+        self.assertEqual(pair["angular_distortion_vs_limit"], "does_not_exceed_limit")
+        for footing in report["footings"]:
+            self.assertEqual(footing["predicted_total_vs_limit"], "does_not_exceed_limit")
+
+    def test_invalid_present_settlement_criterion_is_rejected(self) -> None:
+        data = sample_review()
+        data["total_settlement_limit_mm"] = -1
+        with self.assertRaises(InputError):
+            calculate_footing_settlement_review(data)
+
+    def test_missing_criterion_provenance_preserves_numeric_results(self) -> None:
+        data = sample_review()
+        del data["numeric_provenance"]["total_settlement_limit_mm"]
+
+        report = calculate_footing_settlement_review(data)
+
+        for footing in report["footings"]:
+            self.assertIsNotNone(footing["predicted_immediate_plus_primary_mm"])
+            self.assertEqual(footing["predicted_total_vs_limit"], "not_assessed_missing_criteria")
+        self.assertIsNotNone(report["adjacent_pairs"][0]["differential_settlement_mm"])
+        self.assertEqual(
+            report["adjacent_pairs"][0]["differential_vs_limit"],
+            "does_not_exceed_limit",
+        )
+        self.assertIn(
+            "numeric_provenance.total_settlement_limit_mm is not supplied",
+            report["missing_inputs"],
+        )
+
     def test_missing_stress_scope_does_not_produce_footing_results(self) -> None:
         data = sample_review()
         del data["footings"][0]["stress_scope"]

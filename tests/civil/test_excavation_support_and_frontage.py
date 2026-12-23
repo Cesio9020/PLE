@@ -75,6 +75,69 @@ class CivilReviewTests(unittest.TestCase):
                 with self.assertRaises(InputError):
                     review_excavation_support(data)
 
+    def test_support_missing_loads_preserve_independent_geometry_and_bond_capacity(self):
+        data = support()
+        data["assumed_resistance_layer_bottom_ft"] = 99.5
+        data["unfactored_passive_load_lb_per_ft"] = None
+        del data["driving_load_lb_per_ft"]
+        report = review_excavation_support(data)
+        self.assertEqual(report["missing_inputs"], [
+            {
+                "path": "driving_load_lb_per_ft",
+                "state": "omitted",
+                "required_for": "conditional_anchor_load_and_bond_factor_of_safety",
+            },
+            {
+                "path": "unfactored_passive_load_lb_per_ft",
+                "state": "null",
+                "required_for": "conditional_anchor_load_and_bond_factor_of_safety",
+            },
+        ])
+        self.assertEqual(report["bond_comparison"], "inconclusive_missing_load_inputs")
+        self.assertIsNone(report["conditional_anchor_load_lb"])
+        self.assertIsNone(report["conditional_bond_factor_of_safety"])
+        self.assertAlmostEqual(report["calculated_bond_capacity_lb"], 108573.4, delta=0.1)
+        self.assertEqual(report["embedment_ft"], 6.5)
+        data["driving_load_lb_per_ft"] = 19610
+        data["unfactored_passive_load_lb_per_ft"] = 16211
+        report = review_excavation_support(data)
+        self.assertEqual(report["missing_inputs"], [])
+        self.assertEqual(report["bond_comparison"], "meets_supplied_factor")
+        del data["driving_load_lb_per_ft"]
+        data["assumed_resistance_layer_bottom_ft"] = 100
+        self.assertEqual(review_excavation_support(data)["bond_comparison"], "inconclusive_layer_model")
+        data["passive_factor_of_safety"] = -1
+        with self.assertRaises(InputError):
+            review_excavation_support(data)
+
+    def test_support_missing_bond_criteria_preserve_independent_calculations(self):
+        data = support()
+        data["assumed_resistance_layer_bottom_ft"] = 99.5
+        data["bond_stress_psi"] = None
+        report = review_excavation_support(data)
+        self.assertIn({
+            "path": "bond_stress_psi",
+            "state": "null",
+            "required_for": "bond_capacity_and_factor_of_safety",
+        }, report["missing_inputs"])
+        self.assertIsNone(report["calculated_bond_capacity_lb"])
+        self.assertIsNone(report["conditional_bond_factor_of_safety"])
+        self.assertAlmostEqual(report["conditional_anchor_load_lb"], 56205.6, delta=0.1)
+        self.assertEqual(report["bond_comparison"], "inconclusive_missing_inputs")
+
+        data = support()
+        data["assumed_resistance_layer_bottom_ft"] = 99.5
+        del data["required_bond_factor_of_safety"]
+        report = review_excavation_support(data)
+        self.assertIn({
+            "path": "required_bond_factor_of_safety",
+            "state": "omitted",
+            "required_for": "bond_comparison",
+        }, report["missing_inputs"])
+        self.assertAlmostEqual(report["calculated_bond_capacity_lb"], 108573.4, delta=0.1)
+        self.assertAlmostEqual(report["conditional_bond_factor_of_safety"], 1.932, places=3)
+        self.assertEqual(report["bond_comparison"], "inconclusive_missing_inputs")
+
     def test_support_flags_unexplained_undrained_strength_discrepancy(self):
         data = support()
         data["assumed_resistance_layer_bottom_ft"] = 99
@@ -155,6 +218,47 @@ class CivilReviewTests(unittest.TestCase):
         with self.assertRaises(InputError):
             review_excavation_support(data)
 
+    def test_incomplete_toe_model_keeps_bond_and_known_toe_results(self):
+        data = support()
+        data["assumed_resistance_layer_bottom_ft"] = 99.5
+        data["undrained_clay_toe_model"] = {
+            "shear_strength_psf": 1400, "vertical_overburden_psf": 3106,
+            "required_factor_of_safety": None, "evidence": "synthetic",
+        }
+        report = review_excavation_support(data)
+        toe = report["undrained_clay_toe_model"]
+        expected_toe_missing = [
+            {
+                "path": "undrained_clay_toe_model.driving_moment_ft_lb_per_ft",
+                "state": "omitted",
+                "required_for": "clay_toe_moment_ratio",
+            },
+            {
+                "path": "undrained_clay_toe_model.required_factor_of_safety",
+                "state": "null",
+                "required_for": "clay_toe_comparison",
+            },
+        ]
+        self.assertEqual(report["missing_inputs"], expected_toe_missing)
+        self.assertEqual(toe["missing_inputs"], expected_toe_missing)
+        self.assertAlmostEqual(toe["clay_resistance_lb_per_ft"], 16211)
+        self.assertAlmostEqual(toe["clay_resisting_moment_ft_lb_per_ft"], 16211 * 22.75)
+        self.assertIsNone(toe["clay_moment_ratio"])
+        self.assertEqual(toe["comparison"], "inconclusive_missing_inputs")
+        self.assertEqual(report["bond_comparison"], "meets_supplied_factor")
+        data["undrained_clay_toe_model"]["driving_moment_ft_lb_per_ft"] = 237293
+        data["undrained_clay_toe_model"]["required_factor_of_safety"] = 1.5
+        report = review_excavation_support(data)
+        self.assertEqual(report["missing_inputs"], [])
+        self.assertEqual(report["undrained_clay_toe_model"]["comparison"], "meets_supplied_factor_in_model")
+        del data["undrained_clay_toe_model"]["shear_strength_psf"]
+        toe = review_excavation_support(data)["undrained_clay_toe_model"]
+        self.assertIsNone(toe["net_pressure_psf"])
+        self.assertEqual(toe["comparison"], "inconclusive_missing_inputs")
+        data["undrained_clay_toe_model"]["vertical_overburden_psf"] = -1
+        with self.assertRaises(InputError):
+            review_excavation_support(data)
+
     def test_frontage_rounding_missing_and_boundary(self):
         data = frontage()
         self.assertEqual(review_frontage_trees(data)["comparison"], "count_meets_supplied_ratio")
@@ -186,6 +290,29 @@ class CivilReviewTests(unittest.TestCase):
             data[field] = value
             with self.subTest(field=field), self.assertRaises(InputError):
                 review_frontage_trees(data)
+
+    def test_missing_frontage_values_are_reported_while_known_segments_are_checked(self):
+        data = frontage()
+        data["rounding"] = "per_segment"
+        del data["segments"][1]["length_ft"]
+        data["segments"][1]["trees"] = None
+        report = review_frontage_trees(data)
+        self.assertEqual(report["missing_inputs"], [
+            {"path": "segments[1].length_ft", "state": "omitted", "required_for": "trees_required"},
+            {"path": "segments[1].trees", "state": "null", "required_for": "count_shortfall"},
+        ])
+        self.assertEqual(report["segments"][0]["trees_required"], 2)
+        self.assertEqual(report["segments"][0]["conditional_count_shortfall"], 1)
+        self.assertEqual(report["known_length_subtotal_ft"], 21)
+        self.assertEqual(report["known_trees_subtotal"], 1)
+        self.assertIsNone(report["total_length_ft"])
+        self.assertIsNone(report["trees_counted"])
+        self.assertIsNone(report["additional_trees"])
+        self.assertEqual(report["comparison"], "inconclusive")
+        data["segments"][1].update(length_ft=19, trees=1)
+        report = review_frontage_trees(data)
+        self.assertEqual(report["missing_inputs"], [])
+        self.assertEqual(report["comparison"], "count_shortfall")
 
     def test_frontage_per_segment_shortfalls_cannot_be_offset_by_other_segments(self):
         data = frontage()
@@ -236,13 +363,43 @@ class CivilReviewTests(unittest.TestCase):
         self.assertIsNone(irrigation["total_gallons_per_year"])
         data["inventory_complete"] = True
         data["irrigation"]["baseline_gallons_per_year"] = None
-        self.assertIsNone(review_frontage_trees(data)["irrigation"]["total_gallons_per_year"])
+        report = review_frontage_trees(data)
+        self.assertIsNone(report["irrigation"]["total_gallons_per_year"])
+        self.assertIn({
+            "path": "irrigation.baseline_gallons_per_year",
+            "state": "null",
+            "required_for": "total_gallons_per_year",
+        }, report["missing_inputs"])
         data["irrigation"]["gallons_per_tree_year"] = -1
         with self.assertRaises(InputError):
             review_frontage_trees(data)
         data["irrigation"]["gallons_per_tree_year"] = 1e308
         with self.assertRaisesRegex(InputError, "must be finite"):
             review_frontage_trees(data)
+
+    def test_missing_irrigation_inputs_preserve_independent_values(self):
+        data = frontage()
+        data["rounding"] = "per_segment"
+        data["irrigation"] = {"gallons_per_tree_year": 1500, "evidence": "synthetic"}
+        report = review_frontage_trees(data)
+        self.assertEqual(report["irrigation"]["additional_gallons_per_year"], 1500)
+        self.assertIsNone(report["irrigation"]["total_gallons_per_year"])
+        self.assertIn({
+            "path": "irrigation.baseline_gallons_per_year",
+            "state": "omitted",
+            "required_for": "total_gallons_per_year",
+        }, report["missing_inputs"])
+
+        data["irrigation"] = {"baseline_gallons_per_year": 10000, "evidence": "synthetic"}
+        report = review_frontage_trees(data)
+        self.assertEqual(report["irrigation"]["baseline_gallons_per_year"], 10000)
+        self.assertIsNone(report["irrigation"]["additional_gallons_per_year"])
+        self.assertIsNone(report["irrigation"]["total_gallons_per_year"])
+        self.assertIn({
+            "path": "irrigation.gallons_per_tree_year",
+            "state": "omitted",
+            "required_for": "additional_gallons_per_year",
+        }, report["missing_inputs"])
 
     def test_dispatch_and_input_protection(self):
         class Session:
@@ -284,6 +441,14 @@ class CivilReviewTests(unittest.TestCase):
             "review_frontage_trees", {"input_path": "in.yaml", "output_path": "out.json"}))
         report = json.loads(session.writes["out.json"])
         self.assertEqual(report["irrigation"]["additional_gallons_per_year"], 1500)
+        data = support()
+        data["undrained_clay_toe_model"] = {"evidence": "synthetic"}
+        session = Session(data)
+        asyncio.run(Agent(session).run_tool(
+            "review_excavation_support", {"input_path": "in.yaml", "output_path": "out.json"}))
+        report = json.loads(session.writes["out.json"])
+        self.assertEqual(len(report["undrained_clay_toe_model"]["missing_inputs"]), 4)
+        self.assertEqual(report["undrained_clay_toe_model"]["comparison"], "inconclusive_missing_inputs")
 
 
 if __name__ == "__main__":

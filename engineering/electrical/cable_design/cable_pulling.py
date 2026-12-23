@@ -18,26 +18,37 @@ def check_cable_pull(data: object) -> dict[str, Any]:
         "max_sidewall_lb_per_ft", "minimum_bend_radius_in", "fill_limit_pct",
         "jam_ratio_min", "jam_ratio_max", "sections",
     }
-    check_keys(data, fields, fields, "input")
+    optional = {
+        "conductor_area_cmil", "load_bearing_conductors", "tension_coefficient_lb_per_cmil",
+        "tension_cap_lb", "max_sidewall_lb_per_ft", "minimum_bend_radius_in",
+        "fill_limit_pct", "jam_ratio_min", "jam_ratio_max",
+    }
+    check_keys(data, fields - optional, fields, "input")
+    missing_inputs = sorted(key for key in optional if data.get(key) is None)
+
+    def optional_number(key: str) -> float | None:
+        return number(data[key], key) if data.get(key) is not None else None
+
     evidence = text(data["evidence"], "evidence")
     diameter = number(data["cable_diameter_in"], "cable_diameter_in")
     conduit = number(data["conduit_inside_diameter_in"], "conduit_inside_diameter_in")
     if conduit <= 2 * diameter:
         raise InputError("conduit diameter must exceed twice the cable diameter for the supplied configuration model")
     weight = number(data["weight_per_cable_lb_per_ft"], "weight_per_cable_lb_per_ft")
-    area = number(data["conductor_area_cmil"], "conductor_area_cmil")
-    bearing = _integer(data["load_bearing_conductors"], "load_bearing_conductors", 1, 3)
-    coefficient = number(data["tension_coefficient_lb_per_cmil"], "tension_coefficient_lb_per_cmil")
-    cap = number(data["tension_cap_lb"], "tension_cap_lb")
+    area = optional_number("conductor_area_cmil")
+    bearing = (_integer(data["load_bearing_conductors"], "load_bearing_conductors", 1, 3)
+               if data.get("load_bearing_conductors") is not None else None)
+    coefficient = optional_number("tension_coefficient_lb_per_cmil")
+    cap = optional_number("tension_cap_lb")
     initial = number(data["initial_tension_lb"], "initial_tension_lb", allow_zero=True)
-    max_sidewall = number(data["max_sidewall_lb_per_ft"], "max_sidewall_lb_per_ft")
-    minimum_radius = number(data["minimum_bend_radius_in"], "minimum_bend_radius_in")
-    fill_limit = number(data["fill_limit_pct"], "fill_limit_pct")
-    if fill_limit > 100:
+    max_sidewall = optional_number("max_sidewall_lb_per_ft")
+    minimum_radius = optional_number("minimum_bend_radius_in")
+    fill_limit = optional_number("fill_limit_pct")
+    if fill_limit is not None and fill_limit > 100:
         raise InputError("fill_limit_pct must not exceed 100")
-    jam_min = number(data["jam_ratio_min"], "jam_ratio_min")
-    jam_max = number(data["jam_ratio_max"], "jam_ratio_max")
-    if jam_max < jam_min:
+    jam_min = optional_number("jam_ratio_min")
+    jam_max = optional_number("jam_ratio_max")
+    if jam_max is not None and jam_min is not None and jam_max < jam_min:
         raise InputError("jam_ratio_max must not be less than jam_ratio_min")
     raw_sections = sequence(data["sections"], "sections")
     if not raw_sections or len(raw_sections) > 1000:
@@ -106,8 +117,11 @@ def check_cable_pull(data: object) -> dict[str, Any]:
     weight_correction = (1 / math.sqrt(1 - ratio_term ** 2) if configuration == "triangular"
                          else 1 + (4 / 3) * ratio_term ** 2)
     fill_pct = 300 * (diameter / conduit) ** 2
-    allowable_tension = min(coefficient * area * bearing, cap)
-    if not all(math.isfinite(v) for v in (ratio, weight_correction, fill_pct, allowable_tension)):
+    conductor_limit = (coefficient * area * bearing
+                       if coefficient is not None and area is not None and bearing is not None else None)
+    tension_limits = [value for value in (conductor_limit, cap) if value is not None]
+    allowable_tension = min(tension_limits) if len(tension_limits) == 2 else None
+    if not all(math.isfinite(v) for v in (ratio, weight_correction, fill_pct, *tension_limits)):
         raise InputError("pulling calculation exceeds the supported numeric range")
 
     def direction(name: str, ordered: list[dict[str, Any]]) -> dict[str, Any]:
@@ -153,17 +167,27 @@ def check_cable_pull(data: object) -> dict[str, Any]:
             details.append({
                 **section, "entering_tension_lb": before, "leaving_tension_lb": tension,
                 "sidewall_lb_per_ft": sw,
-                "radius_comparison": ("pass" if section["radius_in"] >= minimum_radius else "fail")
-                if section["kind"] in {"bend", "vertical_bend_approx"} else None,
+                "radius_comparison": (
+                    "not_evaluated_missing_inputs" if minimum_radius is None else
+                    "pass" if section["radius_in"] >= minimum_radius else "fail"
+                ) if section["kind"] in {"bend", "vertical_bend_approx"} else None,
             })
         approximate = any(section["kind"] == "vertical_bend_approx" for section in ordered)
-        tension_comparison = "pass" if peak <= allowable_tension else "fail"
-        sidewall_comparison = "pass" if max_sw <= max_sidewall else "fail"
+        tension_comparison = (
+            "fail" if any(peak > limit for limit in tension_limits) else
+            "pass" if allowable_tension is not None else "not_evaluated_missing_inputs"
+        )
+        sidewall_comparison = (
+            "not_evaluated_missing_inputs" if max_sidewall is None else
+            "pass" if max_sw <= max_sidewall else "fail"
+        )
         if approximate:
-            tension_comparison = ("inconclusive_approximate_model" if tension_comparison == "pass"
-                                  else "fail_approximate_model")
-            sidewall_comparison = ("inconclusive_approximate_model" if sidewall_comparison == "pass"
-                                   else "fail_approximate_model")
+            if tension_comparison in {"pass", "fail"}:
+                tension_comparison = ("inconclusive_approximate_model" if tension_comparison == "pass"
+                                      else "fail_approximate_model")
+            if sidewall_comparison in {"pass", "fail"}:
+                sidewall_comparison = ("inconclusive_approximate_model" if sidewall_comparison == "pass"
+                                       else "fail_approximate_model")
         return {
             "direction": name, "sections": details, "max_tension_lb": peak, "exit_tension_lb": tension,
             "max_sidewall_lb_per_ft": max_sw,
@@ -176,11 +200,17 @@ def check_cable_pull(data: object) -> dict[str, Any]:
     lower = ("equal" if math.isclose(forward["max_tension_lb"], reverse["max_tension_lb"], rel_tol=1e-12)
              else "forward" if forward["max_tension_lb"] < reverse["max_tension_lb"] else "reverse")
     return {
-        "status": "partial", "evidence": evidence, "inputs": dict(data),
+        "status": "partial", "evidence": evidence, "inputs": dict(data), "missing_inputs": missing_inputs,
         "configuration": configuration, "weight_correction": weight_correction,
-        "jam_ratio": ratio, "jam_comparison": "fail" if jam_min <= ratio <= jam_max else "pass",
-        "fill_pct": fill_pct, "fill_comparison": "pass" if fill_pct <= fill_limit else "fail",
-        "allowable_tension_lb": allowable_tension, "lower_tension_direction": lower,
+        "jam_ratio": ratio, "jam_comparison": (
+            "not_evaluated_missing_inputs" if jam_min is None or jam_max is None else
+            "fail" if jam_min <= ratio <= jam_max else "pass"),
+        "fill_pct": fill_pct, "fill_comparison": (
+            "not_evaluated_missing_inputs" if fill_limit is None else
+            "pass" if fill_pct <= fill_limit else "fail"),
+        "allowable_tension_lb": allowable_tension,
+        "known_tension_limits_lb": {"conductor": conductor_limit, "cap": cap},
+        "lower_tension_direction": lower,
         "directions": [forward, reverse],
         "limitations": (
             "Implements the supplied vendor model for three identical single cables in one "

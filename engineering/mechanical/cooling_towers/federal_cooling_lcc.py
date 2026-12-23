@@ -21,10 +21,15 @@ def calculate_federal_cooling_lcc(
 ) -> dict[str, Any]:
     """Apply annual tariffs, supplied cash events and workbook-derived factors."""
     data = mapping(data, "input")
-    keys = {"evidence", "annual_hours", "factor_request", "tariff", "basic_alternative_id", "alternatives"}
+    keys = {"evidence", "annual_hours", "water_method", "water_method_evidence",
+            "factor_request", "tariff", "basic_alternative_id", "alternatives"}
     check_keys(data, keys, keys, "input")
     evidence = text(data["evidence"], "evidence")
     annual_hours = number(data["annual_hours"], "annual_hours")
+    water_method = text(data["water_method"], "water_method")
+    if water_method not in {"LOSS-FACTOR", "SATURATED-EXIT"}:
+        raise InputError("water_method must be LOSS-FACTOR or SATURATED-EXIT")
+    water_method_evidence = text(data["water_method_evidence"], "water_method_evidence")
     factor_request = mapping(data["factor_request"], "factor_request")
     factor_keys = {
         "workbook_path", "evidence", "start_year", "end_year",
@@ -56,37 +61,46 @@ def calculate_federal_cooling_lcc(
     for index, raw in enumerate(alternatives):
         label = f"alternatives[{index}]"
         item = mapping(raw, label)
-        item_keys = {"id", "evidence", "annual_report_path", "initial_cost_usd", "annual_maintenance_usd", "events"}
-        check_keys(item, item_keys, item_keys, label)
+        item_keys = {"id", "evidence", "initial_cost_usd", "annual_maintenance_usd", "events"}
+        check_keys(item, item_keys, item_keys | {"annual_report_path", "annual_report_missing_reason"}, label)
         ident = text(item["id"], f"{label}.id")
         if ident in seen:
             raise InputError(f"{label}.id duplicates another alternative")
         seen.add(ident)
         source = text(item["evidence"], f"{label}.evidence")
-        path = text(item["annual_report_path"], f"{label}.annual_report_path")
-        if path not in annual_reports:
-            raise InputError(f"{label} annual report was not supplied: {path}")
-        report = mapping(annual_reports[path], f"{label} annual report")
-        hours = number(report.get("hours"), f"{label} annual report hours")
-        if not math.isclose(hours, annual_hours, rel_tol=0, abs_tol=1e-6):
-            raise InputError(f"{label} annual report hours do not match annual_hours")
-        energy = _amount(report.get("annual_plant_kwh"), f"{label} annual_plant_kwh")
-        peak = _amount(report.get("peak_coincident_kw"), f"{label} peak_coincident_kw")
-        water = mapping(report.get("water_balance"), f"{label} water_balance")
-        if water.get("method") != "SATURATED-EXIT":
-            raise InputError(f"{label} requires SATURATED-EXIT water quantities")
-        makeup = _amount(water.get("annual_makeup_gal"), f"{label} annual_makeup_gal")
-        blowdown = _amount(water.get("annual_blowdown_gal"), f"{label} annual_blowdown_gal")
-        warning_keys = {
-            "unattainable_target_scenarios", "humidity_fallback_scenarios",
-            "evaporation_clamped_scenarios", "below_freezing_saturation_scenarios",
-        }
-        warnings = {
-            key: [text(entry, f"{label}.{key} entry") for entry in sequence(water.get(key), f"{label}.{key}")]
-            for key in sorted(warning_keys)
-        }
-        annual_limitations = text(report.get("limitations"), f"{label} annual report limitations")
-        water_limitations = text(water.get("limitations"), f"{label} water balance limitations")
+        path = (text(item["annual_report_path"], f"{label}.annual_report_path")
+                if item.get("annual_report_path") is not None else None)
+        missing_reason = (text(item["annual_report_missing_reason"], f"{label}.annual_report_missing_reason")
+                          if "annual_report_missing_reason" in item else None)
+        if path is not None and missing_reason is not None:
+            raise InputError(f"{label}.annual_report_missing_reason requires a missing annual report path")
+        annual = None
+        if path is not None:
+            if path not in annual_reports:
+                raise InputError(f"{label} annual report was not supplied: {path}")
+            report = mapping(annual_reports[path], f"{label} annual report")
+            hours = number(report.get("hours"), f"{label} annual report hours")
+            if not math.isclose(hours, annual_hours, rel_tol=0, abs_tol=1e-6):
+                raise InputError(f"{label} annual report hours do not match annual_hours")
+            water = mapping(report.get("water_balance"), f"{label} water_balance")
+            if water.get("method") != water_method:
+                raise InputError(f"{label} water method does not match the selected method")
+            warning_keys = {"unattainable_target_scenarios"}
+            if water_method == "SATURATED-EXIT":
+                warning_keys |= {"humidity_fallback_scenarios", "evaporation_clamped_scenarios",
+                                 "below_freezing_saturation_scenarios"}
+            annual = {
+                "energy": _amount(report.get("annual_plant_kwh"), f"{label} annual_plant_kwh"),
+                "peak": _amount(report.get("peak_coincident_kw"), f"{label} peak_coincident_kw"),
+                "makeup": _amount(water.get("annual_makeup_gal"), f"{label} annual_makeup_gal"),
+                "blowdown": _amount(water.get("annual_blowdown_gal"), f"{label} annual_blowdown_gal"),
+                "warnings": {
+                    key: [text(entry, f"{label}.{key} entry") for entry in sequence(water.get(key), f"{label}.{key}")]
+                    for key in sorted(warning_keys)
+                },
+                "annual_limitations": text(report.get("limitations"), f"{label} annual report limitations"),
+                "water_limitations": text(water.get("limitations"), f"{label} water balance limitations"),
+            }
         initial = _amount(item["initial_cost_usd"], f"{label}.initial_cost_usd")
         maintenance = _amount(item["annual_maintenance_usd"], f"{label}.annual_maintenance_usd")
         events = sequence(item["events"], f"{label}.events")
@@ -111,9 +125,8 @@ def calculate_federal_cooling_lcc(
             event_years.add(year)
         prepared.append({
             "id": ident, "evidence": source, "annual_report_path": path, "initial": initial,
-            "maintenance": maintenance, "energy": energy, "peak": peak, "makeup": makeup,
-            "blowdown": blowdown, "events": validated_events, "warnings": warnings,
-            "annual_limitations": annual_limitations, "water_limitations": water_limitations,
+            "maintenance": maintenance, "annual": annual, "events": validated_events,
+            "annual_report_missing_reason": missing_reason,
         })
     if basic not in seen:
         raise InputError("basic_alternative_id must name a listed alternative")
@@ -127,12 +140,21 @@ def calculate_federal_cooling_lcc(
     single_factors = {item["year"]: Decimal(str(item["factor"])) for item in factors["single_cost_factors"]}
     results = []
     for item in prepared:
+        if item["annual"] is None:
+            results.append({
+                "id": item["id"], "evidence": item["evidence"], "annual_report_path": None,
+                "cost_calculation": "not_evaluated", "missing_inputs": ["annual_report_path"],
+                "reason": item["annual_report_missing_reason"] or "Annual report path was not supplied.",
+                "present_value_usd": None,
+            })
+            continue
+        annual = item["annual"]
         annual_costs = {
-            "electricity_energy": item["energy"] * rates["electricity_usd_per_kwh"],
-            "electricity_demand": item["peak"] * rates["demand_usd_per_kw_month"] * months,
-            "makeup": item["makeup"] * rates["makeup_usd_per_1000_gal"] / 1000,
-            "blowdown": item["blowdown"] * rates["blowdown_usd_per_1000_gal"] / 1000,
-            "treatment": item["makeup"] * rates["treatment_usd_per_1000_gal"] / 1000,
+            "electricity_energy": annual["energy"] * rates["electricity_usd_per_kwh"],
+            "electricity_demand": annual["peak"] * rates["demand_usd_per_kw_month"] * months,
+            "makeup": annual["makeup"] * rates["makeup_usd_per_1000_gal"] / 1000,
+            "blowdown": annual["blowdown"] * rates["blowdown_usd_per_1000_gal"] / 1000,
+            "treatment": annual["makeup"] * rates["treatment_usd_per_1000_gal"] / 1000,
             "maintenance": item["maintenance"],
         }
         present = {
@@ -155,24 +177,39 @@ def calculate_federal_cooling_lcc(
         total = item["initial"] + sum(present.values(), Decimal(0)) + event_total
         results.append({
             "id": item["id"], "evidence": item["evidence"], "annual_report_path": item["annual_report_path"],
+            "cost_calculation": "calculated", "missing_inputs": [],
             "annual_quantities": {
-                "electricity_kwh": str(item["energy"]), "peak_demand_kw": str(item["peak"]),
-                "makeup_gal": str(item["makeup"]), "blowdown_gal": str(item["blowdown"]),
+                "electricity_kwh": str(annual["energy"]), "peak_demand_kw": str(annual["peak"]),
+                "makeup_gal": str(annual["makeup"]), "blowdown_gal": str(annual["blowdown"]),
             },
             "annual_costs_usd": {key: str(value) for key, value in annual_costs.items()},
             "initial_cost_usd": str(item["initial"]),
             "present_value_components_usd": {key: str(value) for key, value in present.items()},
             "events": event_results, "present_value_usd": str(total),
-            "water_warnings": item["warnings"], "annual_limitations": item["annual_limitations"],
-            "water_limitations": item["water_limitations"],
+            "water_warnings": annual["warnings"], "annual_limitations": annual["annual_limitations"],
+            "water_limitations": annual["water_limitations"],
         })
-    basic_value = Decimal(next(result["present_value_usd"] for result in results if result["id"] == basic))
+    basic_result = next(result for result in results if result["id"] == basic)
+    basic_value = (Decimal(basic_result["present_value_usd"])
+                   if basic_result["present_value_usd"] is not None else None)
     for result in results:
-        result["net_savings_usd"] = str(basic_value - Decimal(result["present_value_usd"]))
+        present_value = result["present_value_usd"]
+        result["net_savings_usd"] = (
+            str(basic_value - Decimal(present_value))
+            if basic_value is not None and present_value is not None else None
+        )
+        result["net_savings_calculation"] = (
+            "calculated" if result["net_savings_usd"] is not None else "not_evaluated"
+        )
+        result["net_savings_missing_inputs"] = [
+            {"alternative_id": row["id"], "field": "annual_report_path"}
+            for row in results if row["present_value_usd"] is None and row["id"] in {basic, result["id"]}
+        ]
     return {
         "status": "partial", "evidence": evidence, "tariff_evidence": tariff_evidence,
         "tariff": {**{key: str(value) for key, value in rates.items()}, "billing_months": months},
-        "annual_hours": annual_hours, "basic_alternative_id": basic,
+        "annual_hours": annual_hours, "water_method": water_method,
+        "water_method_evidence": water_method_evidence, "basic_alternative_id": basic,
         "factor_report": factors, "alternatives": results,
         "limitations": (
             "Costs assume the supplied annual quantities and base-date prices repeat throughout the "

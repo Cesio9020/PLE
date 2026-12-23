@@ -40,21 +40,26 @@ def assess_connection_readiness(data: object) -> dict[str, Any]:
     """Report supplied descriptions and missing evidence without evaluating adequacy."""
     data = mapping(data, "input")
     keys = {"connection_id", "support_type", "items"}
-    check_keys(data, keys, keys, "input")
+    check_keys(data, {"connection_id"}, keys, "input")
     connection_id = text(data["connection_id"], "connection_id")
-    support_type = text(data["support_type"], "support_type")
-    if support_type not in {"steel", "concrete", "unknown"}:
+    support_type = text(data["support_type"], "support_type") if data.get("support_type") is not None else None
+    if support_type is not None and support_type not in {"steel", "concrete", "unknown"}:
         raise InputError("support_type must be steel, concrete or unknown")
 
-    items = mapping(data["items"], "items")
+    missing_inputs = [key for key in ("support_type", "items") if data.get(key) is None]
+    inventory_unknown = data.get("items") is None
+    items = mapping(data["items"], "items") if not inventory_unknown else {}
     check_keys(items, set(), set(COMMON) | set(STEEL) | set(CONCRETE), "items")
     supplied = {}
     for key, raw in items.items():
-        item = mapping(raw, f"items.{key}")
-        check_keys(item, {"details", "evidence"}, {"details", "evidence"}, f"items.{key}")
+        item = mapping(raw, f"items.{key}") if raw is not None else {}
+        check_keys(item, set(), {"details", "evidence"}, f"items.{key}")
+        item_missing = [field for field in ("details", "evidence") if item.get(field) is None]
+        missing_inputs.extend(f"items.{key}.{field}" for field in item_missing)
         supplied[key] = {
-            "details": text(item["details"], f"items.{key}.details"),
-            "evidence": text(item["evidence"], f"items.{key}.evidence"),
+            "details": text(item["details"], f"items.{key}.details") if item.get("details") is not None else None,
+            "evidence": text(item["evidence"], f"items.{key}.evidence") if item.get("evidence") is not None else None,
+            "missing_inputs": item_missing,
         }
 
     def checklist(requirements: dict[str, str]) -> list[dict[str, Any]]:
@@ -62,7 +67,9 @@ def assess_connection_readiness(data: object) -> dict[str, Any]:
             {
                 "id": key,
                 "requirement": description,
-                "status": "supplied_unverified" if key in supplied else "missing",
+                "status": ("unknown_inventory" if inventory_unknown else
+                           "missing" if key not in supplied else
+                           "incomplete" if supplied[key]["missing_inputs"] else "supplied_unverified"),
                 **(supplied[key] if key in supplied else {}),
             }
             for key, description in requirements.items()
@@ -76,8 +83,9 @@ def assess_connection_readiness(data: object) -> dict[str, Any]:
         "status": "partial",
         "connection_id": connection_id,
         "support_type": support_type,
+        "missing_inputs": missing_inputs,
         "common": checklist(COMMON),
-        "support_checklists": branches if support_type == "unknown" else {
+        "support_checklists": branches if support_type in (None, "unknown") else {
             support_type: branches[support_type]
         },
         "limitations": (

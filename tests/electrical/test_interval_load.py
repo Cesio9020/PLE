@@ -109,6 +109,69 @@ class IntervalLoadTests(unittest.TestCase):
         config["exclusions_confirmed"] = False
         self.assertEqual(check_interval_load(config, csv_text)["comparison"], "inconclusive")
 
+    def test_missing_capacity_preserves_observed_minimum(self):
+        config = sample_config()
+        del config["capacity_kw"]
+        config["capacity_evidence"] = None
+        report = check_interval_load(config, sample_csv())
+        self.assertEqual(report["minimum_load_kw"], 800)
+        self.assertTrue(report["minimum_complete"])
+        self.assertIsNone(report["capacity_kw"])
+        self.assertEqual(report["missing_inputs"], ["capacity_kw", "capacity_evidence"])
+        self.assertEqual(report["comparison"], "inconclusive")
+        config["capacity_kw"] = 500
+        self.assertEqual(check_interval_load(config, sample_csv())["comparison"], "inconclusive")
+        config["capacity_evidence"] = "application"
+        self.assertEqual(check_interval_load(config, sample_csv())["comparison"], "pass")
+        config["capacity_kw"] = -1
+        with self.assertRaises(InputError):
+            check_interval_load(config, sample_csv())
+
+    def test_missing_review_inputs_preserve_observations_without_comparison(self):
+        config = sample_config()
+        del config["exclusions_confirmed"]
+        config["exclusions_review_evidence"] = None
+        del config["criteria_evidence"]
+        report = check_interval_load(config, sample_csv())
+        self.assertEqual(report["minimum_load_kw"], 800)
+        self.assertEqual(report["selected_interval_count"], 6)
+        self.assertFalse(report["minimum_complete"])
+        self.assertEqual(report["comparison"], "inconclusive")
+        self.assertEqual(report["missing_inputs"], [
+            "criteria_evidence", "exclusions_confirmed", "exclusions_review_evidence",
+        ])
+        config["criteria_evidence"] = "procedure"
+        config["exclusions_confirmed"] = True
+        config["capacity_kw"] = 900
+        self.assertEqual(check_interval_load(config, sample_csv())["comparison"], "inconclusive")
+        config["exclusions_review_evidence"] = "review"
+        self.assertEqual(check_interval_load(config, sample_csv())["comparison"], "fail")
+        config["source_evidence"] = None
+        report = check_interval_load(config, sample_csv())
+        self.assertEqual(report["comparison"], "inconclusive")
+        self.assertFalse(report["minimum_complete"])
+        config["source_evidence"] = ""
+        with self.assertRaises(InputError):
+            check_interval_load(config, sample_csv())
+        config["source_evidence"] = "source"
+        config["exclusions_confirmed"] = "yes"
+        with self.assertRaises(InputError):
+            check_interval_load(config, sample_csv())
+
+    def test_known_failure_survives_missing_intervals_but_not_unconfirmed_exclusions(self):
+        config = sample_config()
+        config["capacity_kw"] = 900
+        csv_text = sample_csv().replace("2025-01-01T10:00:00,1000\n", "")
+        report = check_interval_load(config, csv_text)
+        self.assertEqual(report["minimum_load_kw"], 800)
+        self.assertFalse(report["minimum_complete"])
+        self.assertEqual(report["comparison"], "fail")
+        config["capacity_kw"] = 500
+        self.assertEqual(check_interval_load(config, csv_text)["comparison"], "inconclusive")
+        config["capacity_kw"] = 900
+        config["exclusions_confirmed"] = False
+        self.assertEqual(check_interval_load(config, csv_text)["comparison"], "inconclusive")
+
     def test_empty_window_and_invalid_series(self):
         config = sample_config()
         config["window_start"], config["window_end"] = "10:01", "10:59"
@@ -151,6 +214,15 @@ class IntervalLoadTests(unittest.TestCase):
         ))
         self.assertIn("Comparison: pass", result)
         self.assertEqual(json.loads(session.writes["report.json"])["minimum_load_kw"], 800)
+        config = sample_config()
+        del config["exclusions_review_evidence"]
+        session.files["config.yaml"] = yaml.safe_dump(config).encode()
+        result = asyncio.run(Agent(session).run_tool(
+            "check_interval_load",
+            {"input_path": "config.yaml", "output_path": "partial.json"},
+        ))
+        self.assertIn("Comparison: inconclusive", result)
+        self.assertEqual(json.loads(session.writes["partial.json"])["minimum_load_kw"], 800)
 
     def test_harness_rejects_output_aliases_of_configuration_and_source(self):
         class FileSession:
@@ -250,6 +322,18 @@ class IntervalLoadTests(unittest.TestCase):
         self.assertEqual(report["minimum_timestamp_cell"], "B14")
         self.assertEqual(report["minimum_load_cell"], "D14")
         self.assertNotIn("csv_path", report)
+        config = sample_workbook_config()
+        config["capacity_kw"] = None
+        report = check_interval_load_workbook(config, sample_workbook())
+        self.assertEqual(report["comparison"], "inconclusive")
+        self.assertEqual(report["missing_inputs"], ["capacity_kw"])
+        self.assertEqual(report["minimum_load_cell"], "D14")
+        config["capacity_kw"] = 500
+        config["criteria_evidence"] = None
+        report = check_interval_load_workbook(config, sample_workbook())
+        self.assertEqual(report["missing_inputs"], ["criteria_evidence"])
+        self.assertFalse(report["minimum_complete"])
+        self.assertEqual(report["minimum_load_cell"], "D14")
 
     def test_workbook_rejects_bad_selection_and_unverified_values(self):
         config = sample_workbook_config()

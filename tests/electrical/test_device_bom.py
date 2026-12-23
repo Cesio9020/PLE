@@ -42,6 +42,72 @@ def example():
 
 
 class DeviceBomTests(unittest.TestCase):
+    def test_missing_assembly_criterion_evidence_preserves_pricing_and_withholds_review(self):
+        data = example()
+        data["items"][0].update(capabilities=["WIRE", "IG"], capability_evidence="listing")
+        data["items"][1].update(capabilities=["BOX"], capability_evidence="listing")
+        data["assemblies"][0]["review"] = {
+            "requirements": [{"id": "wire", "all_of": ["WIRE"], "minimum_per_device": 1}],
+            "forbidden": [{"token": "RESTRICTED", "evidence": None}],
+        }
+        report = calculate_device_bom(data)
+        self.assertEqual(report["basket_total_usd"], "18.08")
+        self.assertEqual(report["assembly_review_summary"]["comparison"], "inconclusive_missing_inputs")
+        self.assertEqual(report["assembly_review_summary"]["inconclusive_checks"], 2)
+        self.assertEqual(report["assembly_review_summary"]["issues"], 0)
+
+    def test_missing_spares_or_carton_preserve_priced_installed_basket(self):
+        data = example()
+        del data["spare_fraction"]
+        data["spare_evidence"] = None
+        report = calculate_device_bom(data)
+        self.assertEqual(report["basket_total_usd"], "18.08")
+        self.assertIsNone(report["purchase_total_usd"])
+        self.assertIsNone(report["item_totals"][0]["purchase_quantity"])
+        self.assertEqual(report["missing_inputs"], ["spare_fraction", "spare_evidence"])
+        data["spare_fraction"] = 0.05
+        self.assertIsNone(calculate_device_bom(data)["purchase_total_usd"])
+        data["spare_evidence"] = "stock"
+        data["items"][0]["carton"] = None
+        report = calculate_device_bom(data)
+        self.assertEqual(report["basket_total_usd"], "18.08")
+        self.assertIsNone(report["item_totals"][0]["purchase_quantity"])
+        self.assertEqual(report["item_totals"][1]["purchase_quantity"], 5)
+        self.assertIsNone(report["purchase_total_usd"])
+        self.assertEqual(report["known_purchase_total_usd"], "10.00")
+        data["items"][0]["carton"] = 10
+        self.assertEqual(calculate_device_bom(data)["purchase_total_usd"], "43.60")
+        data["items"][0]["carton"] = 0
+        with self.assertRaises(InputError):
+            calculate_device_bom(data)
+        data["items"][0]["carton"] = 10
+        data["spare_evidence"] = ""
+        with self.assertRaises(InputError):
+            calculate_device_bom(data)
+
+    def test_missing_price_retains_quantities_and_other_priced_rows(self):
+        data = example()
+        del data["items"][0]["bands"][1]["unit_price"]
+        report = calculate_device_bom(data)
+        wire, box = report["item_totals"]
+        self.assertEqual(wire["required_quantity"], 3)
+        self.assertEqual(wire["purchase_quantity"], 10)
+        self.assertIsNone(wire["unit_price"])
+        self.assertEqual(box["unit_price"], "2.00")
+        self.assertIsNone(report["basket_total_usd"])
+        self.assertEqual(report["known_basket_total_usd"], "8.00")
+        self.assertIsNone(report["purchase_total_usd"])
+        self.assertEqual(report["known_purchase_total_usd"], "10.00")
+        self.assertIn("items[0].bands[1].unit_price", report["missing_inputs"])
+        data["items"][0]["bands"][1]["unit_price"] = 3.36
+        data["items"][0]["bands"][0]["unit_price"] = None
+        report = calculate_device_bom(data)
+        self.assertEqual(report["basket_total_usd"], "18.08")
+        self.assertEqual(report["purchase_total_usd"], "43.60")
+        data["items"][0]["bands"][0]["unit_price"] = -1
+        with self.assertRaises(InputError):
+            calculate_device_bom(data)
+
     def test_aggregate_required_quantity_selects_band_and_separate_purchase(self):
         result = calculate_device_bom(example())
         rows = result["bom_rows"]
@@ -89,7 +155,9 @@ class DeviceBomTests(unittest.TestCase):
         result = calculate_device_bom(data)
         self.assertEqual(result["basket_total_usd"], "18.08")
         self.assertEqual(result["assembly_review_summary"],
-                         {"reviewed_pairs": 1, "total_pairs": 2, "issues": 1, "comparison": "issues_found"})
+                         {"reviewed_pairs": 1, "total_pairs": 2, "issues": 1,
+                          "inconclusive_checks": 0, "reviews_with_missing_inputs": 0,
+                          "comparison": "issues_found"})
         self.assertEqual([x["comparison"] for x in result["assembly_reviews"][0]["requirements"]],
                          ["not_demonstrated", "matched"])
         data["items"][1]["capabilities"].append("DAMP")
@@ -101,8 +169,37 @@ class DeviceBomTests(unittest.TestCase):
         self.assertEqual(calculate_device_bom(data)["assembly_review_summary"]["issues"], 1)
         del data["items"][1]["capabilities"]
         del data["items"][1]["capability_evidence"]
-        with self.assertRaisesRegex(InputError, "capabilities and evidence are required"):
-            calculate_device_bom(data)
+        result = calculate_device_bom(data)
+        self.assertEqual(result["basket_total_usd"], "15.50")
+        self.assertEqual(result["assembly_review_summary"]["comparison"], "inconclusive_missing_inputs")
+        self.assertIn("items[1].capabilities", result["assembly_reviews"][0]["missing_inputs"])
+
+    def test_incomplete_assembly_review_does_not_claim_a_match(self):
+        data = example()
+        data["items"][0].update(capabilities=["WIRE", "IG"], capability_evidence="wire listing")
+        data["items"][1].update(capabilities=["BOX"], capability_evidence="box listing")
+        data["assemblies"] = [data["assemblies"][0]]
+        data["assemblies"][0]["review"] = {
+            "requirements": [{"id": "wire", "all_of": None, "minimum_per_device": 1, "evidence": "synthetic"}],
+            "forbidden": [],
+        }
+        result = calculate_device_bom(data)
+        self.assertEqual(result["assembly_review_summary"]["comparison"], "inconclusive_missing_inputs")
+        self.assertEqual(result["assembly_review_summary"]["inconclusive_checks"], 1)
+        self.assertEqual(result["assembly_reviews"][0]["missing_inputs"], ["requirements[0].all_of"])
+        data["assemblies"][0]["review"]["requirements"][0]["all_of"] = ["WIRE"]
+        self.assertEqual(calculate_device_bom(data)["assembly_review_summary"]["comparison"],
+                         "selected_requirements_matched_unverified")
+        del data["items"][0]["capability_evidence"]
+        result = calculate_device_bom(data)
+        self.assertEqual(result["basket_total_usd"], "15.50")
+        self.assertEqual(result["assembly_review_summary"]["comparison"], "inconclusive_missing_inputs")
+        self.assertIn("items[0].evidence", result["assembly_reviews"][0]["missing_inputs"])
+        data["items"][0]["capability_evidence"] = "wire listing"
+        del data["assemblies"][0]["review"]["forbidden"]
+        result = calculate_device_bom(data)
+        self.assertEqual(result["assembly_review_summary"]["comparison"], "inconclusive_missing_inputs")
+        self.assertIn("forbidden", result["assembly_reviews"][0]["missing_inputs"])
 
     def test_reject_ambiguous_or_invalid_input(self):
         data = example()
@@ -126,12 +223,13 @@ class DeviceBomTests(unittest.TestCase):
         class FakeSession:
             def __init__(self):
                 self.writes = {}
+                self.data = example()
 
             async def log(self, _text):
                 pass
 
             async def read_file(self, _path):
-                return yaml.safe_dump(example()).encode()
+                return yaml.safe_dump(self.data).encode()
 
             async def write_file(self, path, data):
                 self.writes[path] = data
@@ -144,6 +242,14 @@ class DeviceBomTests(unittest.TestCase):
         self.assertIn("Checker status: partial", message)
         self.assertIn("Assembly review: not_reviewed", message)
         self.assertEqual(json.loads(session.writes["out.json"])["basket_total_usd"], "18.08")
+        session.data["spare_fraction"] = None
+        asyncio.run(Agent(session).run_tool(
+            "calculate_device_bom", {"input_path": "in.yaml", "output_path": "partial.json"},
+        ))
+        report = json.loads(session.writes["partial.json"])
+        self.assertIn("spare_fraction", report["missing_inputs"])
+        self.assertEqual(report["basket_total_usd"], "18.08")
+        self.assertIsNone(report["purchase_total_usd"])
 
 
 if __name__ == "__main__":

@@ -186,20 +186,21 @@ def _calculate_chiller_eir(
     cycling = 0.0
     load_plr = 0.0
     operating_plr = 0.0
-    false_load = 0.0
+    raw_false = 0.0
+    false_load: float | None = 0.0
     power = 0.0
     if load > 0:
         load_plr = load / available
         cycling = min(1.0, load_plr / min_plr) if load_plr < min_plr else 1.0
         operating_plr = max(load_plr, unload)
         raw_false = available * operating_plr * cycling - load
-        if raw_false > 0 and threshold is None:
-            raise InputError("positive false load requires the source's HVAC::SmallLoad value as small_load_w")
-        false_load = raw_false if raw_false > 0 and raw_false >= threshold else 0.0
+        if raw_false > 0:
+            false_load = None if threshold is None else raw_false if raw_false >= threshold else 0.0
         eir_plr = _curve(objects, "Curve:Quadratic", ch[10], (operating_plr,))
         power = available / cop * max(0.0, eir_t["output"]) * max(0.0, eir_plr["output"]) * cycling
-    condenser = load + false_load + fraction * power
-    if not all(math.isfinite(v) for v in (power, false_load, condenser)):
+    condenser = load + false_load + fraction * power if false_load is not None else None
+    if not math.isfinite(raw_false) or not math.isfinite(power) or (
+            condenser is not None and not math.isfinite(condenser)):
         raise InputError("point calculation overflowed")
     warnings = []
     if cap["output"] < 0:
@@ -219,6 +220,8 @@ def _calculate_chiller_eir(
         "requested_load_w": load, "evaporator_load_w": load,
         "load_part_load_ratio": load_plr, "operating_part_load_ratio": operating_plr,
         "cycling_ratio": cycling, "false_load_w": false_load, "compressor_power_w": power,
+        "potential_false_load_w": max(0.0, raw_false),
+        "missing_inputs": ["small_load_w"] if false_load is None else [],
         "condenser_heat_rejection_w": condenser, "compressor_heat_fraction": fraction,
         "capacity_modifier": cap_modifier,
         "eir_temperature_modifier": max(0.0, eir_t["output"]),

@@ -26,6 +26,7 @@ def check_grounding_baseline(data: object) -> dict[str, Any]:
     if not isinstance(complete, bool):
         raise InputError("candidate_inventory_complete must be a boolean")
     evidence = text(data["evidence"], "evidence")
+    missing_inputs: list[str] = []
 
     def groups(raw_groups: object, label: str, kind: str) -> dict[str, dict[str, Any]]:
         result = {}
@@ -47,6 +48,7 @@ def check_grounding_baseline(data: object) -> dict[str, Any]:
                 target = [item for item in config["circuits"] if item["id"] == circuit]
                 if len(target) != 1 or target[0]["sets"] != sets:
                     raise InputError(f"{item_label} must contain the selected circuit and matching sets")
+            missing_inputs.extend(f"{item_label}.config.{key}" for key in report["missing_inputs"])
             result[ident] = config
         return result
 
@@ -127,11 +129,15 @@ def check_grounding_baseline(data: object) -> dict[str, Any]:
         bank_configs = deepcopy(banks)
         tray_configs = deepcopy(trays)
         geometry_failure = False
+        geometry_inconclusive = False
         for group_id, config in bank_configs.items():
             for duct in config["ducts"]:
                 if duct["occupied"] and duct["conductor"]["circuit"] == circuit:
                     if insulated >= duct["inside_diameter_m"]:
-                        geometry_failure = True
+                        if config.get("evidence") is None:
+                            geometry_inconclusive = True
+                        else:
+                            geometry_failure = True
                     duct["conductor"].update({
                         "bare_diameter_m": bare, "insulated_diameter_m": insulated,
                         "rac_ohm_per_m": rac, "termination_limit_a": limits[("bank", group_id)],
@@ -143,24 +149,26 @@ def check_grounding_baseline(data: object) -> dict[str, Any]:
                         "diameter_m": insulated, "rac_ohm_per_m": rac,
                         "termination_limit_a_per_set": limits[("tray", group_id)],
                     })
-        thermal_pass = False
-        if not geometry_failure:
+        thermal_comparison = ("fail" if geometry_failure else "inconclusive" if geometry_inconclusive else "pass")
+        if not geometry_failure and not geometry_inconclusive:
             bank_reports = [check_duct_bank(config) for config in bank_configs.values()]
             tray_reports = [check_cable_tray(config) for config in tray_configs.values()]
-            thermal_pass = all(
-                item["comparison"] == "pass"
+            thermal_checks = [
+                item["comparison"]
                 for report in bank_reports for item in report["ducts"] if item["circuit"] == circuit
-            ) and all(
-                item["comparison"] == "pass"
+            ] + [
+                item["comparison"]
                 for report in tray_reports for item in report["circuits"] if item["circuit"] == circuit
-            )
+            ]
+            thermal_comparison = ("fail" if "fail" in thermal_checks else
+                                  "inconclusive" if any(check != "pass" for check in thermal_checks) else "pass")
         status = (
-            "fail" if geometry_failure or not thermal_pass or admissibility == "fail"
-            else "inconclusive" if admissibility == "inconclusive" else "pass"
+            "fail" if thermal_comparison == "fail" or admissibility == "fail"
+            else "inconclusive" if thermal_comparison == "inconclusive" or admissibility == "inconclusive" else "pass"
         )
         results.append({
             "id": ident, "phase_area_cmil": area, "admissibility": admissibility,
-            "thermal_comparison": "fail" if geometry_failure or not thermal_pass else "pass",
+            "thermal_comparison": thermal_comparison,
             "comparison": status, "evidence": source,
         })
     passing_areas = [item["phase_area_cmil"] for item in results if item["comparison"] == "pass"]
@@ -180,7 +188,7 @@ def check_grounding_baseline(data: object) -> dict[str, Any]:
         comparison = "inconclusive"
     return {
         "status": "partial", "circuit": circuit, "material": material, "evidence": evidence,
-        "inputs": dict(data), "candidates": results,
+        "inputs": dict(data), "missing_inputs": missing_inputs, "candidates": results,
         "smallest_passing_candidate_area_cmil": min(passing_areas) if passing_areas else None,
         "baseline_comparison": comparison,
         "limitations": (

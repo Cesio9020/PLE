@@ -12,7 +12,7 @@ from engineering.civil.construction_planning.frame_programme import (
     SOURCE_KEYS as CHECK_SOURCE_KEYS,
     _csv, _num, _predecessors, _unique, _unique_json_object, check_frame_programme,
 )
-from engineering.common.validation import InputError, check_keys, mapping, text
+from engineering.common.validation import InputError, check_keys, mapping, sequence, text
 
 
 SOURCE_KEYS = CHECK_SOURCE_KEYS - {"programme_path"}
@@ -22,8 +22,6 @@ FIELDS = ("activity_id", "zone", "level", "activity_type", "predecessors",
 OCCUPANCY_FIELDS = ("zone_lift", "zone", "level", "occupied_from_day", "occupied_to_day",
                     "shored_from_day", "shored_to_day", "crane_hours_total", "laydown_units")
 ROLES = ("COL", "SCAF", "SHOR", "RBAR", "POUR", "STRK", "SCST")
-INTERNAL = {"COL": (), "SCAF": (), "SHOR": ("COL", "SCAF"), "RBAR": ("SHOR",),
-            "POUR": ("RBAR",), "STRK": ("POUR",), "SCST": ("STRK",)}
 
 
 def _csv_bytes(fields: tuple[str, ...], rows: list[dict[str, Any]]) -> bytes:
@@ -51,15 +49,27 @@ def generate_frame_schedule(config: object, sources: dict[str, bytes]) -> dict[s
 
 def _generate(config: object, sources: dict[str, bytes], attempt: int) -> dict[str, Any]:
     config = mapping(config, "input")
-    keys = SOURCE_KEYS | {"evidence"}
+    keys = SOURCE_KEYS | {"evidence", "additional_role_dependencies", "role_dependencies_evidence"}
     check_keys(config, keys, keys, "input")
     evidence = text(config["evidence"], "evidence")
+    dependency_evidence = text(config["role_dependencies_evidence"], "role_dependencies_evidence")
+    raw_dependencies = mapping(config["additional_role_dependencies"], "additional_role_dependencies")
+    check_keys(raw_dependencies, set(ROLES), set(ROLES), "additional_role_dependencies")
+    role_dependencies: dict[str, list[str]] = {}
+    for role in ROLES:
+        dependencies = [text(value, f"dependencies for {role}")
+                        for value in sequence(raw_dependencies[role], f"dependencies for {role}")]
+        if (len(dependencies) != len(set(dependencies))
+                or any(dependency not in ROLES[:ROLES.index(role)] for dependency in dependencies)):
+            raise InputError(f"dependencies for {role} must be unique and earlier in the supported role order")
+        role_dependencies[role] = dependencies
     for key in SOURCE_KEYS:
         text(config[key], key)
         if key not in sources or not isinstance(sources[key], bytes):
             raise InputError(f"{key} source bytes were not supplied")
 
-    check_config = {**config, "programme_path": "<generated candidate>"}
+    check_config = {**{key: config[key] for key in SOURCE_KEYS}, "evidence": evidence,
+                    "programme_path": "<generated candidate>"}
     check_sources = {**sources, "programme_path": _csv_bytes(FIELDS, [])}
     check_frame_programme(check_config, check_sources)
     activities = _unique(_csv(sources["activity_list_path"],
@@ -145,7 +155,7 @@ def _generate(config: object, sources: dict[str, bytes], attempt: int) -> dict[s
             for role in ROLES:
                 row = grouped[ident][role]
                 earliest = first
-                for dep_role in INTERNAL[role]:
+                for dep_role in role_dependencies[role]:
                     earliest = max(earliest, current[dep_role]["finish_day"])
                 for pred in _predecessors(row["predecessors"], row["activity_id"]):
                     pred_zone, pred_role = activities[pred]["zone_lift"], activities[pred]["activity_type"]
@@ -243,6 +253,7 @@ def _generate(config: object, sources: dict[str, bytes], attempt: int) -> dict[s
     ]
     return {
         "status": "candidate_not_approved", "evidence": evidence,
+        "additional_role_dependencies": role_dependencies, "role_dependencies_evidence": dependency_evidence,
         "input_sources": {key: {"path": config[key], "sha256": hashlib.sha256(sources[key]).hexdigest()}
                           for key in sorted(SOURCE_KEYS)},
         "programme_csv": check_sources["programme_path"].decode(),

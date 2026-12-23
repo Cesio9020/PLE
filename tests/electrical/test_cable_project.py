@@ -62,6 +62,59 @@ class ProjectCableTests(unittest.TestCase):
         with self.assertRaisesRegex(InputError, "canonical label"):
             check_cable_project(data)
 
+    def test_missing_inventory_criteria_or_paths_preserve_independent_results(self):
+        data = example()
+        del data["maximum_sets"]
+        data["maximum_distinct_sizes"] = None
+        data["inventory_complete"] = None
+        data["circuits"][0]["sets"] = None
+        result = check_cable_project(data)
+        self.assertEqual(result["size_count"], 1)
+        self.assertEqual(result["size_standardization_comparison"], "not_evaluated_missing_inputs")
+        self.assertEqual(result["circuits"][0]["sets_comparison"], "not_evaluated_missing_inputs")
+        self.assertEqual(result["paths"][0]["segments"][0]["cumulative_drop_pct"], 1.4)
+        self.assertIn("circuits[0].sets", result["missing_inputs"])
+        data["maximum_distinct_sizes"] = 1
+        data["circuits"][1].update(phase_size="2/0", phase_area_cmil=133076)
+        self.assertEqual(check_cable_project(data)["size_standardization_comparison"], "fail")
+        del data["count_above_cmil"]
+        del data["paths"]
+        result = check_cable_project(data)
+        self.assertIsNone(result["size_count"])
+        self.assertIsNone(result["paths"])
+        self.assertIn("paths", result["missing_inputs"])
+        data["paths"] = []
+        with self.assertRaisesRegex(InputError, "paths must contain"):
+            check_cable_project(data)
+
+    def test_missing_drop_propagates_until_reset_but_known_failure_remains(self):
+        data = example()
+        first, second = data["paths"][0]["segments"]
+        first["drop_pct"] = None
+        first["cumulative_limit_pct"] = 0.3
+        del second["circuit_limit_pct"]
+        report = check_cable_project(data)
+        first_result, second_result = report["paths"][0]["segments"]
+        self.assertIsNone(first_result["cumulative_drop_pct"])
+        self.assertEqual(first_result["cumulative_drop_lower_bound_pct"], 0.4)
+        self.assertEqual(first_result["cumulative_comparison"], "fail")
+        self.assertEqual(first_result["circuit_comparison"], "not_evaluated_missing_inputs")
+        self.assertEqual(second_result["cumulative_drop_pct"], 2)
+        self.assertEqual(second_result["cumulative_comparison"], "pass")
+        self.assertEqual(second_result["circuit_comparison"], "not_evaluated_missing_inputs")
+        first["cumulative_limit_pct"] = 2
+        self.assertEqual(check_cable_project(data)["paths"][0]["segments"][0]["cumulative_comparison"],
+                         "inconclusive_missing_inputs")
+        data["paths"][0]["initial_upstream_pct"] = None
+        first["drop_pct"] = 1
+        result = check_cable_project(data)["paths"][0]["segments"]
+        self.assertEqual(result[0]["cumulative_drop_lower_bound_pct"], 1)
+        self.assertIsNone(result[0]["cumulative_drop_pct"])
+        self.assertEqual(result[1]["cumulative_drop_pct"], 2)
+        first["drop_pct"] = -1
+        with self.assertRaises(InputError):
+            check_cable_project(data)
+
     def test_harness_dispatch(self):
         class FakeSession:
             def __init__(self):

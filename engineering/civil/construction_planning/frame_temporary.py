@@ -99,13 +99,28 @@ def check_frame_temporary(config: object, sources: dict[str, bytes]) -> dict[str
     proposed = mapping(mapping(temp, "temporary works").get("zone_lifts"), "temporary works.zone_lifts")
     unexpected = sorted(set(proposed) - set(zones))
     reports = []
+    missing_inputs = []
     for ident, row in zones.items():
         if ident not in proposed:
             reports.append({"zone_lift": ident, "comparison": "inconclusive", "reason": "temporary works not supplied"})
             continue
         zone, level = row["zone"], row["level"]
-        if zone not in geometry or level not in storeys or (level, zone) not in slab_index:
-            raise InputError(f"{ident} is missing zone geometry, storey or slab data")
+        zone_missing = []
+        if zone not in geometry:
+            zone_missing.append(f"zone_schedule_path has no geometry row for zone {zone!r}")
+        if level not in storeys:
+            zone_missing.append(f"storey_schedule_path has no row for level {level!r}")
+        if (level, zone) not in slab_index:
+            zone_missing.append(
+                f"slab_schedule_path has no row for level {level!r}, zone {zone!r}"
+            )
+        if zone_missing:
+            reports.append({
+                "zone_lift": ident, "comparison": "inconclusive",
+                "missing_inputs": zone_missing,
+            })
+            missing_inputs.extend(f"{ident}: {item}" for item in zone_missing)
+            continue
         slab, storey, geom = slab_index[(level, zone)], storeys[level], geometry[zone]
         placement = text(slab["placement_method"], f"{ident}.placement_method")
         if placement not in ("pump", "crane_bucket"):
@@ -275,6 +290,7 @@ def check_frame_temporary(config: object, sources: dict[str, bytes]) -> dict[str
         "status": "partial", "evidence": evidence, "occupation_inventory_complete": complete,
         "sources": {key: {"path": config[key], "sha256": hashlib.sha256(sources[key]).hexdigest()} for key in sorted(SOURCE_KEYS)},
         "zone_lifts": reports, "unexpected_temporary_works_zone_lifts": unexpected,
+        "missing_inputs": missing_inputs,
         "limitations": (
             "Compares selected inputs and catalog values only. Source data, adoption, occupancy completeness, "
             "shore distribution, existing supports, lateral bracing connections and anchorage, diaphragm maturity, "

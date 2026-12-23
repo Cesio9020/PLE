@@ -102,6 +102,25 @@ class FlushHydraulicsTests(unittest.TestCase):
             skid["curve"][1]["head_ft"] = 1
         self.assertEqual(check_pcw_flush_hydraulics(data)["hydraulic_screen"], "fail")
 
+    def test_missing_source_references_preserve_calculations_but_withhold_pass(self):
+        data = example()
+        del data["circuit_evidence"]
+        data["lines"][0]["evidence"] = None
+        data["skids"][0]["hose"].pop("evidence")
+        report = check_pcw_flush_hydraulics(data)
+        self.assertEqual(report["calculation_screen"], "pass")
+        self.assertEqual(report["hydraulic_screen"], "inconclusive")
+        self.assertEqual(report["missing_inputs"], [
+            "input.circuit_evidence", "lines[0].evidence", "skids[0].hose.evidence",
+        ])
+        self.assertIsNone(report["circuit_evidence"])
+        self.assertIsNone(report["lines"][0]["evidence"])
+        self.assertGreater(report["lines"][0]["velocity_fps"], 0)
+        data["minimum_velocity_fps"] = 20
+        report = check_pcw_flush_hydraulics(data)
+        self.assertEqual(report["calculation_screen"], "fail")
+        self.assertEqual(report["hydraulic_screen"], "fail")
+
     def test_pump_curve_endpoints(self):
         data = example()
         data["skids"][0]["curve"] = [

@@ -25,9 +25,11 @@ def _bounds(value: object, label: str) -> list[float]:
 def screen_roof_snow(data: object, source: bytes) -> dict[str, Any]:
     """Screen a rectangular IFC roof against supplied obstruction and parapet faces."""
     data = mapping(data, "input")
-    keys = {"roof_cells", "method", "ground_snow_psf", "flat_roof_snow_psf",
+    keys = {"roof_cells", "method", "criteria", "ground_snow_psf", "flat_roof_snow_psf",
             "snow_density_pcf", "obstructions", "parapets"}
-    check_keys(data, keys, keys, "input")
+    optional = {"ground_snow_psf", "flat_roof_snow_psf", "snow_density_pcf"}
+    check_keys(data, keys - optional, keys, "input")
+    missing_inputs = sorted(name for name in optional if data.get(name) is None)
     review = review_roof_cells(data["roof_cells"], source)
     outline = Polygon(review["roof_outline_ft"])
     xmin, ymin, xmax, ymax = outline.bounds
@@ -37,9 +39,11 @@ def screen_roof_snow(data: object, source: bytes) -> dict[str, Any]:
     ):
         raise InputError("roof outline must be rectangular within the supplied tolerance")
     method = text(data["method"], "method")
-    ground = number(data["ground_snow_psf"], "ground_snow_psf", allow_zero=True)
-    balanced = number(data["flat_roof_snow_psf"], "flat_roof_snow_psf", allow_zero=True)
-    density = number(data["snow_density_pcf"], "snow_density_pcf")
+    ground = (number(data["ground_snow_psf"], "ground_snow_psf", allow_zero=True)
+              if data.get("ground_snow_psf") is not None else None)
+    balanced = (number(data["flat_roof_snow_psf"], "flat_roof_snow_psf", allow_zero=True)
+                if data.get("flat_roof_snow_psf") is not None else None)
+    density = number(data["snow_density_pcf"], "snow_density_pcf") if data.get("snow_density_pcf") is not None else None
     obstructions = sequence(data["obstructions"], "obstructions")
     parapets = sequence(data["parapets"], "parapets")
     if not obstructions and not parapets:
@@ -49,14 +53,18 @@ def screen_roof_snow(data: object, source: bytes) -> dict[str, Any]:
     ids: set[str] = set()
 
     def add_band(ident: str, evidence: str, group: str, face: str, face_type: str,
-                 wind: str, fetch: float, height: float, span: list[float],
+                 wind: str, fetch: float, height: float | None, span: list[float],
                  coordinate: float) -> dict[str, Any]:
         calculation = calculate_roof_snow_drift({
             "obstruction_id": ident, "evidence": evidence, "method": method,
+            "criteria": data["criteria"],
             "face_type": face_type, "fetch_ft": fetch, "obstruction_height_ft": height,
             "ground_snow_psf": ground, "flat_roof_snow_psf": balanced,
             "snow_density_pcf": density,
         })
+        for missing in calculation["missing_inputs"]:
+            if missing.startswith("criteria.") and missing not in missing_inputs:
+                missing_inputs.append(missing)
         record = {"id": ident, "group": group, "face": face, "wind_from": wind,
                   "face_type": face_type, "face_coordinate_ft": coordinate,
                   "face_span_ft": span, "calculation": calculation}
@@ -80,16 +88,18 @@ def screen_roof_snow(data: object, source: bytes) -> dict[str, Any]:
         bands.append(record)
         return record
 
-    def common(item: object, label: str, fields: set[str]) -> tuple[Any, str, str, str, float]:
+    def common(item: object, label: str, fields: set[str]) -> tuple[Any, str, str, str, float | None]:
         entry = mapping(item, label)
-        check_keys(entry, fields, fields, label)
+        check_keys(entry, fields - {"height_ft"}, fields, label)
         ident = text(entry["id"], f"{label}.id")
         if ident in ids:
             raise InputError(f"duplicate source id {ident!r}")
         ids.add(ident)
+        if entry.get("height_ft") is None:
+            missing_inputs.append(f"{label}.height_ft")
         return (entry, ident, text(entry["evidence"], f"{label}.evidence"),
                 text(entry["group"], f"{label}.group"),
-                number(entry["height_ft"], f"{label}.height_ft"))
+                number(entry["height_ft"], f"{label}.height_ft") if entry.get("height_ft") is not None else None)
 
     for i, item in enumerate(obstructions):
         entry, ident, evidence, group, height = common(
@@ -144,14 +154,26 @@ def screen_roof_snow(data: object, source: bytes) -> dict[str, Any]:
                     maxima[group] = {"peak_surcharge_psf": surcharge, "id": band["id"],
                                      "face": band.get("parapet_side", face),
                                      "face_type": band["face_type"], "wind_from": band["wind_from"]}
-            result["group_maxima"] = maxima
             governing = max(maxima.values(), key=lambda item: item["peak_surcharge_psf"], default=None)
-            result["governing_surcharge_psf"] = governing["peak_surcharge_psf"] if governing else 0.0
-            result["balanced_plus_surcharge_psf"] = balanced + result["governing_surcharge_psf"]
+            evaluated_surcharge = governing["peak_surcharge_psf"] if governing else 0.0
+            result.update({
+                "envelope_status": "incomplete_unevaluated_faces" if unevaluated else "evaluated_supplied_faces",
+                "evaluated_group_maxima": maxima,
+                "evaluated_surcharge_lower_bound_psf": evaluated_surcharge,
+                "evaluated_balanced_plus_surcharge_lower_bound_psf": (
+                    balanced + evaluated_surcharge if balanced is not None else None),
+                "group_maxima": None if unevaluated else maxima,
+                "governing_surcharge_psf": None if unevaluated else evaluated_surcharge,
+                "balanced_plus_surcharge_psf": (balanced + evaluated_surcharge
+                                                 if not unevaluated and balanced is not None else None),
+            })
         cells.append(result)
     return {
-        "status": "partial", "source": review["source"], "roof_outline_ft": review["roof_outline_ft"],
+        "status": "partial", "missing_inputs": sorted(missing_inputs),
+        "envelope_status": "incomplete_unevaluated_faces" if unevaluated else "evaluated_supplied_faces",
+        "source": review["source"], "roof_outline_ft": review["roof_outline_ft"],
         "grid": review["grid"], "cell_counts": review["counts"], "method": method,
+        "criteria": data["criteria"],
         "ground_snow_psf": ground, "flat_roof_snow_psf": balanced, "snow_density_pcf": density,
         "bands": bands, "unevaluated_faces": unevaluated, "cells": cells,
         "limitations": (
@@ -164,6 +186,8 @@ def screen_roof_snow(data: object, source: bytes) -> dict[str, Any]:
             "the maximum triangular surcharge from supplied bands, not their sum; closed-boundary "
             "contact may conservatively assign a peak to an adjacent cell. Opening contacts are "
             "conservatively excluded; perimeter cells and unevaluated faces require review. "
+            "Any unevaluated face makes the envelope incomplete for every cell because its "
+            "extent is unknown; evaluated-band values are lower bounds within the supplied model. "
             "Does not establish all sources, validate IFC schema, design zones, check deck "
             "or connections, load combinations, or establish compliance."
         ),

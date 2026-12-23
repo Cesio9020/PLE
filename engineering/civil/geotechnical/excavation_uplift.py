@@ -5,7 +5,8 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from engineering.common.validation import InputError, check_keys, mapping, number, sequence, text
+from engineering.common.partial import MissingInputTracker
+from engineering.common.validation import InputError, check_keys, mapping, sequence, text
 
 
 def _elevation(value: object, label: str) -> float:
@@ -28,26 +29,61 @@ def review_excavation_uplift(data: object) -> dict[str, Any]:
         "plug_unit_weight_pcf", "water_unit_weight_pcf", "resistance_factor",
         "required_factor_of_safety", "scenarios",
     }
-    check_keys(data, fields, fields, "input")
+    check_keys(data, {"basis_evidence", "scenarios"}, fields, "input")
     evidence = text(data["basis_evidence"], "basis_evidence")
-    excavation = _elevation(data["excavation_elevation_ft"], "excavation_elevation_ft")
-    aquifer = _elevation(data["aquifer_top_elevation_ft"], "aquifer_top_elevation_ft")
-    thickness = excavation - aquifer
-    if not math.isfinite(thickness) or thickness <= 0:
+    missing_inputs = MissingInputTracker()
+
+    def input_elevation(field: str, required_for: str) -> float | None:
+        if missing_inputs.is_missing(
+            data, field, path=field, required_for=required_for,
+        ):
+            return None
+        return _elevation(data[field], field)
+
+    excavation = input_elevation(
+        "excavation_elevation_ft", "plug_thickness_ft",
+    )
+    aquifer = input_elevation(
+        "aquifer_top_elevation_ft", "plug_thickness_ft_and_scenario_uplift",
+    )
+    thickness = excavation - aquifer if excavation is not None and aquifer is not None else None
+    if thickness is not None and (not math.isfinite(thickness) or thickness <= 0):
         raise InputError("excavation elevation must be above the aquifer top")
-    soil_weight = number(data["plug_unit_weight_pcf"], "plug_unit_weight_pcf")
-    water_weight = number(data["water_unit_weight_pcf"], "water_unit_weight_pcf")
-    resistance_factor = number(data["resistance_factor"], "resistance_factor")
-    if resistance_factor > 1:
+    soil_weight = missing_inputs.optional_number(
+        data, "plug_unit_weight_pcf", path="plug_unit_weight_pcf",
+        required_for="plug_weight_psf",
+    )
+    water_weight = missing_inputs.optional_number(
+        data, "water_unit_weight_pcf", path="water_unit_weight_pcf",
+        required_for="scenario_uplift_psf_and_limiting_head",
+    )
+    resistance_factor = missing_inputs.optional_number(
+        data, "resistance_factor", path="resistance_factor",
+        required_for="factored_resistance_psf",
+    )
+    if resistance_factor is not None and resistance_factor > 1:
         raise InputError("resistance_factor must not exceed 1")
-    required_fs = number(data["required_factor_of_safety"], "required_factor_of_safety")
-    plug_weight = thickness * soil_weight
-    resistance = plug_weight * resistance_factor
-    denominator = water_weight * required_fs
-    if not all(math.isfinite(value) and value > 0 for value in (plug_weight, resistance, denominator)):
+    required_fs = missing_inputs.optional_number(
+        data, "required_factor_of_safety", path="required_factor_of_safety",
+        required_for="limiting_head_elevation_ft_and_comparison",
+    )
+    plug_weight = thickness * soil_weight if thickness is not None and soil_weight is not None else None
+    resistance = (
+        plug_weight * resistance_factor
+        if plug_weight is not None and resistance_factor is not None else None
+    )
+    denominator = (
+        water_weight * required_fs
+        if water_weight is not None and required_fs is not None else None
+    )
+    if any(value is not None and (not math.isfinite(value) or value <= 0)
+           for value in (plug_weight, resistance, denominator)):
         raise InputError("plug weight, resistance and head denominator must be finite and positive")
-    limiting_head = aquifer + resistance / denominator
-    if not math.isfinite(limiting_head):
+    limiting_head = (
+        aquifer + resistance / denominator
+        if aquifer is not None and resistance is not None and denominator is not None else None
+    )
+    if limiting_head is not None and not math.isfinite(limiting_head):
         raise InputError("limiting head must be finite")
     scenarios = sequence(data["scenarios"], "scenarios")
     if not 1 <= len(scenarios) <= 100:
@@ -57,26 +93,39 @@ def review_excavation_uplift(data: object) -> dict[str, Any]:
     for index, raw in enumerate(scenarios):
         label = f"scenarios[{index}]"
         item = mapping(raw, label)
-        check_keys(item, {"id", "head_elevation_ft", "evidence"}, {"id", "head_elevation_ft", "evidence"}, label)
+        check_keys(item, {"id", "evidence"}, {"id", "head_elevation_ft", "evidence"}, label)
         ident = text(item["id"], f"{label}.id")
         if ident.casefold() in ids:
             raise InputError(f"{label}.id must be unique")
         ids.add(ident.casefold())
         source = text(item["evidence"], f"{label}.evidence")
-        head = item["head_elevation_ft"]
-        if head is None:
+        head_missing = missing_inputs.is_missing(
+            item,
+            "head_elevation_ft",
+            path=f"{label}.head_elevation_ft",
+            required_for="scenario_uplift_psf_and_comparison",
+        )
+        if head_missing:
             results.append({"id": ident, "head_elevation_ft": None, "evidence": source,
                             "uplift_psf": None, "factor_of_safety": None, "comparison": "inconclusive"})
             continue
-        head = _elevation(head, f"{label}.head_elevation_ft")
-        uplift = max(0.0, head - aquifer) * water_weight
-        if not math.isfinite(uplift) or (head > aquifer and uplift == 0):
+        head = _elevation(item["head_elevation_ft"], f"{label}.head_elevation_ft")
+        pressure_head = max(0.0, head - aquifer) if aquifer is not None else None
+        uplift = (
+            0.0 if pressure_head == 0 else
+            pressure_head * water_weight
+            if pressure_head is not None and water_weight is not None else None
+        )
+        if uplift is not None and (not math.isfinite(uplift) or (head > aquifer and uplift == 0)):
             raise InputError(f"{label}: uplift pressure must be representable")
-        fs = resistance / uplift if uplift > 0 else None
+        fs = resistance / uplift if resistance is not None and uplift is not None and uplift > 0 else None
         if fs is not None and not math.isfinite(fs):
             raise InputError(f"{label}: factor of safety must be finite")
-        comparison = ("no_upward_pressure_in_model" if uplift == 0 else
-                      "meets_supplied_factor" if head <= limiting_head else "below_supplied_factor")
+        comparison = (
+            "no_upward_pressure_in_model" if uplift == 0 else
+            "inconclusive" if uplift is None or limiting_head is None else
+            "meets_supplied_factor" if head <= limiting_head else "below_supplied_factor"
+        )
         results.append({"id": ident, "head_elevation_ft": head, "evidence": source,
                         "uplift_psf": uplift, "factor_of_safety": fs, "comparison": comparison})
     return {
@@ -84,6 +133,7 @@ def review_excavation_uplift(data: object) -> dict[str, Any]:
         "plug_weight_psf": plug_weight, "factored_resistance_psf": resistance,
         "required_factor_of_safety": required_fs,
         "limiting_head_elevation_ft": limiting_head, "scenarios": results,
+        "missing_inputs": missing_inputs.records,
         "limitations": (
             "Uniform soil plug and hydrostatic pressure at the aquifer top only, using caller-supplied "
             "elevations and factors on one vertical datum. Assumes excavation water has been removed; "

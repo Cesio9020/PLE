@@ -123,24 +123,34 @@ def check_frame_programme(config: object, sources: dict[str, bytes]) -> dict[str
         raise InputError("issued activity list and zone work schedule must not be empty")
 
     zone_data = {}
+    missing_inputs = []
     for ident, row in zones.items():
         zone = text(row["zone"], f"{ident}.zone")
         level = text(row["level"], f"{ident}.level")
-        if zone not in core_rows or row["mix_id"] not in mixes:
-            raise InputError(f"{ident} references an unknown zone or concrete mix")
+        if zone not in core_rows:
+            raise InputError(f"{ident} references an unknown zone")
         core = core_rows[zone]["stair_core"].casefold()
         if core not in ("yes", "no"):
             raise InputError(f"{zone}.stair_core must be yes or no")
-        mix = mixes[row["mix_id"]]
-        early = _num(mix["strike_days"], f"{ident}.strike_days", integer=True, positive=True)
-        full = _num(mix["full_strength_days"], f"{ident}.full_strength_days", integer=True, positive=True)
-        if early > full:
+        mix = mixes.get(row["mix_id"])
+        zone_missing = []
+        if mix is None:
+            early = full = None
+            zone_missing.append(
+                f"mix schedule (mix_schedule_path) has no row for mix {row['mix_id']!r}"
+            )
+            missing_inputs.extend(f"{ident}: {item}" for item in zone_missing)
+        else:
+            early = _num(mix["strike_days"], f"{ident}.strike_days", integer=True, positive=True)
+            full = _num(mix["full_strength_days"], f"{ident}.full_strength_days", integer=True, positive=True)
+        if early is not None and full is not None and early > full:
             raise InputError(f"{ident} early-strike age exceeds full-strength age")
         zone_data[ident] = {
             "zone": zone, "level": level, "area": _num(row["area_sf"], f"{ident}.area_sf", positive=True),
             "face": _num(row["face_length_ft"], f"{ident}.face_length_ft", positive=True),
             "laydown": _num(row["laydown_units"], f"{ident}.laydown_units", integer=True),
             "stair_core": core == "yes", "early": early, "full": full, "activities": {},
+            "missing_inputs": zone_missing,
         }
 
     roles = {"COL", "SCAF", "SHOR", "RBAR", "POUR", "STRK", "SCST"}
@@ -240,7 +250,9 @@ def check_frame_programme(config: object, sources: dict[str, bytes]) -> dict[str
         pour_finish = active["POUR"]["finish"]
         strike_start = active["STRK"]["start"]
         age = strike_start - pour_finish
-        required_age = zone["early"] if required == "yes" else zone["full"]
+        required_age = (
+            zone["early"] if required == "yes" else zone["full"]
+        )
         reshore_start = reshore_end = None
         reshore_comparison = "not_applicable"
         if required == "yes":
@@ -248,8 +260,15 @@ def check_frame_programme(config: object, sources: dict[str, bytes]) -> dict[str
             reshore_end = _num(reshore.get("remove_day"), f"{ident}.reshore.remove_day", integer=True)
             if reshore_end <= reshore_start or reshore_end > 10000:
                 raise InputError(f"{ident} reshoring must have install_day < remove_day <= 10000")
-            reshore_comparison = "pass" if reshore_start <= strike_start and reshore_end >= pour_finish + zone["full"] else "fail"
-        strike_comparison = "pass" if age >= required_age else "fail"
+            reshore_comparison = (
+                "inconclusive" if zone["full"] is None else
+                "pass" if reshore_start <= strike_start and reshore_end >= pour_finish + zone["full"] else
+                "fail"
+            )
+        strike_comparison = (
+            "inconclusive" if required_age is None else
+            "pass" if age >= required_age else "fail"
+        )
         intervals[ident] = {
             "start": min(item["start"] for item in active.values()), "finish": max(item["finish"] for item in active.values()),
             "shor_start": active["SHOR"]["start"], "shor_finish": active["STRK"]["finish"],
@@ -264,11 +283,21 @@ def check_frame_programme(config: object, sources: dict[str, bytes]) -> dict[str
         ))
         intervals_valid = intervals_valid and valid
         issues = strike_comparison == "fail" or reshore_comparison == "fail" or not valid
-        zone_reports.append({"zone_lift": ident, "comparison": "fail" if issues else "partial",
-                             "pour_finish_day": pour_finish, "strike_start_day": strike_start,
-                             "concrete_age_days": age, "required_age_days": required_age,
-                             "strike_comparison": strike_comparison, "reshore_comparison": reshore_comparison,
-                             "intervals_comparison": "pass" if valid else "fail", "reshore_required": required})
+        comparison = (
+            "fail" if issues else
+            "inconclusive" if strike_comparison == "inconclusive" or reshore_comparison == "inconclusive" else
+            "partial"
+        )
+        zone_report = {
+            "zone_lift": ident, "comparison": comparison,
+            "pour_finish_day": pour_finish, "strike_start_day": strike_start,
+            "concrete_age_days": age, "required_age_days": required_age,
+            "strike_comparison": strike_comparison, "reshore_comparison": reshore_comparison,
+            "intervals_comparison": "pass" if valid else "fail", "reshore_required": required,
+        }
+        if zone["missing_inputs"]:
+            zone_report["missing_inputs"] = zone["missing_inputs"]
+        zone_reports.append(zone_report)
     complete_intervals = len(intervals) == len(zone_data)
     zone_overlaps = []
     for i, (ident, period) in enumerate(intervals.items()):
@@ -316,6 +345,13 @@ def check_frame_programme(config: object, sources: dict[str, bytes]) -> dict[str
     last_finish = max((item["finish"] for item in scheduled.values()), default=None)
     completion = max([last_finish or 0] +
                      [item["reshore_finish"] for item in intervals.values() if item["reshore_finish"] is not None])
+    deadline_exceeded = completion > limits["programme_deadline_days"]
+    completion_comparison = (
+        "inconclusive" if not resource_complete or last_finish is None else
+        "fail" if deadline_exceeded else
+        "inconclusive" if missing_inputs else
+        "pass"
+    )
     return {
         "status": "partial", "evidence": evidence,
         "sources": {key: {"path": config[key], "sha256": hashlib.sha256(sources[key]).hexdigest()} for key in sorted(SOURCE_KEYS)},
@@ -325,14 +361,16 @@ def check_frame_programme(config: object, sources: dict[str, bytes]) -> dict[str
         "unexpected_temporary_works_zone_lifts": unexpected_temp,
         "dependency_violations": dependency_violations, "unresolved_dependencies": unresolved_dependencies,
         "zone_lifts": zone_reports, "overlapping_zone_lifts": zone_overlaps,
+        "missing_inputs": missing_inputs,
         "resource_inventory_complete": resource_complete, "daily_resources": daily,
         "last_activity_finish_day": last_finish,
         "last_included_work_finish_day": completion if last_finish is not None else None,
-        "completion_comparison": ("pass" if completion <= limits["programme_deadline_days"] else "fail")
-        if resource_complete and last_finish is not None else "inconclusive",
+        "completion_comparison": completion_comparison,
         "limitations": (
             "Reviews supplied issued CSVs and proposed programme only. Incomplete or inconsistent inputs make "
             "daily resource and completion comparisons inconclusive; missing work is not simulated. "
+            "A missing concrete mix row makes that zone's age checks and an otherwise-on-time completion comparison "
+            "inconclusive, while independent resource calculations remain available. "
             "Uses conservative intervals: original shoring through strike finish, scaffold through scaffold-strike "
             "finish, laydown through pour finish, and reshoring from declared installation through removal, "
             "including overlap with original shoring. Concrete age is measured from pour finish to strike start. "

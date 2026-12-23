@@ -27,6 +27,7 @@ def duct_config():
         "insulation_resistivity_k_m_w": 3.5, "duct_resistivity_k_m_w": 6,
         "air_resistance_k_m_w": 0.4, "load_factor": 1,
         "bank_center_depth_m": 1, "envelope_width_m": 0.6, "envelope_height_m": 0.4,
+        "thermal_inventory_complete": True,
         "ducts": [
             {"id": "D1", "x_m": -0.1, "depth_m": 1, "inside_diameter_m": 0.08,
              "outside_diameter_m": 0.09, "occupied": True, "reserved": False,
@@ -45,6 +46,7 @@ def tray_config():
         "solar_absorptivity": 0.6, "solar_irradiance_w_m2": 1030,
         "tray_width_m": 0.45, "maximum_fill_fraction": 0.9,
         "fill_inventory_complete": True, "fill_evidence": "full tray cable list",
+        "thermal_inventory_complete": True,
         "additional_cables": [
             {"description": "grounds", "count": 2, "diameter_m": 0.02,
              "evidence": "cable data and circuit schedule"},
@@ -61,6 +63,58 @@ def tray_config():
 
 
 class SharedThermalTests(unittest.TestCase):
+    def test_missing_bank_evidence_preserves_ampacity_without_comparisons(self):
+        data = duct_config()
+        del data["evidence"]
+        data["reported_ampacities"] = [{
+            "circuit": "F1", "ampacity_per_set_a": 150, "tolerance_a": 1,
+            "evidence": "schedule",
+        }]
+        report = check_duct_bank(data)
+        self.assertIn("evidence", report["missing_inputs"])
+        self.assertGreater(report["ducts"][0]["corrected_ampacity_a"], 0)
+        self.assertEqual(report["ducts"][0]["comparison"], "not_evaluated_missing_inputs")
+        review = report["reported_ampacity_reviews"][0]
+        self.assertGreater(review["supplied_duct_limiting_ampacity_per_set_a"], 0)
+        self.assertIsNone(review["bank_limiting_ampacity_per_set_a"])
+        self.assertEqual(review["comparison"], "inconclusive_missing_inputs")
+        data["ducts"][1]["conductor"]["operating_current_a"] = 1000
+        self.assertEqual(check_duct_bank(data)["ducts"][0]["comparison"], "not_evaluated_missing_inputs")
+        data["ducts"][1]["conductor"]["operating_current_a"] = 100
+        data["evidence"] = "bank"
+        data["reported_ampacities"][0]["evidence"] = None
+        report = check_duct_bank(data)
+        self.assertEqual(report["ducts"][0]["comparison"], "pass")
+        self.assertEqual(report["reported_ampacity_reviews"][0]["comparison"], "inconclusive_missing_inputs")
+        self.assertIn("reported_ampacities[0].evidence", report["missing_inputs"])
+        data["reported_ampacities"][0]["evidence"] = "schedule"
+        self.assertEqual(check_duct_bank(data)["reported_ampacity_reviews"][0]["comparison"], "below")
+        data["reported_ampacities"][0]["evidence"] = ""
+        with self.assertRaises(InputError):
+            check_duct_bank(data)
+
+    def test_missing_tray_evidence_preserves_fill_and_thermal_arithmetic(self):
+        data = tray_config()
+        data["fill_evidence"] = None
+        report = check_cable_tray(data)
+        self.assertAlmostEqual(report["fill_fraction"], 0.22 / 0.45)
+        self.assertEqual(report["fill_comparison"], "not_evaluated_missing_inputs")
+        self.assertEqual(report["circuits"][0]["comparison"], "pass")
+        data["tray_width_m"] = 0.1
+        self.assertEqual(check_cable_tray(data)["fill_comparison"], "not_evaluated_missing_inputs")
+        data["fill_evidence"] = "fill basis"
+        self.assertEqual(check_cable_tray(data)["fill_comparison"], "fail")
+        del data["evidence"]
+        report = check_cable_tray(data)
+        self.assertIsNotNone(report["circuits"][0]["corrected_ampacity_a_total"])
+        self.assertEqual(report["circuits"][0]["comparison"], "not_evaluated_missing_inputs")
+        self.assertEqual(report["fill_comparison"], "not_evaluated_missing_inputs")
+        data["thermal_inventory_complete"] = None
+        self.assertEqual(check_cable_tray(data)["missing_inputs"].count("thermal_inventory_complete"), 1)
+        data["evidence"] = ""
+        with self.assertRaises(InputError):
+            check_cable_tray(data)
+
     def test_duct_mutual_heating_uses_operating_current_and_geometry(self):
         data = duct_config()
         result = check_duct_bank(data)
@@ -134,6 +188,35 @@ class SharedThermalTests(unittest.TestCase):
         with self.assertRaises(InputError):
             check_duct_bank(data)
 
+    def test_incomplete_thermal_inventory_preserves_calculations_without_pass(self):
+        data = duct_config()
+        data["thermal_inventory_complete"] = False
+        result = check_duct_bank(data)
+        self.assertIsNotNone(result["ducts"][0]["corrected_ampacity_a"])
+        self.assertEqual(result["ducts"][0]["comparison"], "inconclusive_incomplete_inventory")
+        data["ducts"][1]["conductor"]["operating_current_a"] = 1000
+        result = check_duct_bank(data)
+        self.assertEqual(result["ducts"][0]["comparison"], "fail")
+
+    def test_reported_ampacity_missing_fields_keep_bank_thermal_result(self):
+        data = duct_config()
+        data["reported_ampacities"] = [{
+            "circuit": "F1", "ampacity_per_set_a": None,
+            "tolerance_a": 1, "evidence": "schedule",
+        }]
+        result = check_duct_bank(data)
+        self.assertEqual(result["ducts"][0]["comparison"], "pass")
+        self.assertEqual(result["reported_ampacity_reviews"][0]["comparison"], "inconclusive_missing_inputs")
+        self.assertIsNone(result["reported_ampacity_reviews"][0]["reported_ampacity_per_set_a"])
+        self.assertIn("reported_ampacities[0].ampacity_per_set_a", result["missing_inputs"])
+        data["reported_ampacities"][0]["ampacity_per_set_a"] = 150
+        data["reported_ampacities"][0]["tolerance_a"] = None
+        result = check_duct_bank(data)
+        self.assertEqual(result["reported_ampacity_reviews"][0]["comparison"], "inconclusive_missing_inputs")
+        data["reported_ampacities"][0]["tolerance_a"] = -1
+        with self.assertRaises(InputError):
+            check_duct_bank(data)
+
     def test_tray_shared_loading_and_fill(self):
         data = tray_config()
         result = check_cable_tray(data)
@@ -149,7 +232,7 @@ class SharedThermalTests(unittest.TestCase):
         self.assertAlmostEqual(result["sum_cable_diameters_m"], 0.22)
         self.assertEqual(result["fill_comparison"], "pass")
         data["fill_inventory_complete"] = False
-        self.assertEqual(check_cable_tray(data)["fill_comparison"], "inconclusive")
+        self.assertEqual(check_cable_tray(data)["fill_comparison"], "inconclusive_incomplete_inventory")
         data["tray_width_m"] = 0.2
         self.assertEqual(check_cable_tray(data)["fill_comparison"], "fail")
 
@@ -159,6 +242,34 @@ class SharedThermalTests(unittest.TestCase):
         result = check_cable_tray(data)
         self.assertEqual(result["circuits"][0]["corrected_ampacity_a_per_set"], 0)
         self.assertEqual(result["circuits"][0]["comparison"], "fail")
+
+    def test_incomplete_tray_inventories_preserve_known_values_without_pass(self):
+        data = tray_config()
+        data["thermal_inventory_complete"] = False
+        data["fill_inventory_complete"] = False
+        result = check_cable_tray(data)
+        self.assertIsNotNone(result["circuits"][0]["corrected_ampacity_a_total"])
+        self.assertEqual(result["circuits"][0]["comparison"], "inconclusive_incomplete_inventory")
+        self.assertEqual(result["fill_comparison"], "inconclusive_incomplete_inventory")
+        data["tray_width_m"] = 0.1
+        self.assertEqual(check_cable_tray(data)["fill_comparison"], "fail")
+        data["circuits"][0]["design_current_a"] = 1000
+        self.assertEqual(check_cable_tray(data)["circuits"][0]["comparison"], "fail")
+
+    def test_missing_tray_fill_criteria_do_not_block_thermal_review(self):
+        data = tray_config()
+        del data["maximum_fill_fraction"]
+        data["fill_inventory_complete"] = None
+        data["fill_evidence"] = None
+        report = check_cable_tray(data)
+        self.assertEqual(report["circuits"][0]["comparison"], "pass")
+        self.assertIsNotNone(report["fill_fraction"])
+        self.assertEqual(report["fill_comparison"], "not_evaluated_missing_inputs")
+        self.assertEqual(report["missing_inputs"], ["fill_evidence", "fill_inventory_complete",
+                                                    "maximum_fill_fraction"])
+        data["maximum_fill_fraction"] = -0.1
+        with self.assertRaises(InputError):
+            check_cable_tray(data)
 
     def test_harness_dispatch(self):
         class FakeSession:
@@ -194,6 +305,13 @@ class SharedThermalTests(unittest.TestCase):
             self.assertEqual(len(report[key]), 2)
             if name == "check_duct_bank":
                 self.assertEqual(report["reported_ampacity_reviews"][0]["comparison"], "below")
+                session.data["evidence"] = None
+                asyncio.run(Agent(session).run_tool(
+                    name, {"input_path": "in.yaml", "output_path": "partial.json"},
+                ))
+                report = json.loads(session.writes["partial.json"])
+                self.assertIn("evidence", report["missing_inputs"])
+                self.assertEqual(report["ducts"][0]["comparison"], "not_evaluated_missing_inputs")
 
 
 if __name__ == "__main__":

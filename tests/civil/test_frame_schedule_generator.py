@@ -32,10 +32,28 @@ def fixture():
     sources["temporary_works_path"] = json.dumps({"zone_lifts": temporary}).encode()
     config.pop("programme_path")
     sources.pop("programme_path")
+    config["additional_role_dependencies"] = {
+        "COL": [], "SCAF": [], "SHOR": ["COL", "SCAF"], "RBAR": ["SHOR"],
+        "POUR": ["RBAR"], "STRK": ["POUR"], "SCST": ["STRK"],
+    }
+    config["role_dependencies_evidence"] = "synthetic sequence"
     return config, sources
 
 
 class FrameScheduleGeneratorTests(unittest.TestCase):
+    def test_additional_ordering_is_supplied_not_assumed(self):
+        config, sources = fixture()
+        config["additional_role_dependencies"]["SCAF"] = ["COL"]
+        result = generate_frame_schedule(config, sources)
+        self.assertEqual(result["additional_role_dependencies"]["SCAF"], ["COL"])
+        rows = list(csv.DictReader(StringIO(result["programme_csv"])))
+        column = next(row for row in rows if row["zone"] == "A" and row["activity_type"] == "COL")
+        scaffold = next(row for row in rows if row["zone"] == "A" and row["activity_type"] == "SCAF")
+        self.assertGreaterEqual(int(scaffold["start_day"]), int(column["finish_day"]))
+        config["additional_role_dependencies"]["COL"] = ["SCST"]
+        with self.assertRaisesRegex(InputError, "role order"):
+            generate_frame_schedule(config, sources)
+
     def test_candidate_covers_activities_and_checks_shared_resources(self):
         config, sources = fixture()
         original = sources["temporary_works_path"]

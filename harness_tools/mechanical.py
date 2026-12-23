@@ -16,7 +16,7 @@ TOOLS = [
         "Screen caller-supplied orthogonal MEP centerlines, or limited candidate axes extracted from selected "
         "IFC4 flow segments, for geometric connectivity candidates and optional independently "
         "transcribed drawing-entry proximity with optional source-image observation records and selected IFC "
-        "port topology, optional selected port-face overlap screens, body vertical-envelope comparisons, and analytic plan-distance row coverage "
+        "port topology, optional port-to-axis-endpoint and selected port-face overlap screens, body vertical-envelope comparisons, and analytic plan-distance row coverage "
         "in IFC mode; or row coverage, elevation bands, "
         "candidate AABB overlaps and optional CRAH, headroom, separation, PDU and sprinkler screens "
         "in caller-supplied centerline mode. "
@@ -29,7 +29,7 @@ TOOLS = [
     tool(
         "analyze_cfd_log",
         "Summarize selected printed OpenFOAM initial residuals and compare a caller-supplied observed "
-        "period with a supplied plume correlation; pseudo-time is not physical time. "
+        "period with a supplied plume correlation, flagging missing inputs; pseudo-time is not physical time. "
         "See engineering/mechanical/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to CFD log review YAML."},
@@ -37,7 +37,7 @@ TOOLS = [
     ),
     tool(
         "review_cfd_configuration",
-        "Compare explicit rules with supported top-level scalar OpenFOAM dictionary entries. "
+        "Compare explicit rules with supported top-level scalar OpenFOAM dictionary entries, flagging missing rule inputs. "
         "Does not inspect the whole case or establish compliance. See engineering/mechanical/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to configuration review YAML."},
@@ -46,7 +46,8 @@ TOOLS = [
     tool(
         "review_cfd_mesh",
         "Compare caller-transcribed mesh identity and turbulence treatments, calculate LES plume "
-        "resolution and optional TKE checks. Does not verify a RANS run or validate physics. "
+        "resolution and optional TKE checks, flagging missing band and TKE inputs. "
+        "Does not verify a RANS run or validate physics. "
         "See engineering/mechanical/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to CFD mesh review YAML."},
@@ -55,7 +56,7 @@ TOOLS = [
     tool(
         "estimate_cfd_runtime",
         "Scale a caller-supplied benchmark and separately track required conditions, time-step and "
-        "Courant margins. Reports serial matrix wall time and uncertainty; not a guaranteed cost. "
+        "Courant margins, flagging missing inputs. Reports serial matrix wall time and uncertainty; not a guaranteed cost. "
         "See engineering/mechanical/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to CFD runtime estimate YAML."},
@@ -64,7 +65,8 @@ TOOLS = [
     tool(
         "analyze_fire_timeseries",
         "Interpolate first observed crossings of caller-supplied temperature-rise criteria in a CSV, "
-        "with explicit time and temperature units and source hash. No extrapolation or certification. "
+        "with explicit time and temperature units and source hash. Flags missing criterion inputs; "
+        "does not infer governance from incomplete criteria. No extrapolation or certification. "
         "See engineering/mechanical/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to fire time-series YAML."},
@@ -73,7 +75,9 @@ TOOLS = [
     tool(
         "compare_fire_validation",
         "Compare a supplied simulation prediction with a test value, signed error, RSS uncertainty "
-        "and supplied acceptance criterion. Amendment documentation is caller-asserted, not verified. "
+        "and supplied acceptance criterion; flags missing inputs and leaves dependent comparisons unevaluated. "
+        "A known-component RSS subtotal is not complete uncertainty when components are missing. "
+        "Amendment documentation is caller-asserted, not verified. "
         "See engineering/mechanical/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to validation comparison YAML."},
@@ -93,6 +97,7 @@ TOOLS = [
         "check_cooling_roof_layout",
         "Check supplied rectangular tower layouts against equipment and framing zones, "
         "average support load, intake, obstruction, cell and basin clearances. "
+        "Missing inventories, load inputs or clearance criteria are flagged; independent checks still run. "
         "Read engineering/mechanical/README.md for scope and limitations.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to roof layout YAML."},
@@ -101,7 +106,8 @@ TOOLS = [
     tool(
         "check_cooling_design",
         "Check coupled full-fan design and one-cell-out cooling conditions, equipment "
-        "flow limits and supplied average roof-support pressures. Read engineering/"
+        "flow limits and supplied average roof-support pressures. Missing support inputs "
+        "are flagged without blocking cooling checks. Read engineering/"
         "mechanical/README.md for inputs and limitations; not design approval.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to cooling design-check YAML."},
@@ -114,7 +120,8 @@ TOOLS = [
         "curves, hose and strainer data. Calculates leg velocities, Darcy/Colebrook head, volumes and "
         "individual skid duty without curve extrapolation. This project method sums only single-leg main "
         "lines, assumes equal flow sharing and applies component rated drops at total circuit flow. "
-        "Source completeness, topology, pressure ratings, power, filtration and safety are not verified. "
+        "Missing source references are reported and qualify the hydraulic screen; source validity, topology, "
+        "pressure ratings, power, filtration and safety are not verified. "
         "See engineering/mechanical/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to flushing hydraulics YAML."},
@@ -124,6 +131,7 @@ TOOLS = [
         "check_cooling_plant_limits",
         "Compare annual cooling-plant makeup and peak coincident demand plus separately "
         "simulated 24-hour design-day makeup and blowdown against supplied limits. "
+        "Missing limits are flagged without blocking other comparisons. "
         "Read engineering/mechanical/README.md for YAML and limitations. Does not "
         "establish design compliance.",
         ["input_path", "output_path"],
@@ -134,6 +142,7 @@ TOOLS = [
         "review_equipment_rental",
         "Apportion caller-supplied equipment daily rates across circuit activities using 24-hour "
         "calendar days, merging same-circuit overlap and flagging simultaneous cross-circuit use. "
+        "Missing rates or activity times are flagged while independent calculations continue. "
         "Does not verify schedule completeness or equipment availability. See engineering/mechanical/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to rental review YAML."},
@@ -141,9 +150,10 @@ TOOLS = [
     ),
     tool(
         "calculate_federal_cooling_lcc",
-        "Price SATURATED-EXIT annual tower reports using supplied electricity, demand, "
+        "Price annual tower reports using a caller-selected water method, electricity, demand, "
         "makeup, blowdown and treatment rates; apply NIST DOE factors and listed capital "
-        "events, and compare to a supplied basic design. Read engineering/mechanical/"
+        "events, and compare to a supplied basic design. Missing annual reports are flagged; "
+        "other complete alternatives can still be priced. Read engineering/mechanical/"
         "README.md for the YAML and limitations. Does not select a compliant design.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to federal cooling cost request YAML."},
@@ -162,7 +172,8 @@ TOOLS = [
     tool(
         "calculate_chiller_eir",
         "Calculate one water-cooled electric EIR chiller operating point from an IDF "
-        "dataset and supplied temperatures and cooling load. Read engineering/mechanical/"
+        "dataset and supplied temperatures and cooling load; missing small-load threshold "
+        "withholds dependent false load and heat rejection. Read engineering/mechanical/"
         "README.md for YAML and limitations. Does not determine equipment compliance.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to chiller point YAML."},
@@ -174,7 +185,8 @@ TOOLS = [
         "YorkCalc temperatures, cubic fan power and fixed-curve pump power. Optional "
         "reset control calculates fan operation; optional chiller_model couples "
         "electric EIR chillers to tower scenarios; optional water_balance estimates "
-        "loss-factor or saturated-exit water use. Read engineering/mechanical/"
+        "water use using an explicitly selected and evidenced method; optional heat_balance_review compares "
+        "supplied cooling loads and compressor power with modeled rejection under an explicit balance. Read engineering/mechanical/"
         "README.md for YAML and limitations.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to annual tower scenario YAML."},
@@ -183,7 +195,8 @@ TOOLS = [
     tool(
         "calculate_york_tower_point",
         "Calculate a single YorkCalc cooling-tower point from a supplied IDF coefficient "
-        "object, heat rejection, water and air flows, and wet bulb. Read "
+        "object, heat rejection, water and air flows, and wet bulb; missing operating inputs "
+        "leave dependent results unknown. Read "
         "engineering/mechanical/README.md for YAML and limits. It does not simulate "
         "controls, chiller performance, water use, annual performance or compliance.",
         ["input_path", "output_path"],
@@ -198,11 +211,11 @@ TOOLS = [
         "id, evidence, initial_cost_usd, periods, and events. Each period requires "
         "start_year, end_year, electricity_kwh, electricity_usd_per_kwh, water_m3, "
         "water_usd_per_m3, maintenance_usd, other_usd, and evidence; periods must cover "
-        "every year exactly once. Optional wastewater_m3 and wastewater_usd_per_m3 "
-        "must be supplied together; otherwise wastewater is excluded unless included "
-        "in other_usd. Optional peak_demand_kw, demand_usd_per_kw_month, and billing_months "
-        "must be supplied together; otherwise demand is excluded unless included in "
-        "other_usd. Optional basic_alternative_id selects an alternative to calculate net savings. "
+        "every year exactly once. Optional wastewater and demand fields can be omitted "
+        "as complete groups to exclude those charges. Partial or null groups are reported "
+        "as missing; known subtotals remain available while complete present value and "
+        "savings are withheld. Optional basic_alternative_id selects an alternative to "
+        "calculate net savings. "
         "Each event requires year, kind ('investment', 'replacement', "
         "'disposal', or 'salvage'), amount_usd, and evidence. Initial costs occur at year 0; annual "
         "costs and events occur at year end. Use verified values in the stated dollar "
@@ -383,6 +396,8 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
     if name == "check_cooling_roof_layout":
       from engineering.mechanical.cooling_towers.roof_layout import check_cooling_roof_layout
 
+      if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
+        raise InputError("output_path must differ from input_path")
       raw = await self.session.read_file(args["input_path"])
       report = check_cooling_roof_layout(yaml.safe_load(raw.decode("utf-8")))
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
@@ -458,11 +473,23 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
       data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
       request = mapping(data.get("factor_request"), "factor_request")
       workbook_path = text(request.get("workbook_path"), "factor_request.workbook_path")
+      output = posixpath.normpath(self.path(args["output_path"]))
+      protected_paths = {posixpath.normpath(self.path(args["input_path"])),
+                         posixpath.normpath(self.path(workbook_path))}
+      for index, raw_item in enumerate(sequence(data.get("alternatives"), "alternatives")):
+          item = mapping(raw_item, f"alternatives[{index}]")
+          if item.get("annual_report_path") is not None:
+              path = text(item["annual_report_path"], f"alternatives[{index}].annual_report_path")
+              protected_paths.add(posixpath.normpath(self.path(path)))
+      if output in protected_paths:
+          raise InputError("output_path must differ from input, workbook and annual report paths")
       workbook = await self.session.read_file(workbook_path)
       annual_reports = {}
       for index, raw_item in enumerate(sequence(data.get("alternatives"), "alternatives")):
           item = mapping(raw_item, f"alternatives[{index}]")
-          path = text(item.get("annual_report_path"), f"alternatives[{index}].annual_report_path")
+          if item.get("annual_report_path") is None:
+              continue
+          path = text(item["annual_report_path"], f"alternatives[{index}].annual_report_path")
           if path not in annual_reports:
               annual_reports[path] = json.loads(await self.session.read_file(path))
       report = calculate_federal_cooling_lcc(data, workbook, annual_reports)

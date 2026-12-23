@@ -11,7 +11,7 @@ from engineering.common.validation import InputError
 from engineering.electrical.cable_design.cable_constraints import check_cable_constraints
 from engineering.electrical.cable_design.cable_constraints import check_common_cable_constraints
 from engineering.electrical.cable_design.cable_cost import calculate_cable_cost
-from engineering.electrical.cable_design.cable_selection import screen_raceway_candidates
+from engineering.electrical.cable_design.cable_selection import _candidate_status, screen_raceway_candidates
 from harness import Agent
 
 
@@ -43,6 +43,62 @@ def example():
 
 
 class CableConstraintTests(unittest.TestCase):
+    def test_missing_common_or_terminal_evidence_preserves_independent_geometry(self):
+        data = example()
+        del data["terminals"][0]["evidence"]
+        report = check_cable_constraints(data)
+        self.assertIn("terminals[0].evidence", report["missing_inputs"])
+        self.assertEqual(report["egc_required_area_cmil"], 20000)
+        self.assertEqual(report["egc_area_comparison"], "pass")
+        self.assertEqual(report["terminals"][0]["size_comparison"], "not_evaluated_missing_inputs")
+        self.assertEqual(report["terminals"][1]["size_comparison"], "pass")
+        self.assertEqual(report["jam_comparison"], "fail")
+        data["terminals"][0]["evidence"] = "schedule"
+        data["evidence"] = None
+        report = check_cable_constraints(data)
+        self.assertEqual(report["egc_required_area_cmil"], 20000)
+        self.assertEqual(report["egc_area_comparison"], "not_evaluated_missing_inputs")
+        self.assertEqual(report["terminals"][0]["size_comparison"], "not_evaluated_missing_inputs")
+        self.assertEqual(report["jam_comparison"], "fail")
+        data["evidence"] = ""
+        with self.assertRaises(InputError):
+            check_cable_constraints(data)
+
+    def test_missing_raceway_conductor_evidence_preserves_known_supported_failures(self):
+        data = example()
+        data["raceway"]["conductors"][0]["evidence"] = None
+        report = check_cable_constraints(data)
+        self.assertAlmostEqual(report["raceway_fill_fraction"], 2.4 / 7)
+        self.assertEqual(report["jam_ratio"], 3)
+        self.assertEqual(report["jam_comparison"], "not_evaluated_missing_inputs")
+        self.assertEqual(report["raceway_fill_comparison"], "not_evaluated_missing_inputs")
+        self.assertEqual(report["raceway_reference_size_comparison"], "pass")
+        self.assertEqual(report["egc_area_comparison"], "pass")
+        data["raceway"]["conductors"][0].update(diameter_in=4, area_sq_in=4)
+        report = check_cable_constraints(data)
+        self.assertEqual(report["raceway_fill_comparison"], "not_evaluated_missing_inputs")
+        self.assertEqual(report["individual_conductor_fit_comparison"], "not_evaluated_missing_inputs")
+        data["raceway"]["conductors"][0].update(diameter_in=1, area_sq_in=0.8)
+        data["raceway"]["conductors"].append({
+            "description": "verified oversize", "count": 1, "diameter_in": 4,
+            "area_sq_in": 4, "evidence": "verified data",
+        })
+        report = check_cable_constraints(data)
+        self.assertEqual(report["raceway_fill_comparison"], "fail")
+        self.assertEqual(report["individual_conductor_fit_comparison"], "fail")
+        data["raceway"]["evidence"] = None
+        report = check_cable_constraints(data)
+        self.assertEqual(report["raceway_fill_comparison"], "not_evaluated_missing_inputs")
+        self.assertEqual(report["individual_conductor_fit_comparison"], "not_evaluated_missing_inputs")
+        self.assertEqual(report["egc_area_comparison"], "pass")
+        data["raceway"]["evidence"] = ""
+        with self.assertRaises(InputError):
+            check_cable_constraints(data)
+        data["raceway"]["evidence"] = "rule"
+        data["raceway"]["conductors"][0]["evidence"] = ""
+        with self.assertRaises(InputError):
+            check_cable_constraints(data)
+
     def test_grounding_terminals_and_jam(self):
         data = example()
         result = check_cable_constraints(data)
@@ -121,6 +177,14 @@ class CableConstraintTests(unittest.TestCase):
             ))
             self.assertIn("Checker status: partial", message)
             self.assertIn(key, json.loads(session.writes["out.json"]))
+        cost["lines"][0]["material_usd_per_unit"] = None
+        session = FakeSession(cost)
+        asyncio.run(Agent(session).run_tool(
+            "calculate_cable_cost", {"input_path": "in.yaml", "output_path": "out.json"},
+        ))
+        report = json.loads(session.writes["out.json"])
+        self.assertIn("lines[0].material_usd_per_unit", report["missing_inputs"])
+        self.assertIsNone(report["listed_installed_usd"])
 
     def test_common_constraints_do_not_require_raceway(self):
         data = example()
@@ -130,6 +194,48 @@ class CableConstraintTests(unittest.TestCase):
         self.assertEqual(result["terminals"][1]["count_comparison"], "pass")
         data["terminals"][1]["maximum_conductor_area_cmil"] = 200000
         self.assertEqual(check_common_cable_constraints(data)["terminals"][1]["size_comparison"], "fail")
+
+    def test_missing_grounding_and_terminal_inputs_preserve_independent_results(self):
+        data = example()
+        del data["raceway"]
+        data["ampacity_only_phase_area_cmil"] = None
+        del data["terminals"][0]["maximum_conductor_area_cmil"]
+        result = check_common_cable_constraints(data)
+        self.assertIsNone(result["egc_required_area_cmil"])
+        self.assertEqual(result["egc_area_comparison"], "not_evaluated_missing_inputs")
+        self.assertEqual(result["terminals"][0]["size_comparison"], "not_evaluated_missing_inputs")
+        self.assertEqual(result["terminals"][0]["count_comparison"], "pass")
+        self.assertEqual(result["terminals"][1]["size_comparison"], "pass")
+        data["selected_egc_area_cmil"] = 9999
+        self.assertEqual(check_common_cable_constraints(data)["egc_area_comparison"], "fail")
+        data["terminals"] = None
+        result = check_common_cable_constraints(data)
+        self.assertIsNone(result["terminals"])
+        self.assertIn("terminals", result["missing_inputs"])
+        data["terminals"] = []
+        with self.assertRaisesRegex(InputError, "both circuit ends"):
+            check_common_cable_constraints(data)
+
+    def test_partial_raceway_does_not_treat_known_fill_as_complete(self):
+        data = example()
+        data["raceway"]["conductors"][0]["area_sq_in"] = None
+        data["raceway"]["conductors"].append({
+            "description": "extra", "count": 1, "diameter_in": 4,
+            "area_sq_in": 4, "evidence": "vendor",
+        })
+        result = check_cable_constraints(data)
+        self.assertIsNone(result["raceway_fill_fraction"])
+        self.assertAlmostEqual(result["known_raceway_fill_fraction"], 4 / 7)
+        self.assertEqual(result["raceway_fill_comparison"], "fail")
+        self.assertEqual(result["individual_conductor_fit_comparison"], "fail")
+        self.assertEqual(result["egc_area_comparison"], "pass")
+        data["raceway"]["fill_limit_fraction"] = None
+        self.assertEqual(check_cable_constraints(data)["raceway_fill_comparison"], "not_evaluated_missing_inputs")
+        del data["raceway"]
+        result = check_cable_constraints(data)
+        self.assertIn("raceway", result["missing_inputs"])
+        self.assertEqual(result["egc_area_comparison"], "pass")
+        self.assertEqual(result["jam_comparison"], "not_evaluated_missing_inputs")
 
 
 class CableCostTests(unittest.TestCase):
@@ -155,6 +261,70 @@ class CableCostTests(unittest.TestCase):
         self.assertEqual(result["quantity_break"], "inconclusive")
         self.assertFalse(result["complete_project_total"])
         self.assertEqual(result["listed_installed_usd"], "228")
+        self.assertEqual(result["listed_cost_status"], "provisional_undiscounted")
+
+    def test_partial_costs_do_not_hide_unknown_discount_or_totals(self):
+        data = {
+            "evidence": "synthetic", "inventory_complete": True,
+            "quantity_break_ft": 100, "conductor_discount_fraction": 0.1,
+            "lines": [
+                {"id": "phase", "category": "conductor", "quantity": 60,
+                 "material_usd_per_unit": 1, "labor_usd_per_unit": 1, "evidence": "synthetic"},
+                {"id": "ground", "category": "conductor", "quantity": None,
+                 "material_usd_per_unit": 1, "labor_usd_per_unit": 1, "evidence": "synthetic"},
+                {"id": "ends", "category": "termination", "quantity": 2,
+                 "material_usd_per_unit": 10, "labor_usd_per_unit": 5, "evidence": "synthetic"},
+            ],
+        }
+        result = calculate_cable_cost(data)
+        self.assertEqual(result["missing_inputs"], ["lines[1].quantity"])
+        self.assertEqual(result["known_conductor_length_ft"], "60")
+        self.assertIsNone(result["conductor_length_ft"])
+        self.assertEqual(result["quantity_break"], "inconclusive")
+        self.assertIsNone(result["lines"][0]["installed_usd"])
+        self.assertEqual(result["lines"][2]["installed_usd"], "30")
+        self.assertEqual(result["available_listed_material_usd"], "20")
+        self.assertIsNone(result["listed_installed_usd"])
+        self.assertEqual(result["listed_cost_status"], "incomplete")
+        self.assertFalse(result["complete_project_total"])
+        data["lines"][0]["quantity"] = 100
+        result = calculate_cable_cost(data)
+        self.assertEqual(result["quantity_break"], "applies")
+        self.assertEqual(result["lines"][0]["installed_usd"], "180.0")
+        self.assertIsNone(result["listed_installed_usd"])
+        data["lines"][1]["quantity"] = 0
+        data["lines"][1]["material_usd_per_unit"] = None
+        result = calculate_cable_cost(data)
+        self.assertEqual(result["conductor_length_ft"], "100")
+        self.assertIsNone(result["listed_material_usd"])
+        self.assertEqual(result["listed_labor_usd"], "100.0")
+        data["lines"][1]["material_usd_per_unit"] = 1
+        self.assertTrue(calculate_cable_cost(data)["complete_project_total"])
+        data["lines"][1]["quantity"] = None
+        data["lines"][0]["labor_usd_per_unit"] = -1
+        with self.assertRaises(InputError):
+            calculate_cable_cost(data)
+
+    def test_missing_discount_and_threshold_are_not_invented(self):
+        data = {
+            "evidence": "synthetic", "inventory_complete": True,
+            "quantity_break_ft": 100, "conductor_discount_fraction": None,
+            "lines": [{"id": "phase", "category": "conductor", "quantity": 50,
+                       "material_usd_per_unit": 1, "labor_usd_per_unit": 1, "evidence": "synthetic"}],
+        }
+        result = calculate_cable_cost(data)
+        self.assertEqual(result["quantity_break"], "not_reached")
+        self.assertEqual(result["listed_installed_usd"], "100")
+        self.assertFalse(result["complete_project_total"])
+        data["lines"][0]["quantity"] = 100
+        result = calculate_cable_cost(data)
+        self.assertEqual(result["quantity_break"], "applies")
+        self.assertIsNone(result["listed_installed_usd"])
+        del data["quantity_break_ft"]
+        data["conductor_discount_fraction"] = 0.1
+        self.assertIsNone(calculate_cable_cost(data)["listed_installed_usd"])
+        data["conductor_discount_fraction"] = 0
+        self.assertEqual(calculate_cable_cost(data)["listed_installed_usd"], "200")
 
 
 def selection_example():
@@ -185,14 +355,70 @@ def selection_example():
 
 
 class CandidateScreenTests(unittest.TestCase):
+    def test_missing_evidence_cannot_become_a_passing_candidate(self):
+        data = selection_example()
+        del data["candidates"][1]["raceway_check"]["candidate_evidence"]
+        report = screen_raceway_candidates(data)
+        self.assertEqual(report["candidates"][1]["implemented_checks"], "inconclusive")
+        self.assertIsNone(report["lowest_cost_passing_candidate"])
+        self.assertEqual(report["lowest_priced_confirmed_passing_candidate"], "higher")
+
     def test_selects_only_supplied_passing_options(self):
         data = selection_example()
         self.assertEqual(screen_raceway_candidates(data)["lowest_cost_passing_candidate"], "lower")
         data["candidates"][1]["constraints"]["raceway"]["inventory_complete"] = False
         result = screen_raceway_candidates(data)
         self.assertEqual(result["candidates"][1]["implemented_checks"], "inconclusive")
-        self.assertEqual(result["lowest_cost_passing_candidate"], "higher")
+        self.assertEqual(result["ranking_status"], "inconclusive")
+        self.assertIsNone(result["lowest_cost_passing_candidate"])
+        self.assertEqual(result["lowest_priced_confirmed_passing_candidate"], "higher")
         data["candidates"][0]["raceway_check"]["design_current_a"] = 500
+        with self.assertRaisesRegex(InputError, "same circuit"):
+            screen_raceway_candidates(data)
+
+    def test_missing_cost_preserves_checks_without_claiming_an_optimum(self):
+        data = selection_example()
+        del data["candidates"][0]["installed_cost_usd"]
+        data["candidates"][0]["cost_evidence"] = None
+        result = screen_raceway_candidates(data)
+        self.assertEqual(result["candidates"][0]["implemented_checks"], "pass")
+        self.assertEqual(result["ranking_status"], "inconclusive")
+        self.assertEqual(result["unpriced_passing_candidate_ids"], ["higher"])
+        self.assertEqual(result["lowest_priced_confirmed_passing_candidate"], "lower")
+        self.assertIsNone(result["lowest_cost_passing_candidate"])
+        self.assertIn("candidates[0].installed_cost_usd", result["missing_inputs"])
+        data["candidates"][0]["installed_cost_usd"] = 0
+        self.assertEqual(screen_raceway_candidates(data)["ranking_status"], "inconclusive")
+        data["candidates"][0]["cost_evidence"] = "documented zero cost"
+        self.assertEqual(screen_raceway_candidates(data)["lowest_cost_passing_candidate"], "higher")
+        data["candidates"][0]["cost_evidence"] = None
+        data["candidates"][0]["constraints"]["egc_material"] = "aluminum"
+        result = screen_raceway_candidates(data)
+        self.assertEqual(result["ranking_status"], "ranked")
+        self.assertEqual(result["lowest_cost_passing_candidate"], "lower")
+        data["candidates"][0]["installed_cost_usd"] = -1
+        with self.assertRaises(InputError):
+            screen_raceway_candidates(data)
+
+    def test_unknown_comparison_cannot_become_candidate_pass(self):
+        candidate = screen_raceway_candidates(selection_example())["candidates"][0]
+        candidate["raceway"]["ampacity_comparison"] = "not_evaluated_missing_inputs"
+        self.assertEqual(_candidate_status(candidate["raceway"], candidate["constraints"], check_upstream=True),
+                         "inconclusive")
+        candidate["constraints"]["egc_area_comparison"] = "fail"
+        self.assertEqual(_candidate_status(candidate["raceway"], candidate["constraints"], check_upstream=True),
+                         "fail")
+
+    def test_partial_checker_results_do_not_win_candidate_screen(self):
+        data = selection_example()
+        data["candidates"][1]["raceway_check"]["ambient_c"] = None
+        del data["candidates"][1]["constraints"]["terminals"]
+        result = screen_raceway_candidates(data)
+        self.assertEqual(result["candidates"][1]["implemented_checks"], "inconclusive")
+        self.assertIsNone(result["lowest_cost_passing_candidate"])
+        self.assertEqual(result["lowest_priced_confirmed_passing_candidate"], "higher")
+        self.assertEqual(result["candidates"][1]["raceway"]["circuit_drop_comparison"], "pass")
+        data["candidates"][1]["raceway_check"]["design_current_a"] = 201
         with self.assertRaisesRegex(InputError, "same circuit"):
             screen_raceway_candidates(data)
 

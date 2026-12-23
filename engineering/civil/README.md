@@ -11,11 +11,19 @@ stress distribution `Q / ((B + z)(L + z))` with `strain = stress / Es`. Depths
 are measured below the footing bearing surface in ft, loads are net service
 loads in kip, and moduli are ksf. Specify the project integration depth as
 the greater of `minimum_depth_ft` and `width_depth_factor * width_ft`; each
-layer's bottom is cumulative. A profile that does not reach that depth gives
-an inconclusive footing and pair comparison. Layers are integrated using
+layer's bottom is cumulative. A profile that does not reach that depth leaves
+the complete settlement null, but the contribution through the known profile
+depth is reported as `settlement_lower_bound_in`. This lower bound can establish
+a limit exceedance, never a pass; adjacent-pair comparisons remain inconclusive.
+Layers are integrated using
 uniform depth increments of `step_ft` (the last may be shorter). Each
 increment uses the modulus at its midpoint; a midpoint exactly on an
 interface uses the lower layer.
+If one footing's `net_service_load_kip` is omitted or null, other footing
+settlements and complete adjacent pairs are still calculated. That footing's
+settlement and integrated layer contributions remain null; geometry-only
+checks such as pier area replacement can still run, but its load-dependent
+checks are not evaluated. Its missing load is listed in `missing_inputs`.
 
 ```yaml
 basis_evidence: "synthetic method and criteria"
@@ -57,12 +65,19 @@ specified integration depth; increments crossing treatment depth are split.
 All integration increments are also split at supplied soil-layer boundaries
 before applying each layer's modulus.
 The two components are summed and compared to the supplied settlement limit.
+For an incomplete profile, the lower-zone result is retained as a known lower
+bound while the complete lower-zone value remains null.
 Area and pier-stress comparisons use only the supplied criteria. Full soil
 profile coverage is still required; an incomplete profile is inconclusive.
 Select and substantiate all assumptions and criteria for the actual project.
 
 For adjacent footing reviews, supply `pairs` entries with `first`, `second`,
-`spacing_ft`, and `evidence`. The tool does not verify that all footings and
+`spacing_ft`, and `evidence`. Settlement, angular distortion and pier
+calculations remain available if their corresponding limits are omitted or
+null; missing limit paths are listed in `missing_inputs`, and comparisons
+requiring them are `not_evaluated_missing_limit`. An incomplete profile still
+prevents a complete settlement or pair distortion result.
+The tool does not verify that all footings and
 adjacent pairs are supplied, nor account for overlapping pressure bulbs.
 It assumes all piers lie wholly within the footing without overlap; it does not
 verify pier layout, spacing or treatment depth, bearing, groundwater,
@@ -113,6 +128,13 @@ uplift resistance as `factor * (dead + footing + soil)`, and eccentricity as
 `net moment / vertical force`. It compares each result with the supplied
 criterion. A zero sliding or uplift demand gives a null factor of safety,
 not an infinite number or a full design pass.
+Omitted or null cases and numerical inputs are listed in `missing_inputs`
+records with their `path`, omitted/null `state`, and dependent result in
+`required_for`. Available resistance components and other independent cases
+still run. The sliding and uplift results include `known_resistance_subtotal_kip`
+for resistance contributions computable from available inputs. This subtotal is
+not a complete resistance: missing inputs keep the full resistance, factor of
+safety and dependent comparison unavailable (`not_evaluated`).
 
 Choose and substantiate all combinations, criteria, force directions and soil
 parameters from the governing project documents. This partial screen does not
@@ -162,16 +184,21 @@ bond:
 
 Set original quantity and amount to null for an added plan item. A null
 planned quantity retains an existing quantity; `ceil_ft` rounds only a
-supplied planned quantity up to whole feet. `unit_rate` requires a scheduled
-rate and calculates quantity times rate, rounded half-up to the supplied
+supplied planned quantity up to whole feet. `unit_rate` calculates quantity
+times the scheduled rate, rounded half-up to the supplied
 `extension_rounding` (`cent` or `dollar`). `actual`
 and `unmatched` retain the carried amount; only `unmatched` raises a schedule
 flag. An added item lacking a price or quantity makes subtotal and bond
 inconclusive and sets `status` to `incomplete`. `unresolved_row_ids` lists
 those items; `known_amounts_subtotal` sums only rows with known amounts, or is
 null if none are known. This separate partial sum is not a complete subtotal or
-a bond basis, and does not treat excluded items as zero. For no bond calculation
-set `bond: null`. Monetary results and
+a bond basis, and does not treat excluded items as zero. A missing or null
+scheduled rate for `unit_rate` leaves that row unresolved but preserves other
+rows; `missing_unit_rate_row_ids` identifies those rows. For no bond
+calculation set `bond: null`. When a bond calculation is
+requested, missing bond parameters are listed in `missing_bond_inputs`;
+subtotal and unrounded bond remain available when their respective inputs are
+known, while dependent values stay null. Monetary results and
 quantities are decimal strings; the caller must select and substantiate the
 bond multiplier, other-section total and rounding method (`up` or `nearest`).
 
@@ -201,17 +228,22 @@ flow_basis: unknown
 flow_basis_evidence: "synthetic scenario without established discharge"
 ```
 
-Use null for an unknown routed water surface or design discharge. Verify
+Omitted or null crest length, weir coefficient, freeboard requirement, routed
+water surface or design discharge are listed in `missing_inputs` records with
+their `path`, omitted/null `state`, and `required_for` result. Available
+independent geometry remains reported; dependent comparisons are inconclusive.
+Verify
 coefficient applicability and datum. This does not assess tailwater,
 submergence, approach velocity, apron protection, downstream conveyance,
 adopted criteria or approvals. A stage/capacity comparison is not a design.
-The optional `flow_basis` and `flow_basis_evidence` must be supplied together.
-Use `spillway_discharge` only for an explicitly supported spillway discharge
-at the supplied stage, `basin_inflow` for incoming flow, or `unknown`. A
-missing basis is treated as unknown. Only `spillway_discharge` enables the
-flow-capacity comparison; the capacity itself remains conditional and
-calculated when a stage is provided. This intentionally changes legacy
-inputs: a flow without a declared basis no longer receives a capacity
+The optional `flow_basis` and `flow_basis_evidence` may both be omitted to
+leave the basis unknown. If either is supplied or null, a missing counterpart
+is listed in `missing_inputs`. Use `spillway_discharge` only for an explicitly
+supported spillway discharge at the supplied stage, `basin_inflow` for incoming
+flow, or `unknown`. A comparison requires both a `spillway_discharge` basis and
+its evidence; otherwise the conditional capacity remains available but the
+flow comparison is inconclusive. This intentionally changes legacy inputs: a
+flow without a declared and evidenced basis no longer receives a capacity
 comparison. Do not equate inflow, controlled outlet release and emergency
 spillway flow or infer overtopping without routing. The positive-flow
 freeboard check assumes the supplied criterion applies at the spillway flow
@@ -243,8 +275,13 @@ For each supplied head the tool computes uplift as water unit weight times the
 positive height of head above the aquifer top. It compares factored plug
 weight to uplift and reports the limiting head for the supplied safety factor.
 At or below aquifer top, the output reports zero pressure **in this simplified
-model**, rather than an infinite numeric factor of safety. Unknown heads are
-inconclusive. The calculated limit is not an operating trigger.
+model**, rather than an infinite numeric factor of safety. Omitted or null
+scenario heads and global numeric inputs are listed in `missing_inputs` records
+with their path, omitted/null state, and dependent result. Missing scenario
+heads remain inconclusive while other scenarios run. The calculated limit is
+not an operating trigger. Scenario pressure can still be calculated from known
+head, aquifer elevation and water unit weight when plug-resistance inputs are
+incomplete; dependent factors, limits and comparisons remain inconclusive.
 
 This assumes a uniform intact plug and a drained excavation; it does not verify
 source evidence, pumping, monitoring, seepage, piping, wall and anchor
@@ -291,6 +328,16 @@ minus unfactored passive load divided by its safety factor; the axial anchor
 load uses the supplied spacing and angle below horizontal. Bond capacity uses
 the cylindrical hole perimeter, bond length and supplied bond stress. The tool
 also reports bond start/end elevations and depth below the assumed soil layer.
+If driving load, passive load or its safety factor is unavailable, omit that
+field or set it to `null`. The report lists the missing inputs, retains
+independently calculable geometry and bond capacity, and leaves dependent
+reaction and bond comparisons inconclusive. Each record identifies its `path`,
+whether the value was `omitted` or explicitly `null`, and the result it blocks
+in `required_for`.
+Bond stress and required bond factor may also be omitted or set to `null`.
+Missing bond stress leaves capacity unavailable but preserves the anchor-load
+calculation; missing required factor preserves capacity and factor of safety,
+but leaves the bond comparison inconclusive.
 If the toe extends below that layer, bond comparison is inconclusive because
 the supplied passive reaction may be inappropriate. The optional
 `undrained_strength_reference` compares an adopted strength with a
@@ -304,6 +351,10 @@ The optional `undrained_clay_toe_model` independently screens a specified
 uniform net clay pressure `4su - vertical_overburden` over the embedment in
 the assumed layer. It reports the clay contribution and moment about the
 anchor, divided by the caller-supplied driving moment about that same anchor.
+Omitted or null toe-model inputs are listed in `missing_inputs`; available
+pressure, resistance and moment are retained, and dependent comparisons
+remain inconclusive without blocking the separate anchor/bond check. These
+records use the same `path`, `state`, and `required_for` fields.
 It is a sensitivity calculation, not a recalculation of the passive load used
 for the separate anchor/bond check. If the toe crosses the layer bottom, the
 reported clay contribution excludes the other stratum and the toe comparison
@@ -333,10 +384,16 @@ segments:
   - {id: "S2", length_ft: null, trees: null, evidence: "not yet reviewed"}
 ```
 
-Missing lengths or counts are `null`; an incomplete inventory prevents a
+Missing lengths, counts, irrigation rates, or baselines can be omitted or set
+to `null`; each `missing_inputs` record identifies the input `path`, whether it
+was `omitted` or `null`, and the result it blocks in `required_for`. An
+incomplete inventory prevents a
 definitive count comparison and `additional_trees` is null. The separately
 reported `conditional_count_shortfall` is arithmetic for the supplied data,
 not a verified project requirement.
+`known_length_subtotal_ft` and `known_trees_subtotal` sum only supplied segment
+values; they are null if no corresponding values are known and are not complete
+inventory totals when any segment value is missing.
 
 `comparison_scope` defaults to `aggregate`, which permits trees on one segment
 to offset a count shortfall on another. Where the source requires each
@@ -355,10 +412,13 @@ irrigation:
   evidence: "supplied annual per-tree rate and baseline"
 ```
 
-For a complete inventory, the tool estimates the annual addition and, if a
-baseline is provided, the revised total in US gallons and acre-feet. It assumes
-each added tree uses the supplied rate and the baseline excludes additions.
-Incomplete inventories leave these estimates null. The calculation does not
+For a complete inventory, the tool estimates the annual addition when the
+per-tree rate is supplied and, if a baseline is provided, the revised total in
+US gallons and acre-feet. Missing or null irrigation rate and baseline values
+are listed in `missing_inputs`; the known calculation remains available, while
+the total is null unless both components are known. It assumes each added tree
+uses the supplied rate and the baseline excludes additions. Incomplete
+inventories leave additional-demand estimates null. The calculation does not
 establish actual planting, eligible frontage, species, utilities, water supply,
 seasonal demands or approval. It does not authenticate source documents.
 
@@ -405,11 +465,17 @@ points:
     evidence: "synthetic point and depth"
 ```
 
-The report lists each supplied footing's contribution and, only when every
-declared footing is present, their total. Missing footings do not become zero.
-Overlapping rectangles, unsupported numerical ranges and zero depth are
-rejected. The declared schedule may itself omit important loads; a calculated
-total does not prove completeness.
+The report lists each calculable footing contribution and, only when every
+declared footing has complete geometry and net pressure, their total. Missing
+footings, pressures and geometry are listed separately and do not become zero;
+`known_contribution_subtotal_psf` sums only listed contributions and is null
+when no contribution can be calculated. It is not a complete total when any
+declared footing input is missing.
+`missing_geometry_fields` identifies the unavailable dimensions or coordinates
+for each affected footing. Overlap is checked between footings with complete
+geometry; an incomplete footing's overlap cannot be checked. Detected overlaps,
+unsupported numerical ranges and zero depth are rejected. The declared schedule
+may itself omit important loads; a calculated total does not prove completeness.
 
 `review_staged_consolidation` is a conditional one-dimensional linear
 time-response model. It assumes instantaneous positive stress increments,
@@ -418,7 +484,7 @@ unchanged single- or double-drainage boundaries across all stages. It linearly
 superposes caller-supplied **ultimate primary settlement increments**, not
 raw stress increments. The positive stage stress increases must represent a
 uniform initial excess pore-pressure increase through the layer. The helper
-requires the settlement-to-stress ratios of all supplied stages to agree
+requires the known settlement-to-stress ratios of supplied stages to agree
 within 0.1%, consistent with its constant-compressibility assumption, but does
 not independently derive or verify those values. An independently justified linear model and dated,
 quantified stages are required; do not apply this superposition as a general
@@ -450,8 +516,22 @@ assessment_dates: ["2025-04-11"]
 
 `history_basis` is `actual`, `design_scenario`, or `unknown`. A complete
 history cannot have an unknown basis; when the history is declared incomplete
-or a declared stage is missing, the output settlement is null. A complete
-declaration is not independently checked. The model uses `Hdr = H` for
+or a declared stage is missing, `primary_settlement_mm` remains null. Any
+supplied stages are still calculated individually and summed as
+`supplied_stage_subtotal_mm`; this is only a subtotal for those stages, not an
+estimate of the complete history. Stage dates, increments and their evidence
+may also be omitted or null; `missing_stage_inputs` lists the missing paths.
+The report also provides structured `missing_inputs` records with each path,
+whether the value was omitted or null, and the calculation or completeness
+decision that depends on it. A required stage with no supplied record appears
+there as well as in `missing_stage_ids`. The legacy `missing_stage_inputs`
+path list remains for compatibility.
+Available dates still produce time factors and degrees of consolidation, and
+available dated settlement increments produce conditional contributions.
+Their subtotal excludes unavailable contributions and is null if none can be
+calculated. The complete-history result remains null until every declared stage
+and its inputs and evidence are supplied. A complete declaration is not
+independently checked. The model uses `Hdr = H` for
 single drainage and `H/2` for double drainage, with `Tv = cv * elapsed_days /
 Hdr²`. Use consistent units: `1 cm²/s = 8.64 m²/day`. It does not derive staged
 loads, infer time-to-limit or stabilization, handle unloading, gradual loading,
@@ -460,9 +540,18 @@ observed monitoring baseline.
 
 `geotechnical/geotechnical_checks.py` estimates 1-D primary consolidation settlement by
 both a single-case calculator and a multi-footing review helper. The user/model
-must provide evidence-backed soil parameters, per-layer stress increases,
-footing inputs, comparison criteria, and monitoring readings as applicable.
-Evidence references are recorded but are not independently validated.
+must provide evidence-backed soil parameters and per-layer stress increases.
+The single-case calculator can report primary settlement when its comparison
+limit is absent; the limit comparison is not assessed until the limit, its
+evidence, and its numeric provenance are all supplied. For the multi-footing
+review, provide footing inputs, comparison criteria, and monitoring readings as
+applicable. Evidence references are recorded but are not independently
+validated.
+
+For these partial-input reports, each `missing_inputs` record identifies a
+`path`, whether the value was `omitted` or explicitly `null`, and the
+`required_for` result. Explicit zero remains a supplied value where the
+calculation permits it; invalid present values are rejected.
 
 Every numeric input requires a `numeric_provenance` record. It identifies the
 source file and page/sheet/cell locator, the value and unit as reported, the
@@ -520,8 +609,15 @@ as `incomplete`, never treated as zero. Monitoring summaries do not determine
 whether settlement has stabilized.
 Combining immediate and primary components assumes they are distinct and use
 compatible footing and load bases; the helper cannot verify that assumption.
-Numeric provenance is required for the criteria, immediate-settlement values,
-pair spacings, monitoring readings, and layer inputs.
+Numeric provenance is required for supplied criteria, immediate-settlement
+values, pair spacings, monitoring readings, and layer inputs.
+Total and differential settlement limits and their evidence can be omitted
+independently. Provenance may be omitted for a supplied criterion; provenance
+without a corresponding criterion value is rejected. The report still
+calculates available footing components, combined settlements, pair
+differences, and monitoring rates; it marks only comparisons that depend on
+the missing criterion or provenance as not assessed. A supplied invalid limit
+still raises an input error.
 
 For each footing with layer calculations, declare `stress_scope` with `kind`, `evidence`,
 `load_basis`, and `load_basis_evidence`. With `kind: footing`, include the
@@ -973,6 +1069,10 @@ The checker:
 - Checks each zone-lift's strike age against its mix's early-strike age when
   reshored, or full-strength age otherwise, and checks the declared reshore
   installation and removal window.
+- A zone-lift that references a missing mix row retains its independent
+  schedule and resource checks, but its strength-age comparisons are
+  inconclusive. The report lists the missing mix, and an otherwise-on-time
+  completion comparison is inconclusive rather than a pass.
 - Reports overlapping activity spans for separate lifts in the same zone.
   For each day it totals issued crane hours divided evenly over issued
   duration, running activities as gangs, original shoring, scaffold face,
@@ -996,6 +1096,8 @@ itself evidence of actual elapsed concrete curing time.
 Missing work is **not** silently treated as passing or simulated at a
 peak day: incomplete or inconsistent activity, temporary-works or dependency
 inputs make the daily resource and completion comparisons `inconclusive`.
+Missing mix rows do not suppress daily resource calculations, which do not use
+mix strength ages.
 The report does not verify candidate workspace volumes, the occupancy report,
 shoring and scaffold capacities or geometry, bracing, crane capacity and
 clearances, protective decks, regulatory citations, site conditions,
@@ -1015,6 +1117,13 @@ independently review these inputs before relying on the result. The activity
 schedule must also contain `crew_type`; the zone work schedule must include
 `scaffold_height_ft` and `clear_height_ft`.
 
+Supply `role_dependencies_evidence` and `additional_role_dependencies`, a
+mapping containing all seven supported roles (`COL`, `SCAF`, `SHOR`, `RBAR`,
+`POUR`, `STRK`, `SCST`). Each value is a list of additional predecessor
+roles supported by the evidence. Dependencies must precede the dependent
+role in that order. Empty lists add no dependencies; issued activity
+predecessors and the generator's other construction constraints still apply.
+
 The JSON output contains `programme_csv` and `occupancy_report_csv` as CSV
 text, `temporary_works_with_reshore_dates`, and the partial
 `programme_review`. It does not write or overwrite the candidate's source
@@ -1026,8 +1135,8 @@ works. Crew values identify types, not actual gang assignments.
 The bounded greedy search tries up to 32 deterministic zone orderings,
 reserving entire zone-lift intervals against the same daily resource and
 age conventions used by `check_frame_programme`. It requires all work to
-fit within the stated deadline, including reshore removal. It adds conservative
-internal activity ordering and computes workspace volume using the selected
+fit within the stated deadline, including reshore removal. It applies the
+supplied additional ordering and computes workspace volume using the selected
 scaffold width and issued geometry. A failed search is an explicit error,
 not proof that no feasible schedule exists. A successful result is
 `candidate_not_approved`: the check covers only selected scheduling
@@ -1076,6 +1185,9 @@ lowercase field names in the task's temporary-works schema, with `zone_lifts`
 keyed by ID. Every proposed zone needs the shoring, scaffold, bracing and crane
 fields used in the task schema; `front_edge_guardrail` and `mudsill` must be
 `yes` or `no`. Missing zone-lifts are reported as inconclusive. The checker
+also marks a zone inconclusive when its geometry, storey or slab schedule row
+is missing, lists those rows in `missing_inputs`, and continues checking other
+zones.
 does not validate the designer, drawing reference, reshoring, access or fall
 protection fields. Source schedules must use their issued headers; numeric
 inputs must be finite and non-negative, and selected geometry coordinates

@@ -17,6 +17,14 @@ def _integer(value: object, label: str) -> int:
     return value
 
 
+def _evidence(source: dict[str, Any], key: str, label: str,
+              missing_inputs: list[str]) -> str | None:
+    if key not in source or source[key] is None:
+        missing_inputs.append(f"{label}.{key}")
+        return None
+    return text(source[key], f"{label}.{key}")
+
+
 def _pipe(flow_gpm: float, diameter_in: float, length_ft: float, equivalent_ld: float,
           roughness_ft: float, viscosity_ft2_s: float) -> dict[str, float]:
     diameter = diameter_in / 12
@@ -76,19 +84,20 @@ def check_pcw_flush_hydraulics(data: object) -> dict[str, Any]:
     """Compare explicit flow, line velocities, component losses and skid heads."""
     data = mapping(data, "input")
     fields = {
-        "circuit_id", "circuit_evidence", "flow_gpm", "minimum_velocity_fps",
-        "criteria_evidence", "viscosity_ft2_s", "static_lift_ft", "static_lift_evidence",
+        "circuit_id", "flow_gpm", "minimum_velocity_fps",
+        "viscosity_ft2_s", "static_lift_ft",
         "lines", "components", "skids",
     }
-    check_keys(data, fields, fields, "input")
+    check_keys(data, fields, fields | {"circuit_evidence", "criteria_evidence", "static_lift_evidence"}, "input")
+    missing_inputs: list[str] = []
     circuit = text(data["circuit_id"], "circuit_id")
-    circuit_evidence = text(data["circuit_evidence"], "circuit_evidence")
+    circuit_evidence = _evidence(data, "circuit_evidence", "input", missing_inputs)
     flow = number(data["flow_gpm"], "flow_gpm")
     minimum = number(data["minimum_velocity_fps"], "minimum_velocity_fps")
-    criteria = text(data["criteria_evidence"], "criteria_evidence")
+    criteria = _evidence(data, "criteria_evidence", "input", missing_inputs)
     viscosity = number(data["viscosity_ft2_s"], "viscosity_ft2_s")
     static = number(data["static_lift_ft"], "static_lift_ft", allow_zero=True)
-    static_evidence = text(data["static_lift_evidence"], "static_lift_evidence")
+    static_evidence = _evidence(data, "static_lift_evidence", "input", missing_inputs)
 
     raw_lines = sequence(data["lines"], "lines")
     if not 1 <= len(raw_lines) <= 1000:
@@ -99,8 +108,8 @@ def check_pcw_flush_hydraulics(data: object) -> dict[str, Any]:
         label = f"lines[{i}]"
         line = mapping(raw, label)
         keys = {"id", "inside_diameter_in", "length_per_leg_ft", "parallel_legs",
-                "equivalent_ld", "roughness_ft", "evidence"}
-        check_keys(line, keys, keys, label)
+                "equivalent_ld", "roughness_ft"}
+        check_keys(line, keys, keys | {"evidence"}, label)
         identifier = text(line["id"], f"{label}.id")
         if identifier.casefold() in seen:
             raise InputError(f"{label}.id duplicates another line")
@@ -115,7 +124,7 @@ def check_pcw_flush_hydraulics(data: object) -> dict[str, Any]:
         if not math.isfinite(volume):
             raise InputError(f"{label} volume is outside the supported range")
         lines.append({
-            "id": identifier, "evidence": text(line["evidence"], f"{label}.evidence"),
+            "id": identifier, "evidence": _evidence(line, "evidence", label, missing_inputs),
             "inside_diameter_in": diameter, "length_per_leg_ft": length,
             "parallel_legs": count, "equivalent_ld": equivalent, "roughness_ft": roughness,
             "flow_per_leg_gpm": flow / count, "pipe_volume_gal": volume,
@@ -132,19 +141,20 @@ def check_pcw_flush_hydraulics(data: object) -> dict[str, Any]:
     for i, raw in enumerate(raw_components):
         label = f"components[{i}]"
         component = mapping(raw, label)
-        base = {"id", "volume_gal", "bypassed", "evidence"}
+        base = {"id", "volume_gal", "bypassed"}
         bypassed = component.get("bypassed")
         if not isinstance(bypassed, bool):
             raise InputError(f"{label}.bypassed must be a boolean")
         keys = base if bypassed else base | {"rated_flow_gpm", "rated_head_ft", "max_head_ft"}
-        check_keys(component, keys, keys, label)
+        check_keys(component, keys, keys | {"evidence"}, label)
         identifier = text(component["id"], f"{label}.id")
         if identifier.casefold() in seen:
             raise InputError(f"{label}.id duplicates another component")
         seen.add(identifier.casefold())
         result: dict[str, Any] = {
             "id": identifier, "volume_gal": number(component["volume_gal"], f"{label}.volume_gal", allow_zero=True),
-            "bypassed": bypassed, "evidence": text(component["evidence"], f"{label}.evidence"),
+            "bypassed": bypassed,
+            "evidence": _evidence(component, "evidence", label, missing_inputs),
             "head_ft": 0.0, "max_head_ft": None, "head_check": "not_applicable",
         }
         if not bypassed:
@@ -170,23 +180,23 @@ def check_pcw_flush_hydraulics(data: object) -> dict[str, Any]:
     for i, raw in enumerate(raw_skids):
         label = f"skids[{i}]"
         skid = mapping(raw, label)
-        keys = {"id", "evidence", "curve", "hose", "strainer"}
-        check_keys(skid, keys, keys, label)
+        keys = {"id", "curve", "hose", "strainer"}
+        check_keys(skid, keys, keys | {"evidence"}, label)
         identifier = text(skid["id"], f"{label}.id")
         if identifier.casefold() in seen:
             raise InputError(f"{label}.id duplicates another skid")
         seen.add(identifier.casefold())
         hose = mapping(skid["hose"], f"{label}.hose")
-        hose_keys = {"inside_diameter_in", "length_ft", "equivalent_ld", "roughness_ft", "evidence"}
-        check_keys(hose, hose_keys, hose_keys, f"{label}.hose")
+        hose_keys = {"inside_diameter_in", "length_ft", "equivalent_ld", "roughness_ft"}
+        check_keys(hose, hose_keys, hose_keys | {"evidence"}, f"{label}.hose")
         hose_diameter = number(hose["inside_diameter_in"], f"{label}.hose.inside_diameter_in")
         hose_length = number(hose["length_ft"], f"{label}.hose.length_ft", allow_zero=True)
         hose_equivalent = number(hose["equivalent_ld"], f"{label}.hose.equivalent_ld", allow_zero=True)
         hose_roughness = number(hose["roughness_ft"], f"{label}.hose.roughness_ft", allow_zero=True)
         hose_result = _pipe(skid_flow, hose_diameter, hose_length, hose_equivalent, hose_roughness, viscosity)
         strainer = mapping(skid["strainer"], f"{label}.strainer")
-        strainer_keys = {"rated_flow_gpm", "rated_head_ft", "evidence"}
-        check_keys(strainer, strainer_keys, strainer_keys, f"{label}.strainer")
+        strainer_keys = {"rated_flow_gpm", "rated_head_ft"}
+        check_keys(strainer, strainer_keys, strainer_keys | {"evidence"}, f"{label}.strainer")
         rated_flow = number(strainer["rated_flow_gpm"], f"{label}.strainer.rated_flow_gpm")
         rated_head = number(strainer["rated_head_ft"], f"{label}.strainer.rated_head_ft", allow_zero=True)
         strainer_head = rated_head * (skid_flow / rated_flow) ** 2
@@ -197,14 +207,14 @@ def check_pcw_flush_hydraulics(data: object) -> dict[str, Any]:
         available = _curve_head(curve, skid_flow)
         outcome = "inconclusive" if available is None else "pass" if available >= required else "fail"
         skids.append({
-            "id": identifier, "evidence": text(skid["evidence"], f"{label}.evidence"),
+            "id": identifier, "evidence": _evidence(skid, "evidence", label, missing_inputs),
             "flow_gpm": skid_flow, "curve": [{"flow_gpm": q, "head_ft": h} for q, h in curve],
             "hose": {"inside_diameter_in": hose_diameter, "length_ft": hose_length,
                      "equivalent_ld": hose_equivalent, "roughness_ft": hose_roughness, **hose_result},
-            "hose_evidence": text(hose["evidence"], f"{label}.hose.evidence"),
+            "hose_evidence": _evidence(hose, "evidence", f"{label}.hose", missing_inputs),
             "strainer_rated_flow_gpm": rated_flow, "strainer_rated_head_ft": rated_head,
             "strainer_head_ft": strainer_head,
-            "strainer_evidence": text(strainer["evidence"], f"{label}.strainer.evidence"),
+            "strainer_evidence": _evidence(strainer, "evidence", f"{label}.strainer", missing_inputs),
             "required_head_ft": required, "available_head_ft": available, "head_check": outcome,
         })
 
@@ -216,12 +226,20 @@ def check_pcw_flush_hydraulics(data: object) -> dict[str, Any]:
     velocity_check = "pass" if governing["velocity_fps"] >= minimum else "fail"
     checks = [velocity_check, *(item["head_check"] for item in components if not item["bypassed"]),
               *(item["head_check"] for item in skids)]
-    outcome = "fail" if "fail" in checks else "inconclusive" if "inconclusive" in checks else "pass"
+    calculation_outcome = (
+        "fail" if "fail" in checks else "inconclusive" if "inconclusive" in checks else "pass"
+    )
+    outcome = (
+        "fail" if calculation_outcome == "fail"
+        else "inconclusive" if calculation_outcome == "inconclusive" or missing_inputs
+        else "pass"
+    )
     pipe_volume = math.fsum(line["pipe_volume_gal"] for line in lines)
     flush_volume = pipe_volume + math.fsum(item["volume_gal"] for item in components if not item["bypassed"])
     system_volume = pipe_volume + math.fsum(item["volume_gal"] for item in components)
     return {
         "status": "partial", "hydraulic_screen": outcome, "circuit_id": circuit,
+        "calculation_screen": calculation_outcome, "missing_inputs": missing_inputs,
         "circuit_evidence": circuit_evidence, "flow_gpm": flow,
         "minimum_velocity_fps": minimum, "criteria_evidence": criteria,
         "viscosity_ft2_s": viscosity, "static_lift_ft": static,

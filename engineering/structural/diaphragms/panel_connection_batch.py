@@ -269,7 +269,7 @@ def create_panel_connection_review_workbook(data: object, analysis_bytes: bytes,
     append(panels, ["Panel", "Wall", "Length (ft)", "Thickness (in)", "Top (ft)", "Deck (ft)",
                     "Geometry evidence", "Embed count", "Count status", "Maximum spacing (ft)",
                     "Consecutive spacing status", "Embed evidence", "Tie pair provided",
-                    "Tie evidence", "Criteria evidence"])
+                    "Tie evidence", "Criteria evidence", "Missing inputs"])
     append(cases, ["Panel", "Case", "Signed shear (kip)", "Embed capacity (kip)", "Embed status",
                    "Base capacity (kip)", "Base status", "Overturning (kip-ft)", "Self-weight resistance (kip-ft)",
                    "No-tie status", "Required uplift (kip)", "Hypothetical pair capacity (kip)",
@@ -281,7 +281,8 @@ def create_panel_connection_review_workbook(data: object, analysis_bytes: bytes,
                         geometry["top_ft"], geometry["deck_ft"], panel["geometry_evidence"], panel["embed_count"],
                         panel["minimum_count_status"], panel["max_consecutive_embed_spacing_ft"],
                         panel["consecutive_spacing_status"], panel["embed_evidence"],
-                        panel["tie_down_pair_provided"], panel["tie_down_evidence"], panel["criteria_evidence"]])
+                        panel["tie_down_pair_provided"], panel["tie_down_evidence"], panel["criteria_evidence"],
+                        ", ".join(panel["missing_inputs"])])
         for case in panel["load_cases"]:
             embed, base, stability = case["embed_group"], case["base_shear"], case["stability"]
             append(cases, [panel["panel_id"], case["id"], case["panel_shear_kip"], embed["capacity_kip"],

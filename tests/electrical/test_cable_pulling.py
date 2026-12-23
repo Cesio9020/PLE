@@ -76,6 +76,54 @@ class CablePullingTests(unittest.TestCase):
         with self.assertRaisesRegex(InputError, "exceed twice"):
             check_cable_pull(data)
 
+    def test_missing_limits_preserve_pull_calculations_without_claiming_pass(self):
+        data = example()
+        complete = check_cable_pull(data)
+        for key in ("conductor_area_cmil", "load_bearing_conductors", "tension_coefficient_lb_per_cmil",
+                    "tension_cap_lb", "max_sidewall_lb_per_ft", "minimum_bend_radius_in",
+                    "fill_limit_pct", "jam_ratio_min", "jam_ratio_max"):
+            del data[key]
+        result = check_cable_pull(data)
+        self.assertEqual(len(result["missing_inputs"]), 9)
+        self.assertEqual(result["lower_tension_direction"], complete["lower_tension_direction"])
+        self.assertEqual(result["directions"][0]["max_tension_lb"], complete["directions"][0]["max_tension_lb"])
+        self.assertEqual(result["fill_pct"], complete["fill_pct"])
+        self.assertIsNone(result["allowable_tension_lb"])
+        self.assertEqual(result["fill_comparison"], "not_evaluated_missing_inputs")
+        self.assertEqual(result["jam_comparison"], "not_evaluated_missing_inputs")
+        for direction in result["directions"]:
+            self.assertEqual(direction["tension_comparison"], "not_evaluated_missing_inputs")
+            self.assertEqual(direction["sidewall_comparison"], "not_evaluated_missing_inputs")
+            self.assertEqual(direction["sections"][1]["radius_comparison"], "not_evaluated_missing_inputs")
+
+    def test_known_tension_limit_can_fail_but_not_pass_without_other_limit(self):
+        data = example()
+        data["tension_cap_lb"] = 101
+        data["conductor_area_cmil"] = None
+        result = check_cable_pull(data)
+        self.assertIsNone(result["allowable_tension_lb"])
+        self.assertEqual(result["known_tension_limits_lb"], {"conductor": None, "cap": 101})
+        self.assertEqual(result["directions"][0]["tension_comparison"], "fail")
+        data["tension_cap_lb"] = 10000
+        self.assertEqual(check_cable_pull(data)["directions"][0]["tension_comparison"],
+                         "not_evaluated_missing_inputs")
+        data["conductor_area_cmil"] = 350000
+        del data["tension_cap_lb"]
+        data["tension_coefficient_lb_per_cmil"] = 0.00001
+        self.assertEqual(check_cable_pull(data)["directions"][0]["tension_comparison"], "fail")
+
+    def test_approximation_preserves_missing_limits_and_invalid_inputs_still_fail(self):
+        data = example()
+        data["sections"][1]["kind"] = "vertical_bend_approx"
+        data["tension_cap_lb"] = None
+        data["max_sidewall_lb_per_ft"] = None
+        result = check_cable_pull(data)
+        self.assertEqual(result["directions"][0]["tension_comparison"], "not_evaluated_missing_inputs")
+        self.assertEqual(result["directions"][0]["sidewall_comparison"], "not_evaluated_missing_inputs")
+        data["fill_limit_pct"] = -1
+        with self.assertRaises(InputError):
+            check_cable_pull(data)
+
     def test_harness_dispatch(self):
         class FakeSession:
             def __init__(self):

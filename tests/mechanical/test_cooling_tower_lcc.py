@@ -109,8 +109,16 @@ class CoolingTowerLccTests(unittest.TestCase):
         self.assertIsNone(result["annual_cash_flows"][1]["wastewater_usd"])
         self.assertEqual(result["wastewater_not_separately_provided_years"], [2])
         del period["wastewater_usd_per_m3"]
-        with self.assertRaisesRegex(InputError, "must supply both wastewater"):
-            calculate_cooling_tower_lcc(data)
+        result = calculate_cooling_tower_lcc(data)
+        alternative = result["alternatives"][0]
+        self.assertEqual(result["missing_inputs"],
+                         ["alternatives[0].periods[0].wastewater_usd_per_m3"])
+        self.assertIsNone(alternative["annual_cash_flows"][0]["wastewater_usd"])
+        self.assertIsNone(alternative["annual_cash_flows"][0]["net_cost_usd"])
+        self.assertEqual(alternative["annual_cash_flows"][0]["known_net_cost_usd"], "132")
+        self.assertIsNone(alternative["present_value_usd"])
+        self.assertEqual(alternative["wastewater_incomplete_years"], [1])
+        self.assertIsNone(alternative["present_value_components_usd"]["wastewater"])
 
     def test_delayed_service_demand_and_baseline_comparison(self):
         data = example()
@@ -159,10 +167,18 @@ class CoolingTowerLccTests(unittest.TestCase):
         period = data["alternatives"][0]["periods"][0]
         self.assertEqual(calculate_cooling_tower_lcc(data)["alternatives"][0]["demand_not_separately_provided_years"], [1, 2])
         period["peak_demand_kw"] = 10
-        with self.assertRaisesRegex(InputError, "all demand-charge fields"):
-            calculate_cooling_tower_lcc(data)
+        result = calculate_cooling_tower_lcc(data)
+        self.assertEqual(result["missing_inputs"], [
+            "alternatives[0].periods[0].billing_months",
+            "alternatives[0].periods[0].demand_usd_per_kw_month",
+        ])
+        self.assertIsNone(result["alternatives"][0]["present_value_usd"])
+        self.assertEqual(result["alternatives"][0]["demand_incomplete_years"], [1, 2])
         period.update(demand_usd_per_kw_month=2, billing_months=12)
-        for months in (None, True, 13, -1, 1.5):
+        period["billing_months"] = None
+        result = calculate_cooling_tower_lcc(data)
+        self.assertIn("alternatives[0].periods[0].billing_months", result["missing_inputs"])
+        for months in (True, 13, -1, 1.5):
             with self.subTest(months=months):
                 period["billing_months"] = months
                 with self.assertRaisesRegex(InputError, "billing_months"):
@@ -197,6 +213,33 @@ class CoolingTowerLccTests(unittest.TestCase):
         data["alternatives"].append(copy.deepcopy(data["alternatives"][0]))
         with self.assertRaisesRegex(InputError, "duplicates"):
             calculate_cooling_tower_lcc(data)
+
+    def test_partial_optional_costs_preserve_known_totals_not_savings(self):
+        data = example()
+        data["basic_alternative_id"] = "A"
+        data["alternatives"][0]["periods"][0]["wastewater_m3"] = 3
+        data["alternatives"][0]["periods"][0]["peak_demand_kw"] = 10
+        data["alternatives"][0]["periods"][0]["demand_usd_per_kw_month"] = 2
+        data["alternatives"][0]["periods"][0]["billing_months"] = 12
+        second = copy.deepcopy(data["alternatives"][0])
+        second["id"] = "B"
+        second["periods"][0]["wastewater_m3"] = 2
+        data["alternatives"].append(second)
+        result = calculate_cooling_tower_lcc(data)
+        self.assertEqual(len(result["missing_inputs"]), 2)
+        for alternative in result["alternatives"]:
+            self.assertIsNone(alternative["present_value_usd"])
+            self.assertIsNone(alternative["net_savings_usd"])
+            self.assertIsNotNone(alternative["known_present_value_usd"])
+        first_flow = result["alternatives"][0]["annual_cash_flows"][0]
+        self.assertEqual(first_flow["demand_usd"], "240")
+        self.assertIsNone(first_flow["wastewater_usd"])
+        self.assertEqual(Decimal(first_flow["known_net_cost_usd"]), Decimal("350"))
+        data["alternatives"][0]["periods"][0]["wastewater_usd_per_m3"] = 5
+        data["alternatives"][1]["periods"][0]["wastewater_usd_per_m3"] = 5
+        complete = calculate_cooling_tower_lcc(data)
+        self.assertEqual(complete["missing_inputs"], [])
+        self.assertEqual(Decimal(complete["alternatives"][0]["net_savings_usd"]), 0)
 
     def test_harness_dispatch_and_invalid_input(self):
         class FakeSession:

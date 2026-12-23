@@ -80,9 +80,10 @@ def _axis(entity: Any, scale: float) -> list[list[float]]:
 def extract_electrical_ifc(data: object, source: bytes) -> dict:
     data = mapping(data, "input")
     fields = {"source_path", "source_evidence"}
-    check_keys(data, fields, fields | {"routes"}, "input")
+    check_keys(data, {"source_path"}, fields | {"routes"}, "input")
     path = text(data["source_path"], "source_path")
-    evidence = text(data["source_evidence"], "source_evidence")
+    evidence = text(data["source_evidence"], "source_evidence") if data.get("source_evidence") is not None else None
+    missing_inputs = ["source_evidence"] if evidence is None else []
     if len(source) > 25_000_000:
         raise InputError("IFC exceeds the 25 MB local review limit")
     try:
@@ -228,15 +229,25 @@ def extract_electrical_ifc(data: object, source: bytes) -> dict:
     routes = []
     route_ids = set()
     used = set()
-    for index, raw in enumerate(sequence(data.get("routes", []), "routes")):
+    routes_known = "routes" not in data or data["routes"] is not None
+    if not routes_known:
+        missing_inputs.append("routes")
+    raw_routes = sequence(data["routes"], "routes") if data.get("routes") is not None else []
+    for index, raw in enumerate(raw_routes):
         label = f"routes[{index}]"
         row = mapping(raw, label)
         keys = {"id", "segment_guids", "evidence"}
-        check_keys(row, keys, keys, label)
+        check_keys(row, {"id"}, keys, label)
         route_id = text(row["id"], f"{label}.id")
         if route_id in route_ids:
             raise InputError(f"duplicate route ID {route_id}")
         route_ids.add(route_id)
+        route_evidence = text(row["evidence"], f"{label}.evidence") if row.get("evidence") is not None else None
+        route_missing = [key for key in ("segment_guids", "evidence") if row.get(key) is None]
+        missing_inputs.extend(f"{label}.{key}" for key in route_missing)
+        if row.get("segment_guids") is None:
+            routes.append({"id": route_id, "segment_guids": None, "length_ft": None, "evidence": route_evidence})
+            continue
         selected = [text(value, f"{label}.segment_guids") for value in sequence(row["segment_guids"], label)]
         if not selected:
             raise InputError(f"{label} must contain at least one segment")
@@ -259,12 +270,16 @@ def extract_electrical_ifc(data: object, source: bytes) -> dict:
             if not ends:
                 raise InputError(f"{label}: selected segments are disconnected or out of order")
             possible_ends = ends
+        length = math.fsum(by_guid[guid]["axis_length_ft"] for guid in selected)
+        supported = evidence is not None and route_evidence is not None
         routes.append({"id": route_id, "segment_guids": selected,
-                       "length_ft": math.fsum(by_guid[guid]["axis_length_ft"] for guid in selected),
-                       "evidence": text(row["evidence"], f"{label}.evidence")})
+                       "length_ft": length if supported else None,
+                       **({"conditional_length_ft": length} if not supported else {}),
+                       "evidence": route_evidence})
     return {"status": "partial", "source_path": path, "source_evidence": evidence,
             "sha256": sha256(source).hexdigest(), "project_length_unit_metres": scale,
-            "spaces": spaces, "fixtures": fixtures, "raceway_segments": raceways, "routes": routes,
+            "spaces": spaces, "fixtures": fixtures, "raceway_segments": raceways,
+            "routes": routes if routes_known else None, "missing_inputs": missing_inputs,
             "fixture_inventory": fixture_inventory, "unresolved_fixtures": unresolved_fixtures,
             "model_fixture_count": len(model_fixtures),
             "issues": issues,

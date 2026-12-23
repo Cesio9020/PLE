@@ -63,6 +63,74 @@ def port_fixture():
 
 
 class IfcRouteTopologyTests(unittest.TestCase):
+    def test_port_axis_review_exposes_midspan_port_in_connected_path(self):
+        model, products, _, _, ports, data = port_fixture()
+        data["port_axis_review"] = {"tolerance_mm": 1, "evidence": "synthetic placement tolerance"}
+        result = review_ifc_mep_routes(data, model.to_string().encode())
+        self.assertTrue(result["port_topology"]["targets"][0]["external_gap_screened_path_found"])
+        by_id = {row["product_id"]: row for row in result["port_axis_review"]["products"]}
+        self.assertEqual(by_id[products[0].GlobalId]["status"], "aligned_candidates")
+        turn = by_id[products[1].GlobalId]
+        self.assertEqual(turn["status"], "review_required")
+        midspan = next(row for row in turn["ports"] if row["id"] == ports[4].GlobalId)
+        self.assertAlmostEqual(midspan["distance_to_axis_mm"], 0)
+        self.assertEqual(midspan["candidate_endpoint_indices"], [])
+        ports[4].ObjectPlacement.RelativePlacement.Location.Coordinates = (1000.0, 50.0, 50.0)
+        result = review_ifc_mep_routes(data, model.to_string().encode())
+        by_id = {row["product_id"]: row for row in result["port_axis_review"]["products"]}
+        self.assertEqual(by_id[products[1].GlobalId]["status"], "aligned_candidates")
+
+    def test_port_axis_review_handles_missing_duplicate_and_unsupported_geometry(self):
+        model, products, _, _, ports, data = port_fixture()
+        data["port_axis_review"] = {"tolerance_mm": 1, "evidence": "synthetic"}
+        ports[0].ObjectPlacement = None
+        review = review_ifc_mep_routes(data, model.to_string().encode())["port_axis_review"]
+        self.assertEqual(review["products"][0]["status"], "inconclusive")
+        model, products, _, _, ports, data = port_fixture()
+        data["port_axis_review"] = {"tolerance_mm": 1, "evidence": "synthetic"}
+        duplicate = ifcopenshell.api.run("system.add_port", model, element=products[0])
+        duplicate.ObjectPlacement = ports[0].ObjectPlacement
+        review = review_ifc_mep_routes(data, model.to_string().encode())["port_axis_review"]
+        self.assertEqual(review["products"][0]["status"], "review_required")
+        products[1].Representation = None
+        review = review_ifc_mep_routes(data, model.to_string().encode())["port_axis_review"]
+        self.assertEqual(review["products"][1]["status"], "inconclusive")
+        self.assertEqual(len(review["products"][1]["ports"]), 2)
+        del data["port_topology"]
+        with self.assertRaisesRegex(InputError, "requires port_topology"):
+            review_ifc_mep_routes(data, model.to_string().encode())
+
+    def test_port_axis_review_tolerance_boundary_and_short_axis(self):
+        model, _, _, _, ports, data = port_fixture()
+        self.assertNotIn("port_axis_review", review_ifc_mep_routes(data, model.to_string().encode()))
+        data["port_axis_review"] = {"tolerance_mm": 1, "evidence": "synthetic"}
+        ports[0].ObjectPlacement.RelativePlacement.Location.Coordinates = (1.0, 50.0, 50.0)
+        review = review_ifc_mep_routes(data, model.to_string().encode())["port_axis_review"]
+        self.assertEqual(review["products"][0]["status"], "aligned_candidates")
+        ports[0].ObjectPlacement.RelativePlacement.Location.Coordinates = (1.01, 50.0, 50.0)
+        review = review_ifc_mep_routes(data, model.to_string().encode())["port_axis_review"]
+        self.assertEqual(review["products"][0]["status"], "review_required")
+        data["port_axis_review"]["tolerance_mm"] = 1000
+        review = review_ifc_mep_routes(data, model.to_string().encode())["port_axis_review"]
+        self.assertEqual(review["products"][0]["status"], "inconclusive")
+
+    def test_port_axis_review_ambiguous_owner_and_absent_ports(self):
+        model, products, _, _, ports, data = port_fixture()
+        data["port_axis_review"] = {"tolerance_mm": 1, "evidence": "synthetic"}
+        data["port_topology"]["internal_connections"] = []
+        model.createIfcRelNests(ifcopenshell.guid.new(), None, None, None, products[1], [ports[1]])
+        review = review_ifc_mep_routes(data, model.to_string().encode())["port_axis_review"]
+        self.assertEqual(review["products"][0]["status"], "inconclusive")
+        model, products, _, _, _, data = port_fixture()
+        data["port_axis_review"] = {"tolerance_mm": 1, "evidence": "synthetic"}
+        data["port_topology"] = {}
+        for relation in list(model.by_type("IfcRelNests")):
+            if relation.RelatingObject == products[0]:
+                model.remove(relation)
+        review = review_ifc_mep_routes(data, model.to_string().encode())["port_axis_review"]
+        self.assertEqual(review["products"][0]["status"], "review_required")
+        self.assertEqual(review["products"][0]["ports"], [])
+
     def test_selected_contact_checks_local_mesh_faces_not_only_port_gap(self):
         model, products, data = fixture()
         matrix = np.eye(4)

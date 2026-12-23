@@ -36,7 +36,8 @@ def review_interconnection_readiness(data: object) -> dict[str, Any]:
     data = mapping(data, "input")
     fields = {"project_id", "operation", "review_date", "target_date", "inventory_complete",
               "inventory_evidence", "requirements"}
-    check_keys(data, fields, fields | {"reported_determination", "prepare_handoff", "deliverable_reviews"}, "input")
+    check_keys(data, fields - {"inventory_complete", "inventory_evidence"},
+               fields | {"reported_determination", "prepare_handoff", "deliverable_reviews"}, "input")
     project = text(data["project_id"], "project_id")
     operation = text(data["operation"], "operation")
     if operation not in ("supplemental_review", "pto", "backfeed"):
@@ -45,12 +46,15 @@ def review_interconnection_readiness(data: object) -> dict[str, Any]:
     target = _date(data["target_date"], "target_date")
     if target < review:
         raise InputError("target_date must not precede review_date")
-    complete = data["inventory_complete"]
-    if not isinstance(complete, bool):
-        raise InputError("inventory_complete must be a boolean")
-    inventory_evidence = text(data["inventory_evidence"], "inventory_evidence")
+    complete = data.get("inventory_complete")
+    if complete is not None and not isinstance(complete, bool):
+        raise InputError("inventory_complete must be a boolean or null")
+    inventory_evidence = (text(data["inventory_evidence"], "inventory_evidence")
+                          if data.get("inventory_evidence") is not None else None)
+    missing_inputs = [key for key in ("inventory_complete", "inventory_evidence") if data.get(key) is None]
     rows = []
     ids = set()
+    in_scope_details_missing = False
     requirements = sequence(data["requirements"], "requirements")
     if not 1 <= len(requirements) <= 1000:
         raise InputError("requirements must contain 1 to 1000 rows")
@@ -59,7 +63,8 @@ def review_interconnection_readiness(data: object) -> dict[str, Any]:
         item = mapping(raw, label)
         required = {"id", "topic", "scope", "scope_evidence", "state", "criterion_evidence",
                     "record_date", "record_evidence", "owner", "action", "forecast_date", "forecast_evidence"}
-        check_keys(item, required, required | {"verification"}, label)
+        check_keys(item, required - {"owner", "action", "forecast_date", "forecast_evidence"},
+                   required | {"verification"}, label)
         ident = text(item["id"], f"{label}.id")
         if ident.casefold() in ids:
             raise InputError(f"{label}: duplicate requirement ID")
@@ -96,24 +101,34 @@ def review_interconnection_readiness(data: object) -> dict[str, Any]:
                 "status": "reconfirmation_required" if reconfirm else "covered_through_target_unverified",
             }
         pending = scope == "in_scope" and (state in ("blocked", "unresolved") or reconfirm)
-        owner = text(item["owner"], f"{label}.owner")
-        action = text(item["action"], f"{label}.action") if pending else item["action"]
-        if not pending and action is not None:
-            action = text(action, f"{label}.action")
-        forecast_date = item["forecast_date"]
-        forecast_evidence = item["forecast_evidence"]
-        if (forecast_date is None) != (forecast_evidence is None):
-            raise InputError(f"{label}: forecast date and evidence must be supplied together")
+        owner = text(item["owner"], f"{label}.owner") if item.get("owner") is not None else None
+        action = text(item["action"], f"{label}.action") if item.get("action") is not None else None
+        row_missing = []
+        if owner is None:
+            row_missing.append("owner")
+        if pending and action is None:
+            row_missing.append("action")
+        missing_inputs.extend(f"{label}.{key}" for key in row_missing)
+        in_scope_details_missing |= scope == "in_scope" and bool(row_missing)
+        forecast_date = item.get("forecast_date")
+        forecast_evidence = item.get("forecast_evidence")
+        if (forecast_date is not None or forecast_evidence is not None) and not pending:
+            raise InputError(f"{label}: forecasts apply only to pending in-scope requirements on or after review")
         if forecast_date is not None:
             forecast = _date(forecast_date, f"{label}.forecast_date")
-            if not pending or forecast < review:
+            if forecast < review:
                 raise InputError(f"{label}: forecasts apply only to pending in-scope requirements on or after review")
             forecast_date = forecast.isoformat()
+        if forecast_evidence is not None:
             forecast_evidence = text(forecast_evidence, f"{label}.forecast_evidence")
+        if pending:
+            missing_inputs.extend(f"{label}.{key}" for key, value in
+                                  (("forecast_date", forecast_date), ("forecast_evidence", forecast_evidence))
+                                  if value is None)
         deadline = ("not_assessed_separate_review" if scope == "separate_review" else
                     "not_applicable" if state == "not_applicable" else
                     "documented_satisfied" if state == "satisfied" and not reconfirm else
-                    "unknown" if forecast_date is None else
+                    "unknown" if forecast_date is None or forecast_evidence is None else
                     "forecast_by_target" if _date(forecast_date, "forecast_date") <= target else
                     "forecast_after_target")
         rows.append({
@@ -129,16 +144,22 @@ def review_interconnection_readiness(data: object) -> dict[str, Any]:
     if not in_scope:
         raise InputError("at least one requirement must be in scope")
     pending = [r for r in in_scope if r["state"] in ("blocked", "unresolved") or r["requires_reconfirmation"]]
+    inventory_supported = complete is True and inventory_evidence is not None
     comparison = ("blocked_on_record" if any(r["state"] == "blocked" for r in in_scope) else
-                  "inconclusive" if not complete or pending else "documented_requirements_satisfied")
-    deadline = ("not_established_incomplete_inventory" if not complete else
+                  "inconclusive" if not inventory_supported or pending or in_scope_details_missing else
+                  "documented_requirements_satisfied")
+    deadline = ("not_established_unknown_inventory" if complete is None else
+                "not_established_incomplete_inventory" if not complete else
+                "not_established_missing_inventory_evidence" if inventory_evidence is None else
                 "forecast_after_target" if any(r["deadline_comparison"] == "forecast_after_target" for r in pending) else
                 "unknown" if any(r["deadline_comparison"] == "unknown" for r in pending) else
-                "forecast_by_target" if pending else "documented_requirements_satisfied")
+                "forecast_by_target" if pending else
+                "not_established_missing_inputs" if in_scope_details_missing else "documented_requirements_satisfied")
     result: dict[str, Any] = {
         "status": "partial", "project_id": project, "operation": operation,
         "review_date": review.isoformat(), "target_date": target.isoformat(),
         "inventory_complete": complete, "inventory_evidence": inventory_evidence,
+        "missing_inputs": missing_inputs,
         "comparison": comparison, "deadline_comparison": deadline, "requirements": rows,
         "pending_requirement_ids": [r["id"] for r in pending],
         "separately_reviewed_ids": [r["id"] for r in rows if r["scope"] == "separate_review"],

@@ -23,7 +23,9 @@ TOOLS = [
         "review_footing_stress",
         "Superpose caller-supplied uniform net pressures on axis-aligned rectangular footings "
         "at selected points below a common base using a homogeneous elastic Boussinesq model. "
-        "Missing scheduled footings make totals inconclusive; other loads and source applicability "
+        "Missing scheduled footings, geometry or pressures leave complete totals unavailable; known contributions "
+        "and their subtotal remain explicit, with no subtotal if none are calculable. "
+        "other loads and source applicability "
         "are not verified. See engineering/civil/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to footing stress YAML."},
@@ -33,7 +35,10 @@ TOOLS = [
         "review_staged_consolidation",
         "Estimate conditional linear 1-D consolidation at requested dates from explicit "
         "dated stress and ultimate-settlement increments, constant cv and drainage assumptions. "
-        "An incomplete or unknown history yields no estimate. It does not derive actual "
+        "Incomplete histories or stage inputs retain calculable stage responses and subtotals "
+        "but no complete-history estimate; missing inputs include their paths, null/omitted state, "
+        "and dependent result. "
+        "It does not derive actual "
         "construction loads or validate nonlinear behavior. See engineering/civil/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to staged consolidation YAML."},
@@ -43,7 +48,10 @@ TOOLS = [
         "review_layered_settlement",
         "Screen caller-supplied rectangular footing loads and layered elastic moduli using a 2:1 stress "
         "distribution, optionally including an aggregate-pier upper zone, and compare selected adjacent "
-        "settlements. Not a complete foundation design. "
+        "settlements. Missing comparison limits do not block settlement, distortion or pier calculations. "
+        "A missing footing load does not block other footings; load-dependent results for it remain unavailable. "
+        "Incomplete soil profiles retain known settlement lower bounds; they cannot pass. "
+        "Not a complete foundation design. "
         "See engineering/civil/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to layered settlement YAML."},
@@ -51,7 +59,9 @@ TOOLS = [
     ),
     tool(
         "review_wall_footing_stability",
-        "Screen caller-supplied wall-footing sliding, uplift and eccentricity load cases. "
+        "Screen caller-supplied wall-footing sliding, uplift and eccentricity load cases; "
+        "reports missing cases or numerical inputs with their path, omitted/null state and dependent result; "
+        "independent checks continue and known resistance subtotals remain distinct from complete resistance. "
         "Does not derive loads or soil resistance or establish foundation safety. "
         "See engineering/civil/README.md.",
         ["input_path", "output_path"],
@@ -63,7 +73,8 @@ TOOLS = [
         "Reconcile caller-transcribed estimate rows, quantities and selected schedule prices, "
         "including carried Actual/unmatched amounts and an optional bond calculation. "
         "Unpriced rows leave the complete subtotal and bond unresolved; the separate known-amounts "
-        "subtotal excludes them. Does not inspect plans, find missing items or verify prices. "
+        "subtotal excludes them. Missing bond inputs leave independent subtotals and unrounded values available. "
+        "Does not inspect plans, find missing items or verify prices. "
         "See engineering/civil/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to estimate reconciliation YAML."},
@@ -71,9 +82,11 @@ TOOLS = [
     ),
     tool(
         "review_spillway",
-        "Screen caller-supplied spillway stage, freeboard and conditional broad-crested weir capacity. "
-        "Supply flow_basis and flow_basis_evidence together; only spillway_discharge is compared "
-        "with crest capacity, not basin_inflow or unknown. The caller must verify stage and flow "
+        "Screen caller-supplied spillway stage, freeboard and conditional broad-crested weir capacity; "
+        "missing values are flagged while independent calculations continue. "
+        "A flow comparison requires an evidenced spillway_discharge basis; missing or partial basis "
+        "inputs are reported without blocking capacity. Basin inflow and unknown are not compared. "
+        "The caller must verify stage and flow "
         "represent the same event. Does not route floods, check apron or downstream flow, or approve a design. "
         "See engineering/civil/README.md.",
         ["input_path", "output_path"],
@@ -83,7 +96,9 @@ TOOLS = [
     tool(
         "review_excavation_support",
         "Screen caller-supplied excavation toe geometry and conditional anchor load/bond arithmetic. "
-        "Flags penetration below the assumed soil layer; optionally compares undrained strength with "
+        "Reports missing inputs with path, omitted/null state and dependent result; flags penetration below the "
+        "assumed soil layer; "
+        "preserves independent load/capacity calculations. Optionally compares undrained strength with "
         "a comparable source range and screens a uniform clay toe moment as a separate model. "
         "Does not solve wall equilibrium or approve "
         "excavation. See engineering/civil/README.md.",
@@ -95,7 +110,9 @@ TOOLS = [
         "review_frontage_trees",
         "Reconcile supplied frontage lengths and tree counts using an explicitly chosen ratio "
         "and rounding method; optionally compare each segment independently with comparison_scope "
-        "per_segment and estimate irrigation from a supplied annual rate and baseline. "
+        "per_segment and estimate irrigation. Missing irrigation rate or baseline is reported while "
+        "independent amounts remain available. Partial frontage-length and tree-count subtotals "
+        "do not replace complete inventory totals or comparisons. "
         "Does not verify actual planting, spacing, water supply or approval. "
         "See engineering/civil/README.md.",
         ["input_path", "output_path"],
@@ -105,7 +122,9 @@ TOOLS = [
     tool(
         "review_excavation_uplift",
         "Compare a uniform soil-plug resistance with specified confined groundwater heads "
-        "and a supplied factor of safety. Reports the calculated head limit and unknown scenarios. "
+        "and a supplied factor of safety. Missing global inputs are reported while independent "
+        "scenario pressures remain calculable using structured missing-input records. Reports the "
+        "calculated head limit and unknown scenarios. "
         "Does not check seepage, shoring or authorize excavation; see engineering/civil/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to excavation uplift review YAML."},
@@ -114,7 +133,7 @@ TOOLS = [
     tool(
         "generate_frame_schedule",
         "Generate a candidate frame programme from issued CSVs and caller-supplied "
-        "scaffold widths and reshoring choices. Writes a JSON report containing "
+        "scaffold widths, reshoring choices and evidenced additional role dependencies. Writes a JSON report containing "
         "programme and occupancy CSV text and temporary works with proposed reshore dates. "
         "Greedy and partial; not construction approval. See engineering/civil/README.md.",
         ["input_path", "output_path"],
@@ -125,7 +144,8 @@ TOOLS = [
         "check_frame_temporary",
         "Compare selected proposed frame shoring, scaffold, bracing and crane "
         "values with explicitly selected project schedules, parameters and "
-        "catalogues. Partial only, not a design or safety approval. "
+        "catalogues. Missing geometry, storey or slab rows leave only the affected zone inconclusive; "
+        "other zones are still checked. Partial only, not a design or safety approval. "
         "See engineering/civil/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to source-selection YAML."},
@@ -136,6 +156,8 @@ TOOLS = [
         "Review a proposed concrete frame programme against explicitly selected "
         "activity, zone, mix and parameter CSVs and temporary-works JSON. Checks "
         "activity coverage, logic, strike ages and selected daily resource limits. "
+        "A missing mix row makes only that zone's age checks and an otherwise-on-time "
+        "completion comparison inconclusive; independent resource checks remain available. "
         "Does not approve construction or temporary works. See engineering/civil/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to source-selection YAML."},
@@ -181,8 +203,9 @@ TOOLS = [
     tool(
         "check_clay_settlement",
         "Calculate only 1-D primary consolidation settlement for layered clay. "
-        "Read YAML with settlement_limit_mm, settlement_limit_evidence, "
-        "numeric_provenance, and a "
+        "A missing settlement limit, evidence, or numeric provenance leaves the "
+        "comparison unassessed but does not block the settlement arithmetic. Read YAML with "
+        "a "
         "non-empty layers list. Each layer requires id, thickness_m, "
         "compression_method, compression_method_evidence, "
         "initial_void_ratio, compression_index, recompression_index, "
@@ -220,14 +243,14 @@ TOOLS = [
         "multiple footings, supplied adjacent pairs, and monitoring readings. "
         "A footing-specific stress_scope is required to calculate that footing's settlement; "
         "an omitted scope or a separately scoped point leaves it incomplete. "
+        "Total and differential limits and their evidence are optional; missing criteria or provenance for a "
+        "supplied criterion leave dependent comparisons unassessed but do not block independent calculations. "
         "Read YAML requiring footing_schedule_evidence, required_footing_ids, "
         "adjacency_schedule_evidence, required_adjacent_pairs, "
-        "total_settlement_limit_mm and evidence, "
-        "differential_settlement_limit_mm and evidence, numeric_provenance, "
         "footings, "
         "adjacent_pairs, monitoring_schedule_evidence, "
         "required_monitoring_point_ids, and monitoring_points. "
-        "numeric_provenance maps each top-level numeric criterion to a "
+        "When supplied, numeric_provenance maps each top-level numeric criterion to a "
         "provenance record. Footing immediate settlement values, pair "
         "spacings, every monitoring reading, and each layer numeric field "
         "also require numeric_provenance. Each record requires source_file, "
@@ -382,7 +405,8 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
 
       raw = await self.session.read_file(args["input_path"])
       data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
-      check_keys(data, SOURCE_KEYS | {"evidence"}, SOURCE_KEYS | {"evidence"}, "input")
+      keys = SOURCE_KEYS | {"evidence", "additional_role_dependencies", "role_dependencies_evidence"}
+      check_keys(data, keys, keys, "input")
       sources = {key: await self.session.read_file(text(data[key], key)) for key in sorted(SOURCE_KEYS)}
       report = generate_frame_schedule(data, sources)
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"

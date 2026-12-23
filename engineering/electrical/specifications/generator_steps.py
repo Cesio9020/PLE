@@ -12,33 +12,43 @@ def check_generator_steps(data: object) -> dict:
     fields = {"basis_evidence", "generator_evidence", "limits_evidence", "alternator_kva",
               "xd2", "rated_power_factor", "standby_kw", "max_dip_pct",
               "max_recovery_s", "loads", "steps"}
-    check_keys(data, fields, fields | {"step_order_constraints"}, "input")
+    optional = {"alternator_kva", "xd2", "rated_power_factor", "standby_kw", "max_dip_pct", "max_recovery_s",
+                "generator_evidence", "limits_evidence"}
+    check_keys(data, fields - optional, fields | {"step_order_constraints"}, "input")
+    missing_inputs = sorted(field for field in optional if data.get(field) is None)
     basis = text(data["basis_evidence"], "basis_evidence")
-    generator_evidence = text(data["generator_evidence"], "generator_evidence")
-    limits_evidence = text(data["limits_evidence"], "limits_evidence")
-    kva = number(data["alternator_kva"], "alternator_kva")
-    xd2 = number(data["xd2"], "xd2")
-    pf = number(data["rated_power_factor"], "rated_power_factor")
-    if pf > 1:
+    generator_evidence = (text(data["generator_evidence"], "generator_evidence")
+                          if data.get("generator_evidence") is not None else None)
+    limits_evidence = (text(data["limits_evidence"], "limits_evidence")
+                       if data.get("limits_evidence") is not None else None)
+    kva = number(data["alternator_kva"], "alternator_kva") if data.get("alternator_kva") is not None else None
+    xd2 = number(data["xd2"], "xd2") if data.get("xd2") is not None else None
+    pf = number(data["rated_power_factor"], "rated_power_factor") if data.get("rated_power_factor") is not None else None
+    if pf is not None and pf > 1:
         raise InputError("rated_power_factor cannot exceed 1")
-    standby_kw = number(data["standby_kw"], "standby_kw")
-    dip_limit = number(data["max_dip_pct"], "max_dip_pct")
-    recovery_limit = number(data["max_recovery_s"], "max_recovery_s")
+    standby_kw = number(data["standby_kw"], "standby_kw") if data.get("standby_kw") is not None else None
+    dip_limit = number(data["max_dip_pct"], "max_dip_pct") if data.get("max_dip_pct") is not None else None
+    recovery_limit = number(data["max_recovery_s"], "max_recovery_s") if data.get("max_recovery_s") is not None else None
     loads = {}
     for index, raw in enumerate(sequence(data["loads"], "loads")):
         label = f"loads[{index}]"
         row = mapping(raw, label)
         keys = {"tag", "starting_kva", "running_kva", "emergency", "evidence"}
-        check_keys(row, keys, keys, label)
+        load_fields = {"starting_kva", "running_kva", "emergency"}
+        check_keys(row, keys - load_fields, keys, label)
         tag = text(row["tag"], f"{label}.tag")
         if tag in loads:
             raise InputError(f"duplicate load tag {tag}")
-        if type(row["emergency"]) is not bool:
-            raise InputError(f"{label}.emergency must be boolean")
+        emergency = row.get("emergency")
+        if emergency is not None and type(emergency) is not bool:
+            raise InputError(f"{label}.emergency must be boolean or null")
+        missing_inputs.extend(f"loads[{tag}].{field}" for field in sorted(load_fields) if row.get(field) is None)
         loads[tag] = {
-            "starting_kva": number(row["starting_kva"], f"{label}.starting_kva", allow_zero=True),
-            "running_kva": number(row["running_kva"], f"{label}.running_kva", allow_zero=True),
-            "emergency": row["emergency"], "evidence": text(row["evidence"], f"{label}.evidence"),
+            "starting_kva": (number(row["starting_kva"], f"{label}.starting_kva", allow_zero=True)
+                             if row.get("starting_kva") is not None else None),
+            "running_kva": (number(row["running_kva"], f"{label}.running_kva", allow_zero=True)
+                            if row.get("running_kva") is not None else None),
+            "emergency": emergency, "evidence": text(row["evidence"], f"{label}.evidence"),
         }
     if not loads:
         raise InputError("loads must not be empty")
@@ -46,7 +56,8 @@ def check_generator_steps(data: object) -> dict:
     if not steps:
         raise InputError("steps must not be empty")
     seen = set()
-    running = 0.0
+    running: float | None = 0.0
+    known_running = 0.0
     results = []
     for index, raw in enumerate(steps):
         tags = [text(tag, f"steps[{index}] tag") for tag in sequence(raw, f"steps[{index}]")]
@@ -59,34 +70,51 @@ def check_generator_steps(data: object) -> dict:
                 raise InputError(f"load {tag} appears more than once")
             seen.add(tag)
         try:
-            start = math.fsum(loads[tag]["starting_kva"] for tag in tags)
-            denominator = kva + xd2 * (start + running)
-            numerator = 100 * xd2 * start
-            if not all(math.isfinite(value) for value in (start, denominator, numerator)):
+            starts = [loads[tag]["starting_kva"] for tag in tags]
+            known_start = math.fsum(value for value in starts if value is not None)
+            start = known_start if all(value is not None for value in starts) else None
+            if not math.isfinite(known_start):
                 raise InputError("step calculation exceeds the supported numeric range")
-            dip = numerator / denominator
-            step_running = math.fsum(loads[tag]["running_kva"] for tag in tags)
-            next_running = math.fsum((running, step_running))
+            dip = None
+            if kva is not None and xd2 is not None and start is not None and running is not None:
+                denominator = kva + xd2 * (start + running)
+                numerator = 100 * xd2 * start
+                if not all(math.isfinite(value) for value in (denominator, numerator)):
+                    raise InputError("step calculation exceeds the supported numeric range")
+                dip = numerator / denominator
+            running_values = [loads[tag]["running_kva"] for tag in tags]
+            known_step_running = math.fsum(value for value in running_values if value is not None)
+            known_next_running = math.fsum((known_running, known_step_running))
+            step_running = known_step_running if all(value is not None for value in running_values) else None
+            next_running = math.fsum((running, step_running)) if running is not None and step_running is not None else None
         except OverflowError as exc:
             raise InputError("step calculation exceeds the supported numeric range") from exc
-        recovery = 0.6 + 0.08 * dip
+        recovery = 0.6 + 0.08 * dip if dip is not None else None
         results.append({"step": index + 1, "loads": tags, "step_kva_start": start,
-                        "prior_running_kva": running, "voltage_dip_pct": dip,
-                        "recovery_s": recovery, "dip_within_limit": dip <= dip_limit,
-                        "recovery_within_limit": recovery <= recovery_limit})
+                        "known_step_kva_start": known_start,
+                        "prior_running_kva": running, "known_prior_running_kva": known_running, "voltage_dip_pct": dip,
+                        "recovery_s": recovery,
+                        "dip_within_limit": (dip <= dip_limit if dip is not None and dip_limit is not None
+                                             and generator_evidence is not None and limits_evidence is not None
+                                             else None),
+                        "recovery_within_limit": (recovery <= recovery_limit
+                                                  if recovery is not None and recovery_limit is not None
+                                                  and generator_evidence is not None and limits_evidence is not None
+                                                  else None)})
         running = next_running
+        known_running = known_next_running
     missing = sorted(set(loads) - seen)
     emergency_missing_first = sorted(tag for tag, row in loads.items()
                                      if row["emergency"] and tag not in results[0]["loads"])
-    running_kw = running * pf
+    running_kw = running * pf if running is not None and pf is not None else None
     issues = []
     if missing:
         issues.append("load tags omitted from sequence: " + ", ".join(missing))
     if emergency_missing_first:
         issues.append("emergency load tags not in first step: " + ", ".join(emergency_missing_first))
-    if running_kw > standby_kw:
+    if running_kw is not None and standby_kw is not None and generator_evidence is not None and running_kw > standby_kw:
         issues.append("total sequenced running kW exceeds standby rating")
-    if any(not step["dip_within_limit"] or not step["recovery_within_limit"] for step in results):
+    if any(step["dip_within_limit"] is False or step["recovery_within_limit"] is False for step in results):
         issues.append("one or more steps exceed dip or recovery limits")
     tag_steps = {tag: step["step"] for step in results for tag in step["loads"]}
     order_checks = []
@@ -121,9 +149,11 @@ def check_generator_steps(data: object) -> dict:
             issues.append(f"{ident}: supplied before loads do not all precede after loads")
         order_checks.append({"id": ident, **groups, "evidence": text(row["evidence"], f"{label}.evidence"),
                              "comparison": comparison, "missing_tags": missing_tags})
-    return {"status": "partial", "comparison": "issues_found" if issues else "supplied_sequence_within_limits",
+    return {"status": "partial", "comparison": ("issues_found" if issues else
+            "inconclusive_missing_inputs" if missing_inputs else "supplied_sequence_within_limits"),
+            "missing_inputs": sorted(missing_inputs),
             "basis_evidence": basis, "generator_evidence": generator_evidence, "limits_evidence": limits_evidence,
-            "loads": loads, "steps": results, "sequenced_running_kva": running,
+            "loads": loads, "steps": results, "sequenced_running_kva": running, "known_sequenced_running_kva": known_running,
             "sequenced_running_kw": running_kw, "step_order_checks": order_checks, "issues": issues,
             "limitations": "Uses the supplied GSB-01 method only; inputs, load inventory, transfer-switch "
             "classification, source applicability and limit values require independent verification. "

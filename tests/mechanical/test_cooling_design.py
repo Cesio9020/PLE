@@ -148,12 +148,13 @@ class CoolingDesignTests(unittest.TestCase):
         class FakeSession:
             def __init__(self):
                 self.writes = {}
+                self.data = request()
 
             async def log(self, _text):
                 pass
 
             async def read_file(self, path):
-                return {"in.yaml": yaml.safe_dump(request()).encode(), "tower.idf": tower,
+                return {"in.yaml": yaml.safe_dump(self.data).encode(), "tower.idf": tower,
                         "chiller.idf": chiller}[path]
 
             async def write_file(self, path, contents):
@@ -166,6 +167,42 @@ class CoolingDesignTests(unittest.TestCase):
         ))
         self.assertIn("Checker status: partial", message)
         self.assertEqual(json.loads(session.writes["out.json"])["one_cell_out"]["status"], "evaluated")
+        session.data["supports"] = None
+        message = asyncio.run(Agent(session).run_tool(
+            "check_cooling_design", {"input_path": "in.yaml", "output_path": "partial.json"}
+        ))
+        self.assertIn("Checker status: partial", message)
+        report = json.loads(session.writes["partial.json"])
+        self.assertEqual(report["missing_inputs"], ["supports"])
+        self.assertEqual(report["structural_status"], "not_evaluated")
+        self.assertEqual(report["one_cell_out"]["status"], "evaluated")
+
+    def test_missing_support_data_does_not_block_cooling_checks(self):
+        tower, chiller = coupled_files()
+        data = request()
+        del data["supports"][0]["allowable_psf"]
+        data["supports"][1]["operating_weight_lb"] = None
+        report = check_cooling_design(data, tower, chiller)
+        self.assertEqual(report["missing_inputs"],
+                         ["supports[0].allowable_psf", "supports[1].operating_weight_lb"])
+        self.assertEqual(report["supports"][0]["pressure_psf"], 50)
+        self.assertEqual(report["supports"][0]["status"], "not_evaluated")
+        self.assertIsNone(report["supports"][1]["pressure_psf"])
+        self.assertEqual(report["supports"][2]["status"], "pass")
+        self.assertEqual(report["structural_status"], "not_evaluated")
+        self.assertIsNone(report["structural_relative_margin"])
+        self.assertEqual(report["design"]["status"], "evaluated")
+        data["supports"][0]["allowable_psf"] = 50
+        data["supports"][1]["operating_weight_lb"] = 1000
+        report = check_cooling_design(data, tower, chiller)
+        self.assertEqual(report["missing_inputs"], [])
+        self.assertEqual(report["structural_status"], "evaluated")
+        self.assertEqual(report["structural_relative_margin"], 0)
+        del data["supports"]
+        report = check_cooling_design(data, tower, chiller)
+        self.assertEqual(report["missing_inputs"], ["supports"])
+        self.assertEqual(report["design"]["status"], "evaluated")
+        self.assertEqual(report["structural_status"], "not_evaluated")
 
 
 if __name__ == "__main__":

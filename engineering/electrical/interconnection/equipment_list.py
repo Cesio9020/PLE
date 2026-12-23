@@ -57,17 +57,21 @@ def check_equipment_list(data: object, workbook_bytes: bytes) -> dict[str, Any]:
         "current_edition_confirmed", "edition_evidence", "catalog_complete",
         "catalog_evidence", "ranges", "components",
     }
-    check_keys(data, keys, keys, "input")
+    optional = {"current_edition_confirmed", "catalog_complete"}
+    check_keys(data, keys - optional, keys, "input")
     path = text(data["xlsx_path"], "xlsx_path")
     edition = text(data["edition"], "edition")
     effective = _date(data["edition_effective_date"], "edition_effective_date")
     review = _date(data["review_date"], "review_date")
     if effective > review:
         raise InputError("edition_effective_date must not be after review_date")
-    current = data["current_edition_confirmed"]
-    complete = data["catalog_complete"]
-    if not isinstance(current, bool) or not isinstance(complete, bool):
-        raise InputError("current_edition_confirmed and catalog_complete must be booleans")
+    current = data.get("current_edition_confirmed")
+    complete = data.get("catalog_complete")
+    if (current is not None and not isinstance(current, bool)) or (
+        complete is not None and not isinstance(complete, bool)
+    ):
+        raise InputError("current_edition_confirmed and catalog_complete must be booleans or null")
+    missing_inputs = [name for name in sorted(optional) if data.get(name) is None]
     edition_evidence = text(data["edition_evidence"], "edition_evidence")
     catalog_evidence = text(data["catalog_evidence"], "catalog_evidence")
 
@@ -191,6 +195,7 @@ def check_equipment_list(data: object, workbook_bytes: bytes) -> dict[str, Any]:
         "edition_evidence": edition_evidence,
         "catalog_complete": complete,
         "catalog_evidence": catalog_evidence,
+        "missing_inputs": missing_inputs,
         "ranges": range_reports,
         "components": results,
         "limitations": (

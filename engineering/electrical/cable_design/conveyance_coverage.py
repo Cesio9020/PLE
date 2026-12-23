@@ -1,4 +1,4 @@
-"""Check selected completeness signals in the issued MV conveyance workbook."""
+"""Check selected completeness signals in a caller-specified conveyance workbook."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from openpyxl.utils import get_column_letter
 from shapely.geometry import LineString, Point
 
 from engineering.common.validation import InputError, check_keys, mapping, text
-from engineering.electrical.cable_design.conveyance_workbook import HEADERS
+from engineering.electrical.cable_design.conveyance_workbook import HEADERS, parse_requirements
 
 
 def _route_line(value: object) -> LineString | None:
@@ -43,10 +43,25 @@ def review_conveyance_coverage(
     data: object, workbook_bytes: bytes, report_bytes: bytes | None = None
 ) -> dict[str, Any]:
     data = mapping(data, "input")
-    keys = {"workbook_path", "evidence"}
-    check_keys(data, keys, keys | {"report_path"}, "input")
+    keys = {"workbook_path", "evidence", "requirements"}
+    check_keys(data, keys, keys | {"report_path", "protection_requirements"}, "input")
     path = text(data["workbook_path"], "workbook_path")
     evidence = text(data["evidence"], "evidence")
+    required_types, requirements_evidence = parse_requirements(data["requirements"])
+    protection_kinds: set[str] = set()
+    protection_systems: set[str] = set()
+    protection_evidence = None
+    if "protection_requirements" in data:
+        raw = mapping(data["protection_requirements"], "protection_requirements")
+        fields = {"structure_kinds", "allowed_systems", "evidence"}
+        check_keys(raw, fields, fields, "protection_requirements")
+        kinds = raw["structure_kinds"]
+        systems = raw["allowed_systems"]
+        if not isinstance(kinds, list) or not kinds or not isinstance(systems, list) or not systems:
+            raise InputError("protection_requirements kinds and systems must be nonempty lists")
+        protection_kinds = {text(value, "structure kind") for value in kinds}
+        protection_systems = {text(value, "allowed protective system") for value in systems}
+        protection_evidence = text(raw["evidence"], "protection_requirements.evidence")
     report_path = text(data["report_path"], "report_path") if "report_path" in data else None
     if report_path is None and report_bytes is not None:
         raise InputError("report_path is required when report bytes are supplied")
@@ -114,9 +129,7 @@ def review_conveyance_coverage(
                     issues.append(f"{location}: multiplication or division uses nonnumeric "
                                   f"Markups!B{row_number}; review formula and any conditional branch")
 
-    item_ids = [f"C{n:02}" for n in range(1, 8)]
-    required_types = {item: ({"RMC", "EMT", "TRAY-EN", "TRAY-LD"} if item == "C05"
-                             else {"CEDB", "UEDB", "DBC", "HDD", "OH"}) for item in item_ids}
+    item_ids = list(required_types)
 
     def present(value: object) -> bool:
         return value is not None and (not isinstance(value, str) or bool(value.strip()))
@@ -127,9 +140,10 @@ def review_conveyance_coverage(
                 issues.append(f"{name}: unknown or missing item_id {row['item_id']!r}")
 
     for row in records["Structures"]:
-        if row["kind"] == "MH" and row["protective_system"] not in {"slope", "box"}:
-            issues.append(f"{row['item_id']}: manhole {row['structure_id']!r} has no declared "
-                          "protective system for the issued 8 ft excavation basis (PCSFA-IEDS 4.12)")
+        if (protection_evidence and row["kind"] in protection_kinds
+                and row["protective_system"] not in protection_systems):
+            issues.append(f"{row['item_id']}: structure {row['structure_id']!r} has no declared "
+                          "protective system matching the supplied requirements")
 
     item_counts = Counter(row["item_id"] for row in records["Items"])
     alternatives = defaultdict(list)
@@ -279,7 +293,7 @@ def review_conveyance_coverage(
             if not isinstance(applies, str):
                 continue
             targets = {part.strip().upper() for part in applies.split(",")}
-            if (item in targets or "ALL" in targets or "C01-C07" in targets) and all(
+            if (item.upper() in targets or "ALL" in targets) and all(
                 present(row[key]) for key in ("document", "clause", "requirement")
             ):
                 cited = True
@@ -297,11 +311,15 @@ def review_conveyance_coverage(
             report_text = report_bytes.decode("utf-8-sig")
         except UnicodeDecodeError as exc:
             raise InputError("report must be UTF-8 Markdown") from exc
-        headings = list(re.finditer(r"(?im)^\s{0,3}#{1,6}\s+(C0[1-7])\b[^\n]*$", report_text))
+        item_pattern = "|".join(re.escape(item) for item in sorted(item_ids, key=len, reverse=True))
+        headings = list(re.finditer(
+            rf"(?im)^[ \t]{{0,3}}#{{1,6}}[ \t]+({item_pattern})(?=$|[\s:])[^\n]*$", report_text,
+        ))
+        canonical = {item.casefold(): item for item in item_ids}
         sections: dict[str, list[str]] = defaultdict(list)
         for index, heading in enumerate(headings):
             end = headings[index + 1].start() if index + 1 < len(headings) else len(report_text)
-            sections[heading.group(1).upper()].append(report_text[heading.end():end])
+            sections[canonical[heading.group(1).casefold()]].append(report_text[heading.end():end])
         report_issues = []
         for item in item_ids:
             if item not in sections:
@@ -329,12 +347,15 @@ def review_conveyance_coverage(
         }
     return {"status": "partial", "comparison": "issues_found" if issues else "selected_coverage_present",
             "source": {"path": path, "sha256": sha256(workbook_bytes).hexdigest()},
-            "evidence": evidence, "issues": issues, "report_review": report_review,
+            "evidence": evidence, "requirements_evidence": requirements_evidence,
+            "protection_review": ("supplied_requirements_unverified" if protection_evidence else "not_evaluated"),
+            "protection_evidence": protection_evidence,
+            "issues": issues, "report_review": report_review,
             "limitations": "Checks selected row and reference presence only. It cannot determine whether routes, "
             "structures, pulls, sources, quantities, calculations or findings are complete or correct; it does not "
             "evaluate formulas, verify all formula references or prove pull ordering matches the physical route. "
             "The plan-geometry screen uses a 0.15 ft tolerance and does not check risers, bends or route validity. "
-            "The manhole protection presence check uses the issued 8 ft excavation basis, but does not check "
+            "Protection is checked only when requirements are supplied, and does not check "
             "slope suitability, shielding, soil or groundwater. "
             "Only direct multiplication/division by text-valued Markups cells is screened. Overhead pull chains are not checked. "
             "Optional Markdown report review uses item headings and textual signals, not table parsing; "

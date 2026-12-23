@@ -2,6 +2,7 @@
 # Keys for local runs (--env-file) stay out of git and out of the build.
 *.env
 .venv/
+.venv-*/
 __pycache__/
 *.pyc
 .DS_Store

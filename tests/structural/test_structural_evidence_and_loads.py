@@ -29,6 +29,19 @@ def bolt_data():
     }
 
 
+def eccentric_bolt_data():
+    return {
+        "connection_id": "C2", "evidence": "synthetic",
+        "distribution_evidence": "synthetic rigid equal stiffness", "capacity_basis": "ASD",
+        "bolts": [
+            {"id": "A", "x_in": -1, "y_in": 0, "shear_capacity_lb": 2000, "evidence": "synthetic"},
+            {"id": "B", "x_in": 1, "y_in": 0, "shear_capacity_lb": 2000, "evidence": "synthetic"},
+        ],
+        "combinations": [{"id": "W", "basis": "ASD", "shear_x_lb": 0,
+                          "shear_y_lb": 4000, "moment_lb_in": 2000, "evidence": "synthetic"}],
+    }
+
+
 def seismic_data():
     return {
         "equipment_id": "tower", "evidence": "synthetic", "weight_lb": 10000,
@@ -74,6 +87,57 @@ def panel_data():
 
 
 class StructuralEvidenceAndLoadsTests(unittest.TestCase):
+    def test_panel_missing_evidence_only_blocks_dependent_comparisons(self):
+        data = panel_data()
+        data["load_cases"].append({"id": "other", "basis": "ASD", "panel_shear_kip": 10,
+                                   "evidence": "synthetic"})
+        del data["embeds"]["evidence"]
+        report = check_panel_connections(data)
+        self.assertIn("embeds.evidence", report["missing_inputs"])
+        self.assertEqual(report["embed_count"], 2)
+        self.assertEqual(report["minimum_count_status"], "not_evaluated")
+        self.assertEqual(report["consecutive_spacing_status"], "not_evaluated")
+        self.assertEqual(report["load_cases"][0]["embed_group"]["capacity_kip"], 8.4)
+        self.assertEqual(report["load_cases"][0]["embed_group"]["status"], "not_evaluated")
+        self.assertEqual(report["load_cases"][0]["base_shear"]["status"], "pass")
+        data["embeds"]["evidence"] = "synthetic"
+        data["tie_down"]["evidence"] = None
+        stability = check_panel_connections(data)["load_cases"][0]["stability"]
+        self.assertEqual(stability["without_tie_down_status"], "pass")
+        self.assertEqual(stability["hypothetical_pair_status"], "pass")
+        self.assertEqual(stability["status"], "not_evaluated")
+        data["load_cases"][0]["panel_shear_kip"] = 47.01
+        stability = check_panel_connections(data)["load_cases"][0]["stability"]
+        self.assertEqual(stability["hypothetical_pair_status"], "fail")
+        self.assertEqual(stability["status"], "not_evaluated")
+        data["load_cases"][0]["panel_shear_kip"] = 3
+        data["tie_down"]["evidence"] = "synthetic"
+        del data["load_cases"][0]["evidence"]
+        report = check_panel_connections(data)
+        self.assertIn("load_cases[0].evidence", report["missing_inputs"])
+        self.assertEqual(report["load_cases"][0]["base_shear"]["demand_kip"], 3)
+        self.assertEqual(report["load_cases"][0]["base_shear"]["status"], "not_evaluated")
+        self.assertEqual(report["load_cases"][1]["base_shear"]["status"], "pass")
+        data["load_cases"][0]["evidence"] = ""
+        with self.assertRaises(InputError):
+            check_panel_connections(data)
+
+    def test_panel_missing_shared_evidence_keeps_conditional_numbers(self):
+        for field in ("geometry", "criteria"):
+            data = panel_data()
+            data[field]["evidence"] = None
+            report = check_panel_connections(data)
+            self.assertIn(f"{field}.evidence", report["missing_inputs"])
+            self.assertEqual(report["gross_weight_kip"], 20)
+            case = report["load_cases"][0]
+            self.assertEqual(case["base_shear"]["capacity_kip"], 14)
+            self.assertEqual(case["base_shear"]["status"], "not_evaluated")
+            self.assertEqual(case["stability"]["status"], "not_evaluated")
+            if field == "criteria":
+                self.assertEqual(report["minimum_count_status"], "not_evaluated")
+            else:
+                self.assertEqual(report["minimum_count_status"], "pass")
+
     def test_panel_connections_boundaries_and_separate_cases(self):
         data = panel_data()
         data["load_cases"].extend([
@@ -165,6 +229,73 @@ class StructuralEvidenceAndLoadsTests(unittest.TestCase):
         self.assertEqual(stability["required_tie_down_uplift_kip"], 2)
         self.assertEqual(stability["hypothetical_pair_status"], "pass")
 
+    def test_panel_connections_missing_criteria_and_loads(self):
+        data = panel_data()
+        del data["criteria"]["embed_capacity_kip"]
+        data["criteria"]["max_embed_spacing_ft"] = None
+        data["criteria"]["minimum_embeds"] = None
+        report = check_panel_connections(data)
+        self.assertEqual(report["missing_inputs"], [
+            "criteria.embed_capacity_kip", "criteria.max_embed_spacing_ft", "criteria.minimum_embeds",
+        ])
+        self.assertEqual(report["minimum_count_status"], "not_evaluated")
+        self.assertEqual(report["consecutive_spacing_status"], "not_evaluated")
+        case = report["load_cases"][0]
+        self.assertEqual(case["embed_group"]["status"], "not_evaluated")
+        self.assertEqual(case["base_shear"]["status"], "pass")
+        self.assertEqual(case["stability"]["status"], "pass")
+
+        data = panel_data()
+        data["criteria"]["dead_load_factor"] = None
+        data["criteria"]["base_capacity_kip_per_ft"] = None
+        report = check_panel_connections(data)
+        case = report["load_cases"][0]
+        self.assertEqual(report["gross_weight_kip"], 20)
+        self.assertEqual(case["embed_group"]["status"], "pass")
+        self.assertEqual(case["base_shear"]["status"], "not_evaluated")
+        self.assertIsNone(case["stability"]["restoring_kip_ft"])
+        self.assertEqual(case["stability"]["status"], "not_evaluated")
+        data["criteria"]["dead_load_factor"] = 0.6
+        data["criteria"]["unit_weight_kip_per_ft3"] = None
+        report = check_panel_connections(data)
+        self.assertIsNone(report["gross_weight_kip"])
+        self.assertEqual(report["load_cases"][0]["embed_group"]["status"], "pass")
+        self.assertEqual(report["load_cases"][0]["stability"]["status"], "not_evaluated")
+
+        data = panel_data()
+        data["criteria"]["tie_down_capacity_kip"] = None
+        stability = check_panel_connections(data)["load_cases"][0]["stability"]
+        self.assertEqual(stability["tie_down_moment_kip_ft"], 0)
+        self.assertEqual(stability["status"], "pass")
+        self.assertEqual(stability["hypothetical_pair_status"], "not_evaluated")
+        data["tie_down"]["pair_provided"] = True
+        self.assertEqual(check_panel_connections(data)["load_cases"][0]["stability"]["status"], "not_evaluated")
+
+        data = panel_data()
+        data["load_cases"].append({"id": "second", "basis": "ASD", "panel_shear_kip": 0, "evidence": "synthetic"})
+        data["load_cases"][0]["panel_shear_kip"] = None
+        report = check_panel_connections(data)
+        self.assertIn("load_cases[0].panel_shear_kip", report["missing_inputs"])
+        self.assertEqual(report["load_cases"][0]["base_shear"]["status"], "not_evaluated")
+        self.assertEqual(report["load_cases"][0]["stability"]["status"], "not_evaluated")
+        self.assertEqual(report["load_cases"][1]["base_shear"]["status"], "pass")
+        data["load_cases"][0]["panel_shear_kip"] = 3
+        self.assertEqual(check_panel_connections(data)["missing_inputs"], [])
+        data["criteria"]["minimum_embeds"] = 0
+        with self.assertRaises(InputError):
+            check_panel_connections(data)
+        data = panel_data()
+        del data["embeds"]["locations_ft"]
+        del data["tie_down"]["pair_provided"]
+        report = check_panel_connections(data)
+        self.assertIn("embeds.locations_ft", report["missing_inputs"])
+        self.assertIn("tie_down.pair_provided", report["missing_inputs"])
+        self.assertEqual(report["load_cases"][0]["base_shear"]["status"], "pass")
+        data["criteria"]["minimum_embeds"] = None
+        data["criteria"]["embed_capacity_kip"] = -1
+        with self.assertRaises(InputError):
+            check_panel_connections(data)
+
     def test_bolt_equal_sharing_and_separate_combinations(self):
         data = bolt_data()
         second = copy.deepcopy(data["combinations"][0])
@@ -179,6 +310,124 @@ class StructuralEvidenceAndLoadsTests(unittest.TestCase):
         with self.assertRaisesRegex(InputError, "must match"):
             screen_steel_bolt_group(data)
 
+    def test_bolt_missing_inputs_preserve_independent_combinations(self):
+        data = bolt_data()
+        second = copy.deepcopy(data["combinations"][0])
+        second.update(id="W2", shear_x_lb=0, shear_y_lb=4001)
+        data["combinations"].append(second)
+        data["combinations"][0]["shear_y_lb"] = None
+        report = screen_steel_bolt_group(data)
+        self.assertEqual(report["missing_inputs"], ["combinations[0].shear_y_lb"])
+        self.assertIsNone(report["combinations"][0]["per_bolt_shear_lb"])
+        self.assertEqual(report["combinations"][0]["status"], "not_evaluated")
+        self.assertEqual(report["combinations"][1]["status"], "fail")
+        data["combinations"][0]["shear_y_lb"] = -3200
+        del data["bolt_shear_capacity_lb"]
+        report = screen_steel_bolt_group(data)
+        self.assertEqual(report["combinations"][0]["resultant_shear_lb"], 4000)
+        self.assertEqual(report["combinations"][0]["per_bolt_shear_lb"], 1000)
+        self.assertIsNone(report["combinations"][0]["utilization"])
+        self.assertEqual(report["combinations"][0]["status"], "not_evaluated")
+        data["bolt_shear_capacity_lb"] = 1000
+        data["bolt_count"] = None
+        report = screen_steel_bolt_group(data)
+        self.assertEqual(report["combinations"][0]["resultant_shear_lb"], 4000)
+        self.assertIsNone(report["combinations"][0]["per_bolt_shear_lb"])
+        data["bolt_count"] = 4
+        report = screen_steel_bolt_group(data)
+        self.assertEqual(report["missing_inputs"], [])
+        self.assertEqual(report["combinations"][0]["status"], "pass")
+        data["bolt_count"] = 0
+        with self.assertRaises(InputError):
+            screen_steel_bolt_group(data)
+        data["bolt_count"] = None
+        data["combinations"][0]["shear_x_lb"] = float("nan")
+        with self.assertRaises(InputError):
+            screen_steel_bolt_group(data)
+
+    def test_bolt_capacity_evidence_keeps_conditional_demand(self):
+        data = bolt_data()
+        data["capacity_evidence"] = None
+        report = screen_steel_bolt_group(data)
+        case = report["combinations"][0]
+        self.assertIn("capacity_evidence", report["missing_inputs"])
+        self.assertEqual(case["resultant_shear_lb"], 4000)
+        self.assertEqual(case["per_bolt_shear_lb"], 1000)
+        self.assertEqual(case["utilization"], 1)
+        self.assertEqual(case["status"], "not_evaluated")
+        data["capacity_evidence"] = "synthetic"
+        self.assertEqual(screen_steel_bolt_group(data)["combinations"][0]["status"], "pass")
+        data["capacity_evidence"] = ""
+        with self.assertRaises(InputError):
+            screen_steel_bolt_group(data)
+
+    def test_bolt_missing_combination_or_shared_evidence_keeps_conditional_forces(self):
+        data = bolt_data()
+        second = copy.deepcopy(data["combinations"][0])
+        second.update(id="W2", shear_x_lb=0, shear_y_lb=4001)
+        data["combinations"].append(second)
+        del data["combinations"][0]["evidence"]
+        report = screen_steel_bolt_group(data)
+        first, second = report["combinations"]
+        self.assertIn("combinations[0].evidence", report["missing_inputs"])
+        self.assertEqual(first["resultant_shear_lb"], 4000)
+        self.assertEqual(first["utilization"], 1)
+        self.assertEqual(first["status"], "not_evaluated")
+        self.assertEqual(second["status"], "fail")
+        data["combinations"][0]["shear_y_lb"] = -3300
+        self.assertEqual(screen_steel_bolt_group(data)["combinations"][0]["status"], "not_evaluated")
+        data["distribution_evidence"] = None
+        report = screen_steel_bolt_group(data)
+        self.assertIn("distribution_evidence", report["missing_inputs"])
+        self.assertTrue(all(c["status"] == "not_evaluated" for c in report["combinations"]))
+        data["distribution_evidence"] = "synthetic"
+        data["evidence"] = None
+        self.assertTrue(all(c["status"] == "not_evaluated" for c in screen_steel_bolt_group(data)["combinations"]))
+        data["distribution_evidence"] = ""
+        with self.assertRaises(InputError):
+            screen_steel_bolt_group(data)
+
+    def test_eccentric_missing_combination_or_shared_evidence_is_scoped(self):
+        data = eccentric_bolt_data()
+        second = copy.deepcopy(data["combinations"][0])
+        second["id"] = "W2"
+        data["combinations"].append(second)
+        data["combinations"][0]["evidence"] = None
+        report = screen_eccentric_steel_bolt_group(data)
+        self.assertIn("combinations[0].evidence", report["missing_inputs"])
+        self.assertEqual(report["centroid_in"], [0, 0])
+        self.assertEqual(report["combinations"][0]["bolts"][1]["resultant_lb"], 3000)
+        self.assertTrue(all(b["status"] == "not_evaluated" for b in report["combinations"][0]["bolts"]))
+        self.assertEqual(report["combinations"][1]["bolts"][1]["status"], "fail")
+        del data["evidence"]
+        report = screen_eccentric_steel_bolt_group(data)
+        self.assertIn("evidence", report["missing_inputs"])
+        self.assertTrue(all(b["status"] == "not_evaluated" for c in report["combinations"] for b in c["bolts"]))
+        data["evidence"] = "synthetic"
+        del data["distribution_evidence"]
+        report = screen_eccentric_steel_bolt_group(data)
+        self.assertIn("distribution_evidence", report["missing_inputs"])
+        self.assertTrue(all(b["status"] == "not_evaluated" for c in report["combinations"] for b in c["bolts"]))
+        data["combinations"][1]["evidence"] = ""
+        with self.assertRaises(InputError):
+            screen_eccentric_steel_bolt_group(data)
+
+    def test_eccentric_bolt_missing_evidence_keeps_forces_but_withholds_checks(self):
+        data = eccentric_bolt_data()
+        baseline = screen_eccentric_steel_bolt_group(data)
+        del data["bolts"][0]["evidence"]
+        report = screen_eccentric_steel_bolt_group(data)
+        self.assertIn("bolts[0].evidence", report["missing_inputs"])
+        self.assertEqual(report["centroid_in"], baseline["centroid_in"])
+        for actual, expected in zip(report["combinations"][0]["bolts"], baseline["combinations"][0]["bolts"]):
+            self.assertEqual(actual["resultant_lb"], expected["resultant_lb"])
+            self.assertEqual(actual["status"], "not_evaluated")
+        data["bolts"][0]["evidence"] = "synthetic"
+        self.assertEqual(screen_eccentric_steel_bolt_group(data)["combinations"][0]["bolts"][0]["status"], "pass")
+        data["bolts"][0]["evidence"] = ""
+        with self.assertRaises(InputError):
+            screen_eccentric_steel_bolt_group(data)
+
     def test_equipment_seismic_force_moment_and_invalid_direction(self):
         data = seismic_data()
         case = calculate_equipment_seismic(data)["cases"][0]
@@ -189,6 +438,33 @@ class StructuralEvidenceAndLoadsTests(unittest.TestCase):
             calculate_equipment_seismic(data)
         data["cases"][0]["direction"] = [1, 0, 0]
         data["cases"][0]["coefficient"] = float("nan")
+        with self.assertRaises(InputError):
+            calculate_equipment_seismic(data)
+
+    def test_equipment_seismic_missing_inputs_preserve_other_results(self):
+        data = seismic_data()
+        second = copy.deepcopy(data["cases"][0])
+        second.update(id="Y", direction=[0, 1, 0])
+        data["cases"].append(second)
+        data["cases"][0]["coefficient"] = None
+        data["application_point_ft"] = None
+        report = calculate_equipment_seismic(data)
+        self.assertEqual(report["missing_inputs"], ["application_point_ft", "cases[0].coefficient"])
+        self.assertIsNone(report["cases"][0]["force_lb"])
+        self.assertEqual(report["cases"][1]["force_lb"], [0, 4000, 0])
+        self.assertIsNone(report["cases"][1]["moment_lb_ft"])
+        data["cases"][0]["coefficient"] = 0.4
+        data["application_point_ft"] = [0, 0, 10]
+        data["cases"][0]["direction"] = None
+        report = calculate_equipment_seismic(data)
+        self.assertEqual(report["cases"][0]["force_magnitude_lb"], 4000)
+        self.assertIsNone(report["cases"][0]["force_lb"])
+        data["cases"][0]["direction"] = [1, 0, 0]
+        report = calculate_equipment_seismic(data)
+        self.assertEqual(report["missing_inputs"], [])
+        self.assertEqual(report["cases"][0]["moment_lb_ft"], [0, 40000, 0])
+        data["weight_lb"] = None
+        data["cases"][0]["direction"] = [0, 0, 1]
         with self.assertRaises(InputError):
             calculate_equipment_seismic(data)
 
@@ -215,17 +491,40 @@ class StructuralEvidenceAndLoadsTests(unittest.TestCase):
         with self.assertRaisesRegex(InputError, "must explicitly be"):
             calculate_asce716_equipment_seismic(data)
 
+    def test_asce716_missing_parameters_preserve_known_bounds(self):
+        data = seismic_data()
+        data["code_basis"] = "ASCE/SEI 7-16"
+        data["parameters"] = {"sds": 1, "ap": None, "rp": 6, "ip": 1,
+                              "z_ft": 1, "h_ft": 1, "evidence": "synthetic"}
+        data["cases"][0].pop("coefficient")
+        report = calculate_asce716_equipment_seismic(data)
+        self.assertEqual(report["missing_inputs"], ["parameters.ap"])
+        self.assertEqual(report["cases"][0]["missing_inputs"], ["parameters.ap"])
+        self.assertEqual(report["coefficient_check"]["minimum"], 0.3)
+        self.assertEqual(report["coefficient_check"]["maximum"], 1.6)
+        self.assertEqual(report["force_bounds_lb"], {"minimum": 3000, "maximum": 16000})
+        self.assertIsNone(report["coefficient_check"]["used"])
+        self.assertIsNone(report["cases"][0]["force_lb"])
+        data["parameters"]["ap"] = 2.5
+        data["weight_lb"] = None
+        report = calculate_asce716_equipment_seismic(data)
+        self.assertIsNotNone(report["coefficient_check"]["used"])
+        self.assertEqual(report["force_bounds_lb"], {"minimum": None, "maximum": None})
+        self.assertEqual(report["missing_inputs"], ["weight_lb"])
+        self.assertIsNone(report["cases"][0]["force_lb"])
+        data["weight_lb"] = 10000
+        data["parameters"]["sds"] = 0
+        report = calculate_asce716_equipment_seismic(data)
+        self.assertEqual(report["missing_inputs"], [])
+        self.assertEqual(report["cases"][0]["force_lb"], [0, 0, 0])
+        self.assertEqual(report["force_bounds_lb"], {"minimum": 0, "maximum": 0})
+        data["parameters"]["sds"] = None
+        data["parameters"]["ap"] = 3
+        with self.assertRaises(InputError):
+            calculate_asce716_equipment_seismic(data)
+
     def test_eccentric_bolts_force_moment_and_failures(self):
-        data = {
-            "connection_id": "C2", "evidence": "synthetic",
-            "distribution_evidence": "synthetic rigid equal stiffness", "capacity_basis": "ASD",
-            "bolts": [
-                {"id": "A", "x_in": -1, "y_in": 0, "shear_capacity_lb": 2000, "evidence": "synthetic"},
-                {"id": "B", "x_in": 1, "y_in": 0, "shear_capacity_lb": 2000, "evidence": "synthetic"},
-            ],
-            "combinations": [{"id": "W", "basis": "ASD", "shear_x_lb": 0,
-                              "shear_y_lb": 4000, "moment_lb_in": 2000, "evidence": "synthetic"}],
-        }
+        data = eccentric_bolt_data()
         result = screen_eccentric_steel_bolt_group(data)
         bolts = result["combinations"][0]["bolts"]
         self.assertEqual([bolt["shear_y_lb"] for bolt in bolts], [1000, 3000])
@@ -237,6 +536,48 @@ class StructuralEvidenceAndLoadsTests(unittest.TestCase):
             screen_eccentric_steel_bolt_group(data)
         data["combinations"][0]["moment_lb_in"] = 0
         self.assertEqual(screen_eccentric_steel_bolt_group(data)["combinations"][0]["bolts"][0]["shear_y_lb"], 4000)
+
+    def test_eccentric_bolts_partial_loads_and_capacities(self):
+        data = eccentric_bolt_data()
+        del data["bolts"][0]["shear_capacity_lb"]
+        report = screen_eccentric_steel_bolt_group(data)
+        first, second = report["combinations"][0]["bolts"]
+        self.assertEqual(report["missing_inputs"], ["bolts[0].shear_capacity_lb"])
+        self.assertEqual(first["resultant_lb"], 1000)
+        self.assertEqual(first["status"], "not_evaluated")
+        self.assertIsNone(first["utilization"])
+        self.assertEqual(second["status"], "fail")
+        data["bolts"][0]["shear_capacity_lb"] = 2000
+        data["combinations"][0]["shear_y_lb"] = None
+        report = screen_eccentric_steel_bolt_group(data)
+        self.assertEqual(report["missing_inputs"], ["combinations[0].shear_y_lb"])
+        self.assertEqual(report["combinations"][0]["bolts"][0]["shear_x_lb"], 0)
+        self.assertIsNone(report["combinations"][0]["bolts"][0]["shear_y_lb"])
+        self.assertEqual(report["combinations"][0]["bolts"][0]["status"], "not_evaluated")
+        data["combinations"][0]["shear_y_lb"] = 4000
+        del data["combinations"][0]["moment_lb_in"]
+        report = screen_eccentric_steel_bolt_group(data)
+        self.assertIsNone(report["combinations"][0]["bolts"][0]["shear_x_lb"])
+        self.assertIsNone(report["combinations"][0]["bolts"][0]["shear_y_lb"])
+        data["combinations"][0]["moment_lb_in"] = 2000
+        report = screen_eccentric_steel_bolt_group(data)
+        self.assertEqual(report["missing_inputs"], [])
+        self.assertEqual([bolt["status"] for bolt in report["combinations"][0]["bolts"]], ["pass", "fail"])
+        data["bolts"][0]["shear_capacity_lb"] = -1
+        with self.assertRaises(InputError):
+            screen_eccentric_steel_bolt_group(data)
+        data["bolts"][0]["shear_capacity_lb"] = None
+        data["combinations"][0]["moment_lb_in"] = float("nan")
+        with self.assertRaises(InputError):
+            screen_eccentric_steel_bolt_group(data)
+        data = eccentric_bolt_data()
+        data["bolts"].pop()
+        data["combinations"][0]["moment_lb_in"] = None
+        report = screen_eccentric_steel_bolt_group(data)
+        self.assertEqual(report["combinations"][0]["bolts"][0]["status"], "not_evaluated")
+        data["combinations"][0]["moment_lb_in"] = 1
+        with self.assertRaisesRegex(InputError, "no rotational resistance"):
+            screen_eccentric_steel_bolt_group(data)
 
     def test_claim_conflicts_units_and_missing_are_not_resolved(self):
         result = review_structural_source_claims(source_data())
@@ -275,6 +616,43 @@ class StructuralEvidenceAndLoadsTests(unittest.TestCase):
             message = asyncio.run(Agent(session).run_tool(name, args))
             self.assertIn("error:", message)
             self.assertEqual(session.writes, {})
+        data = bolt_data()
+        data["bolt_shear_capacity_lb"] = None
+        session = FakeSession(data)
+        asyncio.run(Agent(session).run_tool("screen_steel_bolt_group", args))
+        report = json.loads(session.writes["out.json"])
+        self.assertEqual(report["missing_inputs"], ["bolt_shear_capacity_lb"])
+        self.assertEqual(report["combinations"][0]["per_bolt_shear_lb"], 1000)
+        self.assertEqual(report["combinations"][0]["status"], "not_evaluated")
+        data = bolt_data()
+        data["distribution_evidence"] = None
+        session = FakeSession(data)
+        asyncio.run(Agent(session).run_tool("screen_steel_bolt_group", args))
+        report = json.loads(session.writes["out.json"])
+        self.assertEqual(report["combinations"][0]["resultant_shear_lb"], 4000)
+        self.assertEqual(report["combinations"][0]["status"], "not_evaluated")
+        data = eccentric_bolt_data()
+        data["bolts"][0]["shear_capacity_lb"] = None
+        session = FakeSession(data)
+        asyncio.run(Agent(session).run_tool("screen_eccentric_steel_bolt_group", args))
+        report = json.loads(session.writes["out.json"])
+        self.assertEqual(report["missing_inputs"], ["bolts[0].shear_capacity_lb"])
+        self.assertEqual(report["combinations"][0]["bolts"][0]["status"], "not_evaluated")
+        self.assertEqual(report["combinations"][0]["bolts"][1]["status"], "fail")
+        data = seismic_data()
+        data["reference_point_ft"] = None
+        session = FakeSession(data)
+        asyncio.run(Agent(session).run_tool("calculate_equipment_seismic", args))
+        report = json.loads(session.writes["out.json"])
+        self.assertEqual(report["cases"][0]["force_lb"], [4000, 0, 0])
+        self.assertIsNone(report["cases"][0]["moment_lb_ft"])
+        data = panel_data()
+        data["criteria"]["embed_capacity_kip"] = None
+        session = FakeSession(data)
+        asyncio.run(Agent(session).run_tool("check_panel_connections", args))
+        report = json.loads(session.writes["out.json"])
+        self.assertEqual(report["load_cases"][0]["embed_group"]["status"], "not_evaluated")
+        self.assertEqual(report["load_cases"][0]["base_shear"]["status"], "pass")
 
     def test_new_calculators_harness_dispatch(self):
         seismic = seismic_data()
@@ -312,6 +690,15 @@ class StructuralEvidenceAndLoadsTests(unittest.TestCase):
             message = asyncio.run(Agent(session).run_tool(name, {"input_path": "in", "output_path": "out"}))
             self.assertIn("Checker status: partial", message)
             self.assertEqual(json.loads(session.writes["out"])["status"], "partial")
+        seismic["parameters"]["ap"] = None
+        session = FakeSession(seismic)
+        asyncio.run(Agent(session).run_tool(
+            "calculate_asce716_equipment_seismic", {"input_path": "in", "output_path": "out"}))
+        report = json.loads(session.writes["out"])
+        self.assertEqual(report["missing_inputs"], ["parameters.ap"])
+        self.assertAlmostEqual(report["force_bounds_lb"]["minimum"], 0.3 * 1.487 * 10000)
+        self.assertAlmostEqual(report["force_bounds_lb"]["maximum"], 1.6 * 1.487 * 10000)
+        self.assertIsNone(report["cases"][0]["force_lb"])
 
 
 if __name__ == "__main__":

@@ -140,6 +140,22 @@ class ProjectSelectionTests(unittest.TestCase):
         data["cost_inventory_complete"] = False
         with self.assertRaisesRegex(InputError, "cost_inventory_complete"):
             optimize_raceway_project(data)
+        data = example()
+        data["circuits"][0]["options"][0]["cost_lines"][0]["quantity"] = None
+        with self.assertRaisesRegex(InputError, "cost inputs are incomplete"):
+            optimize_raceway_project(data)
+        data = example()
+        data["circuits"][0]["options"][0]["raceway_check"]["ambient_c"] = None
+        with self.assertRaisesRegex(InputError, "raceway_check inputs are incomplete"):
+            optimize_raceway_project(data)
+        data = example()
+        del data["circuits"][0]["options"][0]["constraints"]["terminals"]
+        with self.assertRaisesRegex(InputError, "constraints inputs are incomplete"):
+            optimize_raceway_project(data)
+        data = example()
+        data["quantity_break_ft"] = None
+        with self.assertRaisesRegex(InputError, "cost inputs are incomplete"):
+            optimize_raceway_project(data)
 
     def test_harness_dispatch(self):
         class FakeSession:

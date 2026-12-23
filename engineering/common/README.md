@@ -420,6 +420,44 @@ compliance. A report with no candidates is not an approval.
 
 ## Submission package review
 
+### Declared design-verification workflow
+
+`review_design_workflow` uses `input_path` and `output_path` to review a
+reusable YAML/JSON ledger before selecting candidates by cost. It does not
+generate a design or infer the complete task requirements.
+
+- `evidence`: overall scope and assumptions.
+- `sources`: entries with `id`, `path`, lowercase `sha256`, `role`
+  (`criteria`, `analysis`, `deliverable`) and a nonempty `locator`.
+  The tool reads the actual files and reports changed hashes.
+- `requirements`: entries with `id`, `description`, boolean `hard`, unique
+  nonempty `cases`, `operator` (`le`, `ge`, `eq`, `is_true`), `limit`, `unit`
+  and `source_ids` referencing criteria. Boolean checks require `limit: true`
+  and `unit: boolean`.
+- `candidates`: entries with unique `id`, `observations` and `deliverables`.
+  Observations contain `requirement_id`, `case`, `value`, matching `unit`,
+  `verification` (`verified`, `unverified`), `evidence_ids` and `evidence`.
+  A missing value must be null and unverified; missing cases remain visible.
+  Deliverables contain a deliverable-role `evidence_id`, `requirement_ids`,
+  `verification` and `evidence`. Reviewed deliverable links must cover every
+  hard requirement before a candidate is eligible.
+- Optional candidate `cost` contains nonnegative `value`, `unit`,
+  `verification`, `evidence_ids` and `evidence`. Missing/unverified costs
+  prevent selection; incomparable cost units are rejected.
+
+Failed hard checks exclude candidates. Unknown hard checks, changed evidence and
+missing reviewed deliverables cannot become a pass. Selection is only the
+lowest supplied cost among the eligible declared candidates, not a globally
+optimal or certified design. Up to 50 source entries, 100 requirements,
+1,000 requirement/case combinations and 20 candidates are supported.
+Evidence is bounded to 16 MiB per file and 64 MiB total.
+
+Verification labels are caller assertions, not proof. Establish model and
+load-path validity independently; use `review_source_claims` for actual
+workbook-cell consistency and `review_submission_package` for file formats,
+headers and required rows. Hashes do not establish source authority,
+revisions, physical applicability or truthful measurement extraction.
+
 `review_submission_package` uses `input_path` and `output_path` to compare a
 ZIP against a caller-supplied contract. For example:
 
@@ -471,12 +509,54 @@ contract sources.
 `structure_matches` only means the supplied contract passed these checks.
 The tool does not verify the contract, nested JSON, other data rows, contents of drawings or
 calculations, engineering correctness or compliance. It does not run
-automatically for arbitrary tasks. The final-answer check invokes the same
-review automatically only for the specifically recognized Building A2 wind
-instruction and the `ec_0205_d100` data-hall device takeoff instruction and
-their known five-file schemas; otherwise the agent must invoke it with a
-supplied contract. For the device task, the register header is from the cited
-takeoff criteria manual rather than the instruction itself.
+automatically; the agent must invoke it with a supplied contract.
+
+For selected XLSX table rows, add `row_coverage` to the corresponding file
+specification. For example:
+
+```yaml
+  - name: results.xlsx
+    format: xlsx
+    sheets:
+      Stations: [case, wall, fraction, shear]
+    row_coverage:
+      - sheet: Stations
+        key_columns: [case, wall, fraction]
+        numeric_columns: [shear]
+        required_rows:
+          - [case-1, wall-A, 0.25]
+          - [case-1, wall-A, 0.5]
+        evidence: source for the required combinations and result columns
+```
+
+Each specified sheet must have an explicit or template-derived header
+contract. The tool checks up to 5,000 required keys and 5,000 data rows:
+missing keys, duplicate or invalid keys, and missing, formula or nonfinite
+numeric values are reported. Text and numeric keys are compared exactly;
+blank numeric values and formulas are not treated as verified results. Extra
+valid keys are permitted; `numeric_columns` may be empty for key-only
+checks. A match does not establish that the supplied rows cover all cases,
+that the results are correct, or that the requirements were interpreted
+correctly. Additional workbook sheets can be allowed with
+`allow_extra_sheets: true`.
+
+To compare selected literal values in every populated row, list both column
+names in `numeric_columns` and add, for example:
+
+```yaml
+        comparisons:
+          - demand_column: demand
+            capacity_column: capacity
+            evidence: source for the comparison and matching units
+```
+
+Both names must be distinct numeric columns. The check flags a signed demand
+greater than its capacity, including on extra rows. Equality passes this
+comparison. Formula cells and missing or nonfinite values are flagged rather
+than compared. The caller must verify sign conventions, units, combinations,
+capacity applicability and all source values; no formulas are evaluated,
+no units are converted, and a passing comparison does not establish design
+adequacy.
 
 ## Drawing review and view impacts
 

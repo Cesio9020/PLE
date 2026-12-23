@@ -82,63 +82,76 @@ def _calculate_point(data: object, limits_and_coefficients: list[float]) -> dict
         "coefficient_path", "object_name", "evidence", "wet_bulb_f", "heat_rejection_btuh",
         "water_flow_gpm", "nominal_cell_flow_gpm", "cells_in_service", "air_flow_ratio",
     }
-    check_keys(data, keys, keys, "input")
+    check_keys(data, {"coefficient_path", "object_name"}, keys, "input")
     path = text(data["coefficient_path"], "coefficient_path")
     name = text(data["object_name"], "object_name")
-    evidence = text(data["evidence"], "evidence")
-    wet_bulb_f = _finite(data["wet_bulb_f"], "wet_bulb_f")
-    heat = number(data["heat_rejection_btuh"], "heat_rejection_btuh")
-    flow = number(data["water_flow_gpm"], "water_flow_gpm")
-    nominal = number(data["nominal_cell_flow_gpm"], "nominal_cell_flow_gpm")
-    cells = data["cells_in_service"]
-    if isinstance(cells, bool) or not isinstance(cells, int) or cells < 1:
+    optional = ("evidence", "wet_bulb_f", "heat_rejection_btuh", "water_flow_gpm",
+                "nominal_cell_flow_gpm", "cells_in_service", "air_flow_ratio")
+    missing_inputs = [key for key in optional if data.get(key) is None]
+    evidence = text(data["evidence"], "evidence") if data.get("evidence") is not None else None
+    wet_bulb_f = _finite(data["wet_bulb_f"], "wet_bulb_f") if data.get("wet_bulb_f") is not None else None
+    heat = number(data["heat_rejection_btuh"], "heat_rejection_btuh") if data.get("heat_rejection_btuh") is not None else None
+    flow = number(data["water_flow_gpm"], "water_flow_gpm") if data.get("water_flow_gpm") is not None else None
+    nominal = (number(data["nominal_cell_flow_gpm"], "nominal_cell_flow_gpm")
+               if data.get("nominal_cell_flow_gpm") is not None else None)
+    cells = data.get("cells_in_service")
+    if cells is not None and (isinstance(cells, bool) or not isinstance(cells, int) or cells < 1):
         raise InputError("cells_in_service must be a positive integer")
-    air_ratio = number(data["air_flow_ratio"], "air_flow_ratio")
-    if air_ratio > 1:
+    air_ratio = number(data["air_flow_ratio"], "air_flow_ratio") if data.get("air_flow_ratio") is not None else None
+    if air_ratio is not None and air_ratio > 1:
         raise InputError("air_flow_ratio must not exceed 1")
     wb_min, wb_max, range_min, range_max, approach_min, approach_max, water_min, water_max, lg_max = (
         limits_and_coefficients[:9]
     )
     _validate_model(limits_and_coefficients)
-    wet_bulb_c = (wet_bulb_f - 32) * 5 / 9
-    capped_wb_c = min(max(wet_bulb_c, wb_min), wb_max)
-    range_f = heat / (500 * flow)
-    range_c = range_f * 5 / 9
+    wet_bulb_c = (wet_bulb_f - 32) * (5 / 9) if wet_bulb_f is not None else None
+    if wet_bulb_c is not None and not math.isfinite(wet_bulb_c):
+        raise InputError("wet bulb conversion is not finite")
+    capped_wb_c = min(max(wet_bulb_c, wb_min), wb_max) if wet_bulb_c is not None else None
+    range_f = heat / (500 * flow) if heat is not None and flow is not None else None
+    range_c = range_f * (5 / 9) if range_f is not None else None
     try:
-        water_ratio = flow / (cells * nominal)
+        per_cell = flow / cells if flow is not None and cells is not None else None
+        water_ratio = (flow / (cells * nominal)
+                       if flow is not None and cells is not None and nominal is not None else None)
     except OverflowError as exc:
         raise InputError("cell count and nominal flow produce an invalid water ratio") from exc
-    lg_ratio = water_ratio / air_ratio
-    if not water_min <= water_ratio <= water_max:
+    lg_ratio = water_ratio / air_ratio if water_ratio is not None and air_ratio is not None else None
+    if water_ratio is not None and not water_min <= water_ratio <= water_max:
         raise InputError("water flow ratio is outside the YorkCalc object limits")
-    if not range_min <= range_c <= range_max:
+    if range_c is not None and not range_min <= range_c <= range_max:
         raise InputError("temperature range is outside the YorkCalc object limits")
-    if lg_ratio > lg_max:
+    if lg_ratio is not None and lg_ratio > lg_max:
         raise InputError("liquid-to-gas ratio exceeds the YorkCalc object limit")
-    approach_c = _approach_c(limits_and_coefficients, capped_wb_c, range_c, water_ratio, air_ratio)
-    if not approach_min <= approach_c <= approach_max:
+    approach_c = (_approach_c(limits_and_coefficients, capped_wb_c, range_c, water_ratio, air_ratio)
+                  if capped_wb_c is not None and range_c is not None
+                  and water_ratio is not None and air_ratio is not None else None)
+    if approach_c is not None and not approach_min <= approach_c <= approach_max:
         raise InputError("model approach is outside the YorkCalc object limits")
-    supply_f = capped_wb_c * 9 / 5 + 32 + approach_c * 9 / 5
-    actual_approach_c = (supply_f - wet_bulb_f) * 5 / 9
-    if not approach_min <= actual_approach_c <= approach_max:
+    supply_f = (capped_wb_c * 9 / 5 + 32 + approach_c * 9 / 5
+                if capped_wb_c is not None and approach_c is not None else None)
+    actual_approach_c = ((supply_f - wet_bulb_f) * 5 / 9
+                         if supply_f is not None and wet_bulb_f is not None else None)
+    if actual_approach_c is not None and not approach_min <= actual_approach_c <= approach_max:
         raise InputError("actual approach is outside the YorkCalc object limits")
     return {
         "status": "partial",
         "source": {"coefficient_path": path, "object_name": name, "evidence": evidence},
         "wet_bulb_f": wet_bulb_f,
-        "model_wet_bulb_f": capped_wb_c * 9 / 5 + 32,
-        "wet_bulb_clamped": capped_wb_c != wet_bulb_c,
+        "model_wet_bulb_f": capped_wb_c * 9 / 5 + 32 if capped_wb_c is not None else None,
+        "wet_bulb_clamped": capped_wb_c != wet_bulb_c if wet_bulb_c is not None else None,
         "heat_rejection_btuh": heat,
         "water_flow_gpm": flow,
-        "water_flow_gpm_per_cell": flow / cells,
+        "water_flow_gpm_per_cell": per_cell,
         "water_flow_ratio": water_ratio,
         "air_flow_ratio": air_ratio,
         "liquid_to_gas_ratio": lg_ratio,
         "range_f": range_f,
-        "model_approach_f": approach_c * 9 / 5,
-        "approach_f": supply_f - wet_bulb_f,
+        "model_approach_f": approach_c * 9 / 5 if approach_c is not None else None,
+        "approach_f": supply_f - wet_bulb_f if supply_f is not None and wet_bulb_f is not None else None,
         "supply_f": supply_f,
-        "return_f": supply_f + range_f,
+        "return_f": supply_f + range_f if supply_f is not None and range_f is not None else None,
+        "missing_inputs": missing_inputs,
         "limitations": (
             "Fixed heat-rejection load and fan airflow only. No controls, free convection, "
             "cycling, fan power, chiller heat rejection, water use, staging, annual "

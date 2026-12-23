@@ -6,6 +6,7 @@ import math
 from fractions import Fraction
 from typing import Any
 
+from engineering.common.partial import MissingInputTracker
 from engineering.common.validation import InputError, check_keys, mapping, number, sequence, text
 
 
@@ -31,25 +32,43 @@ def review_frontage_trees(data: object) -> dict[str, Any]:
     if not 1 <= len(segments) <= 1000:
         raise InputError("segments must contain 1 to 1000 entries")
     ids, rows = set(), []
+    missing_inputs = MissingInputTracker()
     for index, raw in enumerate(segments):
         label = f"segments[{index}]"
         item = mapping(raw, label)
-        check_keys(item, {"id", "length_ft", "trees", "evidence"}, {"id", "length_ft", "trees", "evidence"}, label)
+        check_keys(item, {"id", "evidence"}, {"id", "length_ft", "trees", "evidence"}, label)
         ident = text(item["id"], f"{label}.id")
         if ident.casefold() in ids:
             raise InputError(f"{label}.id must be unique")
         ids.add(ident.casefold())
-        length = None if item["length_ft"] is None else number(item["length_ft"], f"{label}.length_ft", allow_zero=True)
-        trees = item["trees"]
+        length = missing_inputs.optional_number(
+            item,
+            "length_ft",
+            path=f"{label}.length_ft",
+            required_for="trees_required",
+            allow_zero=True,
+        )
+        trees = (
+            None if missing_inputs.is_missing(
+                item,
+                "trees",
+                path=f"{label}.trees",
+                required_for="count_shortfall",
+            ) else item["trees"]
+        )
         if trees is not None and (isinstance(trees, bool) or not isinstance(trees, int) or trees < 0):
             raise InputError(f"{label}.trees must be a nonnegative integer or null")
         rows.append({"id": ident, "length_ft": length, "trees": trees,
                      "evidence": text(item["evidence"], f"{label}.evidence")})
     lengths_known = all(row["length_ft"] is not None for row in rows)
     trees_known = all(row["trees"] is not None for row in rows)
-    total_length = sum(row["length_ft"] for row in rows) if lengths_known else None
-    total_trees = sum(row["trees"] for row in rows) if trees_known else None
-    if total_length is not None and not math.isfinite(total_length):
+    known_lengths = [row["length_ft"] for row in rows if row["length_ft"] is not None]
+    known_trees = [row["trees"] for row in rows if row["trees"] is not None]
+    known_length_subtotal = sum(known_lengths) if known_lengths else None
+    known_trees_subtotal = sum(known_trees) if known_trees else None
+    total_length = known_length_subtotal if lengths_known else None
+    total_trees = known_trees_subtotal if trees_known else None
+    if known_length_subtotal is not None and not math.isfinite(known_length_subtotal):
         raise InputError("total length must be finite")
     if rounding == "per_segment":
         divisor = Fraction(str(spacing))
@@ -86,6 +105,8 @@ def review_frontage_trees(data: object) -> dict[str, Any]:
         "rounding": rounding, "comparison_scope": scope,
         "inventory_complete": complete, "inventory_evidence": inventory,
         "segments": rows, "total_length_ft": total_length, "trees_counted": total_trees,
+        "known_length_subtotal_ft": known_length_subtotal, "known_trees_subtotal": known_trees_subtotal,
+        "missing_inputs": missing_inputs.records,
         "trees_required": required, "conditional_count_shortfall": deficit,
         "additional_trees": deficit if complete else None, "comparison": comparison,
         "limitations": (
@@ -99,13 +120,24 @@ def review_frontage_trees(data: object) -> dict[str, Any]:
     if "irrigation" in data:
         item = mapping(data["irrigation"], "irrigation")
         keys = {"gallons_per_tree_year", "baseline_gallons_per_year", "evidence"}
-        check_keys(item, keys, keys, "irrigation")
-        rate = number(item["gallons_per_tree_year"], "irrigation.gallons_per_tree_year", allow_zero=True)
-        baseline = (None if item["baseline_gallons_per_year"] is None else
-                    number(item["baseline_gallons_per_year"], "irrigation.baseline_gallons_per_year",
-                           allow_zero=True))
+        check_keys(item, {"evidence"}, keys, "irrigation")
+        rate = missing_inputs.optional_number(
+            item,
+            "gallons_per_tree_year",
+            path="irrigation.gallons_per_tree_year",
+            required_for="additional_gallons_per_year",
+            allow_zero=True,
+        )
+        baseline = missing_inputs.optional_number(
+            item,
+            "baseline_gallons_per_year",
+            path="irrigation.baseline_gallons_per_year",
+            required_for="total_gallons_per_year",
+            allow_zero=True,
+        )
+        result["missing_inputs"] = missing_inputs.records
         source = text(item["evidence"], "irrigation.evidence")
-        additional = deficit * rate if complete and deficit is not None else None
+        additional = deficit * rate if complete and deficit is not None and rate is not None else None
         total = baseline + additional if baseline is not None and additional is not None else None
         if any(value is not None and not math.isfinite(value) for value in (additional, total)):
             raise InputError("irrigation demand must be finite")

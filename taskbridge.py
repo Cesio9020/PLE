@@ -80,6 +80,13 @@ class TaskError(Exception):
   """Raised when the evaluator returns `ok: false` or a request is invalid."""
 
 
+def error_label(exc: BaseException) -> str:
+  """Describe an error without including its potentially sensitive message."""
+  status = getattr(exc, "status_code", None)
+  suffix = f", HTTP {status}" if type(status) is int and 100 <= status <= 599 else ""
+  return f"{type(exc).__name__}{suffix}"
+
+
 class Session:
   """One task session; requests may run concurrently and await their results."""
 
@@ -143,8 +150,7 @@ class Session:
           msg = None
         if not isinstance(msg, dict):
           print(
-              "taskbridge: skipped a frame that is not a JSON object:"
-              f" {str(frame)[:200]!r}",
+              "taskbridge: skipped a frame that is not a JSON object",
               file=sys.stderr,
               flush=True,
           )
@@ -166,7 +172,7 @@ class Session:
     except Exception as exc:  # pylint: disable=broad-exception-caught
       print(
           "taskbridge: stopped reading the evaluator's messages:"
-          f" {type(exc).__name__}: {exc}",
+          f" {error_label(exc)}",
           file=sys.stderr,
           flush=True,
       )
@@ -598,25 +604,17 @@ async def _session(ws: Any, handler: Any) -> None:
           ),
       })
     elif not isinstance(exc, Cancelled):
-      print(
-          f"harness error: {type(exc).__name__}: {exc}",
-          file=sys.stderr,
-          flush=True,
-      )
+      print(f"harness error: {error_label(exc)}", file=sys.stderr, flush=True)
       if session.final_message:
         # a summary written before the failure still reaches the graders, who
         # read the final message
-        await session.log(
-            f"harness error after its summary: {type(exc).__name__}: {exc}"[
-                :2000
-            ]
-        )
+        await session.log(f"harness error after its summary: {error_label(exc)}")
         await session.send(
             {"type": "done", "final_message": _final(session.final_message)}
         )
       else:
         await session.send(
-            {"type": "error", "message": f"{type(exc).__name__}: {exc}"[:2000]}
+            {"type": "error", "message": f"harness error: {error_label(exc)}"}
         )
     else:
       # The evaluator closes the socket 10 s after cancel: give the handler 2 s
@@ -1437,8 +1435,8 @@ async def run_process(
   """Runs an agent subprocess until exit, cancellation, or `stop_before_sec`.
 
   Terminates the subprocess's entire process group via `_stop` when finished or
-  timed out. Streams stderr lines to the task log and passes stdout lines to
-  `on_line` if provided.
+  timed out. Retains recent stderr lines in the result and passes stdout lines
+  to `on_line` if provided, without forwarding stderr content to logs.
 
   Args:
     argv: Command and arguments list for `create_subprocess_exec`.
@@ -1448,7 +1446,7 @@ async def run_process(
     stdin: Optional bytes to write to the subprocess's standard input.
     on_line: Optional async callback `on_line(line_bytes)` for stdout lines.
     stop_before_sec: Seconds to reserve before the session deadline.
-    log_prefix: Prefix prepended to stderr lines sent to the task log.
+    log_prefix: Retained for compatibility; not included in logs.
 
   Returns:
     A `Finished` instance with the exit code, recent stderr lines, and whether
@@ -1478,13 +1476,14 @@ async def run_process(
         await on_line(line)
 
   async def pump_err():
+    reported = False
     async for line in lines(proc.stderr):
       text = line.decode("utf-8", "replace").rstrip()
       err.append(text[:2000])  # a line can be MAX_LINE long
       del err[:-50]
-      print(f"{log_prefix}{text}", file=sys.stderr, flush=True)
-      if text:
-        await session.log(f"{log_prefix}{text}"[:2000])
+      if text and not reported:
+        await session.log("agent subprocess produced stderr (content omitted)")
+        reported = True
 
   pumps = asyncio.gather(
       pump_err(),
@@ -1499,7 +1498,7 @@ async def run_process(
   except asyncio.TimeoutError:
     stopped = True
     await session.log(
-        f"{log_prefix}stopped {max(left, 0) - run_for:.0f} s before the time"
+        f"agent subprocess stopped {max(left, 0) - run_for:.0f} s before the time"
         " limit"
     )
   finally:

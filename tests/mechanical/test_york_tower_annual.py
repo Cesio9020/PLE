@@ -79,6 +79,74 @@ def coupled_files():
 
 
 class YorkTowerAnnualTests(unittest.TestCase):
+    def test_optional_heat_balance_review_flags_mismatch_and_missing_scenarios(self):
+        data = example()
+        baseline = calculate_york_tower_annual(data, idf([10] + [0] * 26))
+        loads = [
+            {"scenario_id": row["id"],
+             "cooling_load_tons": (row["heat_rejection_btuh"] - row["chiller_kw"] * 3412.141633) / 12000,
+             "evidence": "synthetic independent cooling load"}
+            for row in data["scenarios"]
+        ]
+        data["heat_balance_review"] = {
+            "evidence": "synthetic electric chiller balance without other heat", "tolerance_btuh": 0.001,
+            "loads": loads,
+        }
+        result = calculate_york_tower_annual(data, idf([10] + [0] * 26))
+        self.assertEqual(result["heat_balance_review"]["comparison"], "within_supplied_tolerance")
+        self.assertEqual(result["scenarios"], baseline["scenarios"])
+        self.assertEqual(result["annual_plant_kwh"], baseline["annual_plant_kwh"])
+        data["heat_balance_review"]["loads"][0]["cooling_load_tons"] += 1
+        review = calculate_york_tower_annual(data, idf([10] + [0] * 26))["heat_balance_review"]
+        self.assertEqual(review["comparison"], "outside_supplied_tolerance")
+        self.assertAlmostEqual(review["scenarios"][0]["difference_btuh"], -12000)
+        data["heat_balance_review"]["loads"] = loads[1:]
+        review = calculate_york_tower_annual(data, idf([10] + [0] * 26))["heat_balance_review"]
+        self.assertEqual(review["comparison"], "incomplete")
+        self.assertEqual(review["scenarios"][0]["comparison"], "unverified_missing_load")
+        data["heat_balance_review"]["loads"][0]["scenario_id"] = "unknown"
+        with self.assertRaisesRegex(InputError, "unknown scenarios"):
+            calculate_york_tower_annual(data, idf([10] + [0] * 26))
+
+    def test_heat_balance_rejects_duplicate_and_invalid_values(self):
+        data = example()
+        load = {"scenario_id": "part", "cooling_load_tons": 10, "evidence": "synthetic"}
+        data["heat_balance_review"] = {"evidence": "synthetic", "tolerance_btuh": 0, "loads": [load, load]}
+        with self.assertRaisesRegex(InputError, "duplicate"):
+            calculate_york_tower_annual(data, idf([10] + [0] * 26))
+        data["heat_balance_review"]["loads"] = [{**load, "cooling_load_tons": -1}]
+        with self.assertRaises(InputError):
+            calculate_york_tower_annual(data, idf([10] + [0] * 26))
+
+    def test_empty_and_unknown_heat_loads_do_not_block_annual_calculation(self):
+        data = example()
+        coefficients = idf([10] + [0] * 26)
+        baseline = calculate_york_tower_annual(data, coefficients)
+        data["heat_balance_review"] = {"evidence": "synthetic balance", "tolerance_btuh": 0}
+        report = calculate_york_tower_annual(data, coefficients)
+        self.assertEqual(report["annual_plant_kwh"], baseline["annual_plant_kwh"])
+        self.assertEqual(report["heat_balance_review"]["comparison"], "incomplete")
+        self.assertEqual(report["heat_balance_review"]["missing_inputs"], [
+            {"scenario_id": row["id"], "field": "cooling_load_tons"} for row in data["scenarios"]
+        ])
+        data["heat_balance_review"]["loads"] = [
+            {"scenario_id": data["scenarios"][0]["id"], "cooling_load_tons": None,
+             "evidence": "load not established"},
+        ]
+        review = calculate_york_tower_annual(data, coefficients)["heat_balance_review"]
+        self.assertEqual(review["scenarios"][0]["evidence"], "load not established")
+        self.assertEqual(review["scenarios"][0]["comparison"], "unverified_missing_load")
+        data["heat_balance_review"]["loads"] = [
+            {"scenario_id": row["id"],
+             "cooling_load_tons": (row["heat_rejection_btuh"] - row["chiller_kw"] * 3412.141633) / 12000,
+             "evidence": "synthetic independent cooling load"}
+            for row in data["scenarios"]
+        ]
+        data["heat_balance_review"]["tolerance_btuh"] = 0.001
+        review = calculate_york_tower_annual(data, coefficients)["heat_balance_review"]
+        self.assertEqual(review["missing_inputs"], [])
+        self.assertEqual(review["comparison"], "within_supplied_tolerance")
+
     def test_staging_pump_fan_and_annual_rollup(self):
         result = calculate_york_tower_annual(example(), idf([10] + [0] * 26))
         low, high = result["scenarios"]
@@ -126,6 +194,7 @@ class YorkTowerAnnualTests(unittest.TestCase):
     def test_loss_factor_water_balance_and_annual_totals(self):
         data = example()
         data["water_balance"] = {
+            "method": "LOSS-FACTOR",
             "cycles_of_concentration": 3,
             "drift_percent_of_design_flow": 0.1,
             "evidence": "manual and eliminator selection",
@@ -143,7 +212,7 @@ class YorkTowerAnnualTests(unittest.TestCase):
         water = result["water_balance"]
         self.assertAlmostEqual(water["annual_makeup_gal"], 60 * (4000 * 1.08 + 4760 * 2.16))
         self.assertEqual(water["unattainable_target_scenarios"], [])
-        self.assertIn("SATURATED-EXIT", water["limitations"])
+        self.assertIn("verify its suitability", water["limitations"])
         self.assertNotIn("water_balance", calculate_york_tower_annual(example(), idf([10] + [0] * 26)))
 
     def test_manual_example_and_unattainable_cycles(self):
@@ -153,6 +222,7 @@ class YorkTowerAnnualTests(unittest.TestCase):
         data["scenarios"][0]["heat_rejection_btuh"] = 17500000
         data["scenarios"][1]["heat_rejection_btuh"] = 35000000
         data["water_balance"] = {
+            "method": "LOSS-FACTOR",
             "cycles_of_concentration": 4,
             "drift_percent_of_design_flow": 0,
             "evidence": "manual example",
@@ -169,6 +239,7 @@ class YorkTowerAnnualTests(unittest.TestCase):
     def test_water_balance_off_and_invalid_inputs(self):
         data = example()
         data["water_balance"] = {
+            "method": "LOSS-FACTOR",
             "cycles_of_concentration": 3,
             "drift_percent_of_design_flow": 0.1,
             "evidence": "manual and eliminator selection",
@@ -182,6 +253,19 @@ class YorkTowerAnnualTests(unittest.TestCase):
             invalid["water_balance"][field] = value
             with self.subTest(field=field), self.assertRaises(InputError):
                 calculate_york_tower_annual(invalid, idf([10] + [0] * 26))
+
+    def test_water_balance_requires_explicit_method(self):
+        data = example()
+        data["water_balance"] = {
+            "cycles_of_concentration": 3,
+            "drift_percent_of_design_flow": 0.1,
+            "evidence": "synthetic method and equipment criteria",
+        }
+        with self.assertRaisesRegex(InputError, "method"):
+            calculate_york_tower_annual(data, idf([10] + [0] * 26))
+        data["water_balance"]["method"] = "unknown"
+        with self.assertRaisesRegex(InputError, "LOSS-FACTOR or SATURATED-EXIT"):
+            calculate_york_tower_annual(data, idf([10] + [0] * 26))
 
     def test_saturated_exit_reference_points(self):
         # Independently solved from the supplied EnergyPlus relations and DC-02 density.

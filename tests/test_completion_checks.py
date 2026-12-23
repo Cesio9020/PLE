@@ -348,6 +348,31 @@ class CompletionTests(unittest.TestCase):
             response = asyncio.run(ReplyAgent(session).run())
             self.assertEqual(response, "The result is ready.")
 
+    def test_zip_completion_does_not_import_task_specific_contracts(self):
+        instructions = (
+            "First project. Write `output/submission.zip`.",
+            "Second project. Write `output/submission.zip`.",
+        )
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root, "output", "submission.zip")
+            output.parent.mkdir()
+            with zipfile.ZipFile(output, "w") as archive:
+                archive.writestr("result.txt", "content")
+            with patch.dict(
+                "sys.modules",
+                {
+                    "engineering.structural.diaphragms.a2_package_contract": None,
+                    "engineering.electrical.device_takeoff.package_contract": None,
+                },
+            ):
+                for instruction in instructions:
+                    with self.subTest(instruction=instruction):
+                        session = LocalSession(root, instruction)
+                        self.assertEqual(
+                            asyncio.run(ReplyAgent(session).run()),
+                            "The result is ready.",
+                        )
+
     def test_zip_rejects_empty_and_corrupt_archives(self):
         with tempfile.TemporaryDirectory() as root:
             output = Path(root, "output", "submission.zip")
@@ -456,7 +481,8 @@ class CompletionTests(unittest.TestCase):
             response = asyncio.run(agent.run())
             self.assertEqual(agent.attempts, 2)
             self.assertEqual(response, "The result is ready.")
-            self.assertTrue(any("not found" in entry for entry in session.logs))
+            self.assertTrue(any("deliverable verification" in entry for entry in session.logs))
+            self.assertNotIn("result.docx", "\n".join(session.logs))
 
     def test_missing_output_after_retries_is_reported(self):
         with tempfile.TemporaryDirectory() as root:
@@ -474,7 +500,8 @@ class CompletionTests(unittest.TestCase):
             agent = ReplyAgent(session, make_output=True)
             self.assertEqual(asyncio.run(agent.run()), "The result is ready.")
             self.assertEqual(agent.attempts, 2)
-            self.assertTrue(any("invalid DOCX" in entry for entry in session.logs))
+            self.assertTrue(any("deliverable verification" in entry for entry in session.logs))
+            self.assertNotIn("result.docx", "\n".join(session.logs))
 
     def test_invalid_docx_and_malformed_archive_are_not_accepted(self):
         with tempfile.TemporaryDirectory() as root:

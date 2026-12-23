@@ -14,16 +14,17 @@ def review_power_data_dependencies(data: object) -> dict[str, Any]:
     data = mapping(data, "input")
     fields = {"scenario", "scenario_evidence", "horizon_hours", "inventory_complete",
               "inventory_evidence", "nodes", "required_nodes"}
-    check_keys(data, fields, fields, "input")
+    check_keys(data, fields - {"inventory_complete", "inventory_evidence"}, fields, "input")
     scenario = text(data["scenario"], "scenario")
     scenario_evidence = text(data["scenario_evidence"], "scenario_evidence")
     horizon = number(data["horizon_hours"], "horizon_hours", allow_zero=True)
     if horizon > 1_000_000:
         raise InputError("horizon_hours must not exceed 1000000")
-    complete = data["inventory_complete"]
-    if not isinstance(complete, bool):
-        raise InputError("inventory_complete must be a boolean")
-    inventory_evidence = text(data["inventory_evidence"], "inventory_evidence")
+    complete = data.get("inventory_complete")
+    if complete is not None and not isinstance(complete, bool):
+        raise InputError("inventory_complete must be a boolean or null")
+    inventory_evidence = (text(data["inventory_evidence"], "inventory_evidence")
+                          if data.get("inventory_evidence") is not None else None)
     raw_nodes = sequence(data["nodes"], "nodes")
     if not 1 <= len(raw_nodes) <= 500:
         raise InputError("nodes must contain 1 to 500 entries")
@@ -34,9 +35,9 @@ def review_power_data_dependencies(data: object) -> dict[str, Any]:
         common = {"id", "kind", "evidence"}
         kind = text(item.get("kind"), f"{label}.kind")
         if kind == "source":
-            check_keys(item, common | {"state"}, common | {"state"}, label)
+            check_keys(item, common, common | {"state"}, label)
         elif kind == "dependent":
-            check_keys(item, common | {"dependencies", "backup_hours", "backup_evidence"},
+            check_keys(item, common | {"dependencies", "backup_evidence"},
                        common | {"dependencies", "backup_hours", "backup_evidence"}, label)
         else:
             raise InputError(f"{label}.kind must be source or dependent")
@@ -45,12 +46,13 @@ def review_power_data_dependencies(data: object) -> dict[str, Any]:
             raise InputError(f"duplicate node ID {ident!r}")
         evidence = text(item["evidence"], f"{label}.evidence")
         if kind == "source":
-            state = text(item["state"], f"{label}.state")
+            state = text(item["state"], f"{label}.state") if item.get("state") is not None else "unknown"
             if state not in ("available", "unavailable", "unknown"):
                 raise InputError(f"{label}.state must be available, unavailable or unknown")
-            nodes[ident] = {"id": ident, "kind": kind, "evidence": evidence, "state": state}
+            nodes[ident] = {"id": ident, "kind": kind, "evidence": evidence, "state": state,
+                            "missing_inputs": ["state"] if state == "unknown" else []}
             continue
-        backup = item["backup_hours"]
+        backup = item.get("backup_hours")
         if backup is not None:
             backup = number(backup, f"{label}.backup_hours", allow_zero=True)
             if backup > 1_000_000:
@@ -75,7 +77,8 @@ def review_power_data_dependencies(data: object) -> dict[str, Any]:
             raise InputError(f"{label}.dependencies must not be empty")
         nodes[ident] = {"id": ident, "kind": kind, "evidence": evidence,
                         "dependencies": dependencies, "backup_hours": backup,
-                        "backup_evidence": text(item["backup_evidence"], f"{label}.backup_evidence")}
+                        "backup_evidence": text(item["backup_evidence"], f"{label}.backup_evidence"),
+                        "missing_inputs": ["backup_hours"] if backup is None else []}
 
     required = []
     for raw in sequence(data["required_nodes"], "required_nodes"):
@@ -140,12 +143,17 @@ def review_power_data_dependencies(data: object) -> dict[str, Any]:
     by_id = {node["id"]: node for node in results}
     checks = [by_id[ident]["comparison"] for ident in required]
     comparison = ("modeled_loss_by_horizon" if "modeled_loss_by_horizon" in checks else
-                  "inconclusive" if not complete or "inconclusive" in checks else
+                  "inconclusive" if complete is not True or inventory_evidence is None
+                  or "inconclusive" in checks else
                   "modeled_available_at_horizon")
     return {
         "status": "partial", "scenario": scenario, "scenario_evidence": scenario_evidence,
         "horizon_hours": horizon, "inventory_complete": complete,
         "inventory_evidence": inventory_evidence, "comparison": comparison,
+        "missing_inputs": ([{"node_id": None, "field": field}
+                            for field in ("inventory_complete", "inventory_evidence") if data.get(field) is None] +
+                           [{"node_id": node["id"], "field": field}
+                            for node in results for field in node["missing_inputs"]]),
         "required_nodes": required, "nodes": results,
         "limitations": (
             "Caller-supplied single scenario with all listed dependencies required. Source availability "

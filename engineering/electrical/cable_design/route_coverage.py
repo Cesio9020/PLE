@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from hashlib import sha256
+import math
 import re
 from typing import Any
 
@@ -18,7 +19,7 @@ _RISE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9_-]*)\s+RISE\s+(\d+(?:\.\d+)?)'\s
 def route_coverage_source_paths(data: object) -> list[str]:
     data = mapping(data, "input")
     fields = {"schedule", "riser", "plans", "route_layer_prefix", "termination_allowance_each_ft", "allowance_evidence"}
-    check_keys(data, fields, fields, "input")
+    check_keys(data, {"schedule", "riser", "plans", "route_layer_prefix"}, fields, "input")
     schedule = mapping(data["schedule"], "schedule")
     sf = {"source_path", "source_evidence", "sheet_name", "header_row", "first_data_row",
           "last_data_row", "circuit_column", "sheet_column"}
@@ -27,8 +28,12 @@ def route_coverage_source_paths(data: object) -> list[str]:
     rf = {"source_path", "source_evidence", "text_layer"}
     check_keys(riser, rf, rf, "riser")
     text(data["route_layer_prefix"], "route_layer_prefix")
-    number(data["termination_allowance_each_ft"], "termination_allowance_each_ft", allow_zero=True)
-    text(data["allowance_evidence"], "allowance_evidence")
+    if data.get("termination_allowance_each_ft") is not None:
+        allowance = number(data["termination_allowance_each_ft"], "termination_allowance_each_ft", allow_zero=True)
+        if not math.isfinite(2 * allowance):
+            raise InputError("termination allowance total exceeds the supported numeric range")
+    if data.get("allowance_evidence") is not None:
+        text(data["allowance_evidence"], "allowance_evidence")
     text(schedule["source_evidence"], "schedule.source_evidence")
     text(riser["source_evidence"], "riser.source_evidence")
     text(riser["text_layer"], "riser.text_layer")
@@ -60,8 +65,12 @@ def check_route_coverage(data: object, sources: dict[str, bytes]) -> dict[str, A
     riser = mapping(data["riser"], "riser")
     plans = sequence(data["plans"], "plans")
     prefix = text(data["route_layer_prefix"], "route_layer_prefix")
-    allowance = number(data["termination_allowance_each_ft"], "termination_allowance_each_ft", allow_zero=True)
-    allowance_evidence = text(data["allowance_evidence"], "allowance_evidence")
+    allowance = (number(data["termination_allowance_each_ft"], "termination_allowance_each_ft", allow_zero=True)
+                 if data.get("termination_allowance_each_ft") is not None else None)
+    allowance_evidence = (text(data["allowance_evidence"], "allowance_evidence")
+                          if data.get("allowance_evidence") is not None else None)
+    missing_inputs = [key for key in ("termination_allowance_each_ft", "allowance_evidence")
+                      if data.get(key) is None]
     for path in paths:
         if path not in sources:
             raise InputError(f"source bytes missing for {path!r}")
@@ -153,16 +162,19 @@ def check_route_coverage(data: object, sources: dict[str, bytes]) -> dict[str, A
         if len(matching_layers) == 1 and matching_layers[0]["sheet"].casefold() != entry["sheet"].casefold():
             circuit_issues.append(f"Route layer is on {matching_layers[0]['sheet']}, not scheduled {entry['sheet']}")
         measurement = None
-        if not circuit_issues and plan is not None:
-            rise = matching_rises[0]
+        if (len(entries) == 1 and len(matching_layers) == 1 and plan is not None
+                and matching_layers[0]["sheet"].casefold() == entry["sheet"].casefold()):
+            rise = matching_rises[0] if len(matching_rises) == 1 else None
             try:
                 measured = measure_dxf_routes({
                     "source_path": plan["source_path"], "source_evidence": plan["source_evidence"],
                     "termination_allowance_each_ft": allowance, "allowance_evidence": allowance_evidence,
                     "routes": [{
                         "circuit": entry["circuit"], "layer": matching_layers[0]["layer"],
-                        "vertical_ft": rise["vertical_ft"],
-                        "vertical_evidence": f"{paths[1]} handle {rise['entity_handle']}: {rise['text']}",
+                        "vertical_ft": rise["vertical_ft"] if rise is not None else None,
+                        "vertical_evidence": (
+                            f"{paths[1]} handle {rise['entity_handle']}: {rise['text']}"
+                            if rise is not None else None),
                     }],
                 }, sources[plan["source_path"]])
                 measurement = measured["routes"][0]
@@ -178,7 +190,8 @@ def check_route_coverage(data: object, sources: dict[str, bytes]) -> dict[str, A
         "source_sha256": {path: sha256(sources[path]).hexdigest() for path in paths},
         "source_selection": {"schedule": dict(schedule), "riser": dict(riser), "plans": [dict(mapping(plan, "plan")) for plan in plans],
                              "route_layer_prefix": prefix},
-        "allowance_evidence": allowance_evidence, "global_issues": issues, "circuits": results,
+        "allowance_evidence": allowance_evidence, "missing_inputs": missing_inputs,
+        "global_issues": issues, "circuits": results,
         "limitations": (
             "Checks only the explicitly selected schedule rows, supplied plans and the chosen riser text layer. "
             "Completeness of those selections, applicability of sources, drawing scale, route geometry, "

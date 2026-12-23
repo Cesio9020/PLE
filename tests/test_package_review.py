@@ -47,6 +47,171 @@ def archive(files):
 
 
 class PackageReviewTests(unittest.TestCase):
+    def test_xlsx_row_coverage_checks_missing_duplicates_and_numeric_values(self):
+        config = {
+            "archive_path": "package.zip", "evidence": "synthetic requirements",
+            "files": [{"name": "schedule.xlsx", "format": "xlsx",
+                       "sheets": {"Stations": ["case", "wall", "fraction", "shear"]},
+                       "row_coverage": [{
+                           "sheet": "Stations", "key_columns": ["case", "wall", "fraction"],
+                           "numeric_columns": ["shear"],
+                           "required_rows": [["A", "W", 0.25], ["A", "W", 0.5]],
+                           "evidence": "synthetic schedule criteria",
+                       }]}],
+        }
+
+        def payload(rows):
+            workbook = Workbook()
+            sheet = workbook.active
+            sheet.title = "Stations"
+            sheet.append(["case", "wall", "fraction", "shear"])
+            for row in rows:
+                sheet.append(row)
+            output = io.BytesIO()
+            workbook.save(output)
+            return archive({"schedule.xlsx": output.getvalue()})
+
+        valid = [["A", "W", 0.25, 12], ["A", "W", 0.5, 14]]
+        self.assertEqual(review_package(config, payload(valid))["comparison"], "structure_matches")
+        for rows, expected in (
+            (valid[:1], "missing required row"),
+            (valid + [valid[0]], "duplicate row key"),
+            ([valid[0], ["A", "W", 0.5, "=1+2"]], "literal finite number"),
+            ([valid[0], ["A", "W", 0.5, None]], "literal finite number"),
+            ([valid[0], ["=1", "W", 0.5, 14]], "invalid row key"),
+            ([valid[0], ["A", None, 0.5, 14]], "invalid row key"),
+        ):
+            with self.subTest(expected=expected):
+                result = review_package(config, payload(rows))
+                self.assertEqual(result["comparison"], "issues_found")
+                self.assertTrue(any(expected in issue for issue in result["issues"]), result["issues"])
+
+        wrong_headers = Workbook()
+        wrong_headers.active.title = "Stations"
+        wrong_headers.active.append(["case", "wrong", "fraction", "shear"])
+        stream = io.BytesIO()
+        wrong_headers.save(stream)
+        report = review_package(config, archive({"schedule.xlsx": stream.getvalue()}))
+        self.assertEqual(report["row_coverage"][0]["status"], "not_evaluated")
+        self.assertEqual(report["comparison"], "issues_found")
+
+    def test_xlsx_row_coverage_rejects_invalid_contracts(self):
+        config = {
+            "archive_path": "package.zip", "evidence": "synthetic",
+            "files": [{"name": "schedule.xlsx", "format": "xlsx", "sheets": {"S": ["key", "value"]},
+                       "row_coverage": [{"sheet": "S", "key_columns": ["key"],
+                                         "numeric_columns": ["value"],
+                                         "required_rows": [["one"], ["one"]], "evidence": "synthetic"}]}],
+        }
+        with self.assertRaisesRegex(InputError, "distinct"):
+            review_package(config, archive({}))
+        config["files"][0]["row_coverage"][0]["required_rows"] = [["one"]]
+        config["files"][0]["row_coverage"][0]["key_columns"] = ["missing"]
+        with self.assertRaisesRegex(InputError, "column"):
+            review_package(config, archive({}))
+
+    def test_xlsx_row_coverage_compares_selected_numeric_columns(self):
+        config = {
+            "archive_path": "package.zip", "evidence": "synthetic",
+            "files": [{"name": "schedule.xlsx", "format": "xlsx",
+                       "sheets": {"S": ["zone", "demand", "capacity"]},
+                       "row_coverage": [{
+                           "sheet": "S", "key_columns": ["zone"],
+                           "numeric_columns": ["demand", "capacity"], "required_rows": [["Z1"], ["Z2"]],
+                           "evidence": "synthetic required zones",
+                           "comparisons": [{"demand_column": "demand", "capacity_column": "capacity",
+                                            "evidence": "synthetic comparison basis"}],
+                       }]}],
+        }
+
+        def payload(second):
+            workbook = Workbook()
+            sheet = workbook.active
+            sheet.title = "S"
+            sheet.append(["zone", "demand", "capacity"])
+            sheet.append(["Z1", 10, 10])
+            sheet.append(["Z2", *second])
+            output = io.BytesIO()
+            workbook.save(output)
+            return archive({"schedule.xlsx": output.getvalue()})
+
+        report = review_package(config, payload([11, 12]))
+        self.assertEqual(report["comparison"], "structure_matches")
+        self.assertEqual(report["row_coverage"][0]["comparisons"][0]["evidence"],
+                         "synthetic comparison basis")
+        issues = review_package(config, payload([13, 12]))["issues"]
+        self.assertTrue(any("demand exceeds capacity" in issue and "row 3" in issue for issue in issues), issues)
+        issues = review_package(config, payload(["=13", 12]))["issues"]
+        self.assertTrue(any("literal finite number" in issue for issue in issues), issues)
+        config["files"][0]["row_coverage"][0]["comparisons"][0]["capacity_column"] = "zone"
+        with self.assertRaisesRegex(InputError, "numeric columns"):
+            review_package(config, payload([11, 12]))
+
+    def test_numeric_comparison_checks_extra_rows(self):
+        config = {
+            "archive_path": "package.zip", "evidence": "synthetic",
+            "files": [{"name": "schedule.xlsx", "format": "xlsx",
+                       "sheets": {"S": ["zone", "demand", "capacity"]},
+                       "row_coverage": [{
+                           "sheet": "S", "key_columns": ["zone"],
+                           "numeric_columns": ["demand", "capacity"], "required_rows": [["Z1"]],
+                           "evidence": "synthetic required zones",
+                           "comparisons": [{"demand_column": "demand", "capacity_column": "capacity",
+                                            "evidence": "synthetic comparison"}],
+                       }]}],
+        }
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = "S"
+        sheet.append(["zone", "demand", "capacity"])
+        sheet.append(["Z1", 1, 2])
+        sheet.append(["extra", 3, 2])
+        output = io.BytesIO()
+        workbook.save(output)
+        report = review_package(config, archive({"schedule.xlsx": output.getvalue()}))
+        self.assertEqual(report["comparison"], "issues_found")
+        self.assertTrue(any("row 3" in issue and "demand exceeds capacity" in issue
+                            for issue in report["issues"]))
+
+    def test_xlsx_row_coverage_dispatch_reports_missing_rows(self):
+        config = {
+            "archive_path": "package.zip", "evidence": "synthetic",
+            "files": [{"name": "schedule.xlsx", "format": "xlsx", "sheets": {"S": ["key", "value"]},
+                       "row_coverage": [{"sheet": "S", "key_columns": ["key"], "numeric_columns": ["value"],
+                                         "required_rows": [["one"], ["two"]], "evidence": "synthetic"}]}],
+        }
+        workbook = Workbook()
+        workbook.active.title = "S"
+        workbook.active.append(["key", "value"])
+        workbook.active.append(["one", 3])
+        output = io.BytesIO()
+        workbook.save(output)
+        package = archive({"schedule.xlsx": output.getvalue()})
+
+        class FakeSession:
+            workdir = "/project"
+
+            def __init__(self):
+                self.writes = {}
+
+            async def log(self, _message):
+                pass
+
+            async def read_file(self, path):
+                return {"input.yaml": yaml.safe_dump(config).encode(), "package.zip": package}[path]
+
+            async def write_file(self, path, value):
+                self.writes[path] = value
+                return len(value)
+
+        session = FakeSession()
+        message = asyncio.run(Agent(session).run_tool(
+            "review_submission_package", {"input_path": "input.yaml", "output_path": "report.json"}))
+        report = json.loads(session.writes["report.json"])
+        self.assertIn("1 issues", message)
+        self.assertEqual(report["row_coverage"][0]["missing_count"], 1)
+        self.assertTrue(any("missing required row" in issue for issue in report["issues"]))
+
     def test_json_contract_detects_missing_or_wrong_type_fields(self):
         config = {
             "archive_path": "package.zip", "evidence": "synthetic owner JSON contract",

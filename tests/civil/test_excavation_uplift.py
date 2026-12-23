@@ -59,6 +59,57 @@ class ExcavationUpliftTests(unittest.TestCase):
         ])
         self.assertIsNone(result[2]["factor_of_safety"])
 
+    def test_missing_head_is_listed_without_blocking_other_scenarios(self):
+        data = example()
+        result = review_excavation_uplift(data)
+        self.assertIn({
+            "path": "scenarios[2].head_elevation_ft",
+            "state": "null",
+            "required_for": "scenario_uplift_psf_and_comparison",
+        }, result["missing_inputs"])
+        del data["scenarios"][2]["head_elevation_ft"]
+        result = review_excavation_uplift(data)
+        self.assertEqual(result["missing_inputs"], [{
+            "path": "scenarios[2].head_elevation_ft",
+            "state": "omitted",
+            "required_for": "scenario_uplift_psf_and_comparison",
+        }])
+        self.assertEqual(result["scenarios"][0]["comparison"], "meets_supplied_factor")
+        self.assertEqual(result["scenarios"][2]["comparison"], "inconclusive")
+        data["scenarios"][2]["head_elevation_ft"] = 106.5
+        result = review_excavation_uplift(data)
+        self.assertEqual(result["missing_inputs"], [])
+        self.assertEqual(result["scenarios"][2]["comparison"], "meets_supplied_factor")
+        data["scenarios"][2]["head_elevation_ft"] = "unknown"
+        with self.assertRaises(InputError):
+            review_excavation_uplift(data)
+
+    def test_missing_plug_inputs_preserve_scenario_pressure(self):
+        data = example()
+        data["plug_unit_weight_pcf"] = None
+        del data["resistance_factor"]
+        data["scenarios"].append({
+            "id": "below-aquifer", "head_elevation_ft": 99, "evidence": "synthetic",
+        })
+        result = review_excavation_uplift(data)
+        self.assertIn({
+            "path": "plug_unit_weight_pcf", "state": "null", "required_for": "plug_weight_psf",
+        }, result["missing_inputs"])
+        self.assertIn({
+            "path": "resistance_factor", "state": "omitted",
+            "required_for": "factored_resistance_psf",
+        }, result["missing_inputs"])
+        self.assertIsNone(result["plug_weight_psf"])
+        self.assertIsNone(result["factored_resistance_psf"])
+        self.assertIsNone(result["limiting_head_elevation_ft"])
+        design, _, unknown, below = result["scenarios"]
+        self.assertAlmostEqual(design["uplift_psf"], 405.6)
+        self.assertIsNone(design["factor_of_safety"])
+        self.assertEqual(design["comparison"], "inconclusive")
+        self.assertEqual(unknown["comparison"], "inconclusive")
+        self.assertEqual(below["uplift_psf"], 0)
+        self.assertEqual(below["comparison"], "no_upward_pressure_in_model")
+
     def test_invalid_inputs_are_not_treated_as_passes(self):
         for field, value in (("excavation_elevation_ft", 100), ("resistance_factor", 1.1),
                              ("water_unit_weight_pcf", 0), ("plug_unit_weight_pcf", float("inf"))):
@@ -95,8 +146,13 @@ class ExcavationUpliftTests(unittest.TestCase):
             "input_path": "in.yaml", "output_path": "out.json",
         }))
         self.assertIn("not an excavation authorization", result)
-        self.assertEqual(json.loads(session.writes["out.json"])["scenarios"][1]["comparison"],
-                         "below_supplied_factor")
+        report = json.loads(session.writes["out.json"])
+        self.assertEqual(report["scenarios"][1]["comparison"], "below_supplied_factor")
+        self.assertEqual(report["missing_inputs"], [{
+            "path": "scenarios[2].head_elevation_ft",
+            "state": "null",
+            "required_for": "scenario_uplift_psf_and_comparison",
+        }])
         result = asyncio.run(agent.run_tool("review_excavation_uplift", {
             "input_path": "in.yaml", "output_path": "./in.yaml",
         }))

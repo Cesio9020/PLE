@@ -24,12 +24,13 @@ def check_cooling_plant_limits(data: object, annual_report: object, design_day_r
         "annual_makeup_gal", "peak_day_makeup_gal", "daily_blowdown_gal",
         "peak_coincident_kw", "evidence",
     }
-    check_keys(limits, limit_keys, limit_keys, "limits")
+    check_keys(limits, {"evidence"}, limit_keys, "limits")
     limit_evidence = text(limits["evidence"], "limits.evidence")
     maximums = {
-        key: number(limits[key], f"limits.{key}")
-        for key in limit_keys - {"evidence"}
+        key: number(limits[key], f"limits.{key}") if limits.get(key) is not None else None
+        for key in sorted(limit_keys - {"evidence"})
     }
+    missing_inputs = [f"limits.{key}" for key, limit in maximums.items() if limit is None]
     annual = mapping(annual_report, "annual_report")
     day = mapping(design_day_report, "design_day_report")
     annual_hours = number(annual.get("hours"), "annual_report.hours")
@@ -103,13 +104,13 @@ def check_cooling_plant_limits(data: object, annual_report: object, design_day_r
     }
     for key, quantity in measured.items():
         limit = maximums[key]
-        margin = (limit - quantity) / limit
-        if not math.isfinite(margin):
+        margin = (limit - quantity) / limit if limit is not None else None
+        if margin is not None and not math.isfinite(margin):
             raise InputError(f"{key} relative margin is not finite")
         checks.append({
             "id": key, "value": quantity, "limit": limit,
             "unit": units[key],
-            "status": "pass" if quantity <= limit else "fail",
+            "status": "not_evaluated" if limit is None else "pass" if quantity <= limit else "fail",
             "relative_margin": margin,
         })
     warning_keys = ["unattainable_target_scenarios"]
@@ -127,6 +128,7 @@ def check_cooling_plant_limits(data: object, annual_report: object, design_day_r
     }
     return {
         "status": "partial", "evidence": evidence, "limits_evidence": limit_evidence,
+        "missing_inputs": missing_inputs,
         "annual_report_path": annual_path, "design_day_report_path": day_path,
         "design_day_scenario_id": day_id, "design_day_scenario_evidence": day_evidence,
         "water_method": method, "checks": checks, "water_warnings": warnings,
