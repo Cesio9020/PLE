@@ -315,7 +315,7 @@ class CompletionTests(unittest.TestCase):
             output.touch()
             response = asyncio.run(ReplyAgent(session).run())
             self.assertIn("empty", response)
-            output.write_bytes(b"nonempty")
+            output.write_bytes(self.workbook_bytes("ok"))
             self.assertEqual(asyncio.run(ReplyAgent(session).run()), "The result is ready.")
 
     def test_word_output_must_be_at_explicit_path(self):
@@ -464,7 +464,7 @@ class CompletionTests(unittest.TestCase):
 
     def test_zip_reports_unreadable_members(self):
         valid_dxf = self.dxf_text()
-        broken_dxf = valid_dxf.replace("AcDbPolyline", "AcDbMissing")
+        broken_dxf = valid_dxf.replace("100\nAcDbPolyline\n", "")
         self.assertNotEqual(valid_dxf, broken_dxf)
         for name, contents, expected in (
             ("plan.dxf", broken_dxf, "unreadable dxf"),
