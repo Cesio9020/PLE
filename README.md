@@ -109,18 +109,27 @@ only that view; agreement does not prove a reading is right.
 The viewer can also mark up the view it sends:
 
 - `grid` labels positions in source pixels.
-- `find_like_px` numbers symbols that match one framed example, in quarter turns at
-  the same size. Close and possible matches are shown apart. It is a candidate list,
-  not a count: other sizes, angles and covered symbols are missed, and look-alikes match.
+- `find_like_px` numbers symbols that match one framed example. Areas up to 6 million
+  pixels are also searched every 15 degrees, at 0.7 to 1.45 times the size and mirrored;
+  those matches are always listed as possible. It is a candidate list, not a count:
+  covered symbols can be missed, and look-alikes match.
 - `marks_px` numbers the agent's own points, to check a count for gaps and repeats.
 - `trace_from` follows stored PDF or DXF line work of one style from a point, joining
   ends that touch and keeping mere crossings apart, and lists its ends, drawn length
-  and nearby text. It stops at breaks unless `trace_gap_px` spans them.
+  and nearby text. It jumps breaks of up to 60 pixels where the line carries straight
+  on, and reports each one; `trace_gap_px` allows others. Without stored lines it looks
+  for straight lines in the image, in 15-degree steps, which is less exact.
+
+On DXF files and sheets of 12 inches or more, a view also lists identical small shapes
+counted from the file, and DXF pages list their inserted blocks. If the agent viewed
+such sheets but never counted symbols or traced a line, it is asked once before
+finishing to check any result that depends on them.
 
 DXF layouts are drawn as pages with substituted fonts; their text comes from the
-file. Views without stored text are read by Tesseract when the task container has it.
-When that is missing or unsure about a number, a crop gets a second reading
-automatically, at most 30 times per agent. These aids reduce misreadings; they do not
+file. Views without stored text are enlarged and read by Tesseract in four directions
+when the task container has it. Crops with numbers or doubtful text also get a second
+reading automatically, at most 40 times per agent, and numbers found by only one of the
+two readings are listed. These aids reduce misreadings; they do not
 verify a drawing.
 Visual interpretation and source applicability still need independent
 verification; this is not an OCR or drawing-completeness guarantee. The model

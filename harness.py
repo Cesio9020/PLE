@@ -742,7 +742,14 @@ TRANSCRIBE = (
     "Transcribe every mark, number, label, dimension and table entry in this view. Give its position, and say what"
     " it belongs to."
 )
-MAX_AUTOMATIC_READINGS = 30  # per agent, for scans that text recognition could not settle
+SECOND_READING = "Second reading by a fresh reader of this view only"
+MAX_AUTOMATIC_READINGS = 40  # per agent, for scanned crops with numbers or doubtful text
+DRAWING_CHECK = (
+    "Before finishing: you viewed drawing sheets but never counted symbols with find_like_px or marks_px, or followed a"
+    " line with trace_from. If any result depends on a count, or on which line, pipe, circuit or member a label belongs"
+    " to, check it now with those options and correct the deliverables. If none does, change nothing. Then give your"
+    " full final summary again."
+)
 
 REVIEW_CHECKLIST = f"""The engineer's checklist may be at {CHECKLIST_PATH}. After making your own list, go through \
 its rows against the deliverables, and look for requirements it leaves out. Its statuses are claims, not evidence.
@@ -1713,6 +1720,8 @@ class Agent:
     self.progress_checks = 0
     self.no_text_recognition = False
     self.automatic_readings = 0
+    self.sheets_viewed = 0
+    self.sheets_checked = 0  # views that counted symbols or followed a line
 
   async def run(self) -> str:
     """Runs the agent tool-calling loop until the task is complete.
@@ -1740,6 +1749,7 @@ class Agent:
     nudges, head = 0, ""
     deliverables = named_deliverables(self.session.instruction)
     repairs, last_issues, reviewed, turns = 0, [], False, 0
+    drawings_checked = False
     while True:
       left = self.session.time_left()
       if left is not None and left < self.finish_margin:
@@ -1781,6 +1791,12 @@ class Agent:
           continue
         if visible(reply.text) or nudges >= 2:
           answer = text or self.session.final_message
+          if self.sheets_viewed and not self.sheets_checked and not drawings_checked and (
+              left is None or left > self.finish_margin + REPAIR_MIN_SEC
+          ):
+            drawings_checked, nudges = True, 0
+            self.messages.append({"role": "user", "content": DRAWING_CHECK})
+            continue
           issues = await self.deliverable_issues(deliverables) if deliverables else []
           if issues and self.may_repair(repairs, issues, last_issues):
             repairs, last_issues = repairs + 1, issues
@@ -1978,6 +1994,9 @@ class Agent:
         {"role": "user", "content": (
             f"The task:\n\n{self.session.instruction}\n\n"
             f"The engineer's summary:\n\n{clip(summary)}"
+            + (f"\n\nThe engineer opened {self.sheets_viewed} drawing views and used symbol counting or line tracing"
+               f" in {self.sheets_checked} of them. Check any count or label assignment yourself."
+               if self.sheets_viewed else "")
         )},
     ]
     await self.session.log("independent review started")
@@ -2776,6 +2795,7 @@ class Agent:
     """
     from engineering.common.visual_geometry.drawing_images import view_media_type
     from engineering.common.visual_geometry.drawing_view import drawing_view
+    from engineering.common.visual_geometry.scan_text import number_differences
     from engineering.common.validation import text
 
     path = text(path, "path")
@@ -2787,6 +2807,9 @@ class Agent:
     view = await asyncio.to_thread(
         drawing_view, path, source, page, crop_px, zoom, grid, marks_px, trace_from, trace_gap_px, find_like_px,
     )
+    if view.drawing:
+      self.sheets_viewed += 1
+      self.sheets_checked += any(item is not None for item in (marks_px, find_like_px, trace_from))
     metadata = view.metadata
     paged = "page" in metadata
     description = (
@@ -2803,31 +2826,32 @@ class Agent:
 
     self.pending_images.append((description, link(view.contents)))
     notes = [view.notes] if view.notes else []
-    doubtful = False
+    scan, unsettled = None, False
     if view.readable_scan:
       scan = await self.recognize_text(view.clean, metadata)
       notes += [scan.notes] if scan else []
-      doubtful = scan is None or scan.doubtful
+      unsettled = scan is None or scan.doubtful or scan.has_numbers
     if question is not None:
       notes.append(await self.read_again(question, link(view.contents)))
-    elif doubtful and crop_px is not None and self.automatic_readings < MAX_AUTOMATIC_READINGS:
+    elif unsettled and crop_px is not None and self.automatic_readings < MAX_AUTOMATIC_READINGS:
       self.automatic_readings += 1
-      notes.append(await self.read_again(TRANSCRIBE, link(view.clean)))
+      reading = await self.read_again(TRANSCRIBE, link(view.clean))
+      notes.append(reading)
+      if scan and reading.startswith(SECOND_READING):
+        notes.append(number_differences(scan.text, reading.rsplit("\n", 1)[0]))
     return "\n".join([description + " Image is supplied in the following user message.", *notes])
 
   async def recognize_text(self, contents: bytes, metadata: dict[str, Any]) -> ScanText | None:
     """Reads a scanned view with Tesseract in the task container, if it is installed."""
-    from engineering.common.visual_geometry.scan_text import read_scan
+    from engineering.common.visual_geometry.scan_text import read_scan, recognition_image, recognition_script
 
     if self.no_text_recognition:
       return None
-    path = f"/tmp/ple-view-{os.urandom(8).hex()}.img"
+    enlarged, factor = await asyncio.to_thread(recognition_image, contents)
+    path = f"/tmp/ple-view-{os.urandom(8).hex()}"
     try:
-      await self.session.write_file(path, contents)
-      result = await self.session.exec(
-          f"command -v tesseract >/dev/null || {{ rm -f {path}; exit 127; }}; "
-          f"timeout 60 tesseract {path} stdout --psm 11 tsv 2>/dev/null; status=$?; rm -f {path}; exit $status", 75,
-      )
+      await self.session.write_file(path, enlarged)
+      result = await self.session.exec(recognition_script(path), 250)
     except taskbridge.TaskError as exc:
       await self.session.log(f"text recognition unavailable: {taskbridge.error_label(exc)}")
       return None
@@ -2836,8 +2860,10 @@ class Agent:
     if result.get("exit_code") != 0 or result.get("timed_out"):
       await self.session.log("text recognition unavailable")
       return None
-    box = metadata["crop_px"]
-    return read_scan(result.get("output") or "", box, metadata["view_size_px"][0] / (box[2] - box[0]))
+    box, (width, height) = metadata["crop_px"], metadata["view_size_px"]
+    return read_scan(
+        result.get("output") or "", box, factor * width / (box[2] - box[0]), (width * factor, height * factor),
+    )
 
   async def read_again(self, question: str, image_url: str) -> str:
     """Asks the same model, without the conversation, to read one drawing view."""
@@ -2862,7 +2888,7 @@ class Agent:
     if not reading:
       return "Second reading not available; check the value another way."
     return (
-        f"Second reading by a fresh reader of this view only: {clip(reading, 3000)}\n"
+        f"{SECOND_READING}: {clip(reading, 3000)}\n"
         "Compare it with your own reading and any stored text. If they differ or it is unreadable, look closer"
         " and settle it from the sheet or another document; two matching readings can still both be wrong."
     )

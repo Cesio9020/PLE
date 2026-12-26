@@ -53,11 +53,11 @@ BASE_TOOLS = [
             "Your own [x, y] points to number on the view, to check a count for missed or repeated items."
         )},
         trace_from={"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2, "description": (
-            "PDF or DXF only: [x, y] on a line. Highlights everything joined to it and lists its ends, drawn length "
-            "and nearby text."
+            "[x, y] on a line. Highlights everything joined to it, across short straight breaks, and lists its ends, "
+            "drawn length and nearby text. Scanned lines are followed too, but less exactly; set crop_px around them."
         )},
         trace_gap_px={"type": "number", "minimum": 0, "maximum": 200, "description": (
-            "Largest break the traced line may jump, for lines interrupted by symbols or drawn as separate dashes."
+            "Largest break the traced line may jump in any direction, for lines interrupted by symbols or at turns."
         )},
     ),
     tool(

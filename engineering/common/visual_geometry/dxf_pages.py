@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from functools import lru_cache
 import math
 from pathlib import Path
@@ -30,6 +31,7 @@ class DxfPage(NamedTuple):
     left: float  # drawing coordinates at the page's top left corner
     top: float
     units_per_px: float
+    blocks: tuple[tuple[str, int], ...] = ()  # inserted blocks in the layout itself
 
 
 class _Recorder(Backend):
@@ -230,8 +232,13 @@ def dxf_to_pdf(source: bytes, dpi: int) -> tuple[bytes, tuple[DxfPage, ...], str
         frontend.draw_layout(document.layouts.get(name), finalize=False)
         built = _page(name, recorder, dpi)
         if built:
+            blocks = Counter(
+                insert.dxf.name for insert in document.layouts.get(name).query("INSERT")
+                if not insert.dxf.name.startswith("*")
+                for _ in range(max(1, insert.mcount))
+            )
             contents.append(built[0])
-            pages.append(built[1])
+            pages.append(built[1]._replace(blocks=tuple(blocks.most_common(40))))
     if not pages:
         raise InputError("DXF has nothing to draw")
     units = ezdxf.units.unit_name(document.units) if document.units else "unspecified units"
@@ -252,4 +259,6 @@ def dxf_notes(pages: tuple[DxfPage, ...], number: int, units: str) -> str:
         f"x = {page.left:.{digits}f} + px * {page.units_per_px:.{digits}f} and "
         f"y = {page.top:.{digits}f} - py * {page.units_per_px:.{digits}f}. Fonts are substituted, light colours are "
         "darkened and embedded images are left out. Take exact coordinates, layers and attributes from the file with code. "
+        + ("Blocks inserted in the whole layout, hidden layers included: "
+           + "; ".join(f"{name} x {count}" for name, count in page.blocks) + ". " if page.blocks else "")
     )

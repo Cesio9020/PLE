@@ -13,7 +13,9 @@ import pypdfium2.raw as pdfium_c
 
 from engineering.common.validation import InputError
 from engineering.common.visual_geometry.drawing_images import MAX_VIEW_PX, encode_view, image_box, view_zoom
-from engineering.common.visual_geometry.page_lines import TextLine, page_transform, stroked_segments
+from engineering.common.visual_geometry.page_lines import (
+    TextLine, page_transform, repeated_shapes, stroked_segments,
+)
 
 # Crop coordinates refer to the page at this resolution, whatever the zoom.
 PAGE_DPI = 200
@@ -106,6 +108,13 @@ def page_strokes(
         page, _, size = _open_page(document, page_number)
         segments, styles = stroked_segments(page, size)
         return segments, styles, _text_lines(page, size) if text_lines is None else text_lines
+
+
+def page_shapes(source: bytes, page_number: int, box: list[int]) -> list[tuple[int, list[int], list[list[int]]]]:
+    """Return the identical small shapes stored in part of a page."""
+    with pdfium.PdfDocument(source) as document:
+        page, _, size = _open_page(document, page_number)
+        return repeated_shapes(page, size, box)
 
 
 def prepare_page_view(

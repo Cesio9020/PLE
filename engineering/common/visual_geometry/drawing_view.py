@@ -12,15 +12,20 @@ from PIL import Image
 from engineering.common.validation import InputError
 from engineering.common.visual_geometry.drawing_images import encode_view, image_box, inspect_image, prepare_image_view
 from engineering.common.visual_geometry.dxf_pages import dxf_notes, dxf_to_pdf, is_dxf
-from engineering.common.visual_geometry.page_lines import TOUCH, trace_line, trace_notes
+from engineering.common.visual_geometry.page_lines import START_RADIUS, TOUCH, shape_notes, trace_line, trace_notes
 from engineering.common.visual_geometry.pdf_pages import (
-    PAGE_DPI, is_pdf, page_gray, page_notes, page_strokes, prepare_page_view,
+    PAGE_DPI, is_pdf, page_gray, page_notes, page_shapes, page_strokes, prepare_page_view,
 )
-from engineering.common.visual_geometry.template_match import CERTAIN_SCORE, find_similar
+from engineering.common.visual_geometry.raster_lines import raster_segments
+from engineering.common.visual_geometry.template_match import (
+    CERTAIN_SCORE, VARIANT_AREA, find_similar, find_variants,
+)
 from engineering.common.visual_geometry.view_marks import CERTAIN, POSSIBLE, Mark, draw_grid, draw_marks, draw_trace
 
 MAX_MARKS = 500
 MAX_GAP = 200
+LARGE_SHEET_PX = 2400  # 12 inches: smaller pages are usually documents, not drawings
+SCAN_REACH = 2000
 _PDFIUM = Lock()  # PDFium is not thread-safe
 
 
@@ -30,6 +35,7 @@ class DrawingView(NamedTuple):
     clean: bytes  # the same view without added marks
     notes: str
     readable_scan: bool  # a full-detail view with no stored text
+    drawing: bool  # a DXF or a large sheet, rather than a document page or small image
 
 
 def _point(value: object, label: str, size: list[int]) -> tuple[float, float]:
@@ -38,6 +44,39 @@ def _point(value: object, label: str, size: list[int]) -> tuple[float, float]:
             or not (0 <= value[0] <= size[0] and 0 <= value[1] <= size[1])):
         raise InputError(f"{label} must be [x, y] in source pixels within {size}")
     return float(value[0]), float(value[1])
+
+
+def _gray(source: bytes, metadata: dict[str, Any], paged: bool, area: list[int]) -> np.ndarray:
+    """Return part of the drawing at source pixels as gray levels."""
+    if paged:
+        return page_gray(source, metadata["page"], area)
+    with Image.open(BytesIO(source)) as image:
+        view = image.crop(area).convert("RGBA")
+        background = Image.new("RGBA", view.size, "white")
+        background.alpha_composite(view)
+        return np.asarray(background.convert("L"), dtype=np.float32)
+
+
+def _scanned_trace(
+    source: bytes, metadata: dict[str, Any], paged: bool, start: tuple[float, float], gap: float,
+) -> dict[str, Any]:
+    """Follow a line in the image itself, within the crop and a set distance of the start."""
+    box = metadata["crop_px"]
+    area = [max(box[0], int(start[0]) - SCAN_REACH), max(box[1], int(start[1]) - SCAN_REACH),
+            min(box[2], int(start[0]) + SCAN_REACH), min(box[3], int(start[1]) + SCAN_REACH)]
+    if not (area[0] <= start[0] < area[2] and area[1] <= start[1] < area[3]):
+        raise InputError("trace_from must be inside crop_px to follow a scanned line")
+    gray = _gray(source, metadata, paged, area)
+    # Long strokes first; short ones, which include dashes but also lettering, only if needed.
+    for shortest in (40, 14):
+        segments, styles = raster_segments(gray, shortest)
+        if len(segments):
+            segments = segments + np.array([area[0], area[1], area[0], area[1]])
+            try:
+                return trace_line(segments, styles, [], start, gap, scanned=True)
+            except InputError:
+                continue
+    raise InputError(f"no straight line found within {START_RADIUS} pixels of trace_from; use grid to place the point")
 
 
 def _similar(source: bytes, metadata: dict[str, Any], symbol: object, paged: bool) -> tuple[list[Mark], str]:
@@ -51,27 +90,47 @@ def _similar(source: bytes, metadata: dict[str, Any], symbol: object, paged: boo
     search = [max(0, box[0] - reach), max(0, box[1] - reach),
               min(size[0], box[2] + reach), min(size[1], box[3] + reach)]
 
-    def gray(area: list[int]) -> np.ndarray:
-        if paged:
-            return page_gray(source, metadata["page"], area)
-        with Image.open(BytesIO(source)) as image:
-            view = image.crop(area).convert("RGBA")
-            background = Image.new("RGBA", view.size, "white")
-            background.alpha_composite(view)
-            return np.asarray(background.convert("L"), dtype=np.float32)
+    region = _gray(source, metadata, paged, search)
+    template = _gray(source, metadata, paged, [left, top, right, bottom])
+    upright = find_similar(region, template)
+    thorough = region.size <= VARIANT_AREA
+    others = []
+    if thorough:
+        others = find_variants(region, template, [item for item in upright if item[2] >= CERTAIN_SCORE])
+        # Where both searches found a doubtful match, keep the one that fits better.
+        spacing = 0.6 * min(template.shape)
 
-    found = [(x + search[0], y + search[1], score) for x, y, score in find_similar(gray(search), gray([left, top, right, bottom]))]
+        def beaten(item: tuple[Any, ...], rivals: list[Any]) -> bool:
+            return any(max(abs(item[0] - x), abs(item[1] - y)) <= spacing and score > item[2] for x, y, score, *_ in rivals)
+
+        upright, others = (
+            [item for item in upright if item[2] >= CERTAIN_SCORE or not beaten(item, others)],
+            [item for item in others if not beaten(item, upright)],
+        )
+    found = [
+        (x + search[0], y + search[1], score, note)
+        for x, y, score, note in [*((*item, "") for item in upright), *others]
+    ]
     found = [item for item in found if box[0] <= item[0] < box[2] and box[1] <= item[1] < box[3]]
-    found.sort(key=lambda item: (item[2] < CERTAIN_SCORE, round(item[1] / 100), item[0]))
-    close = sum(score >= CERTAIN_SCORE for _, _, score in found)
-    marks = [(x, y, str(index) if score >= CERTAIN_SCORE else f"{index}?", CERTAIN if score >= CERTAIN_SCORE else POSSIBLE)
-             for index, (x, y, score) in enumerate(found, 1)]
-    listed = "; ".join(f"{mark[2]} [{x:.0f},{y:.0f}] {score:.2f}" for mark, (x, y, score) in zip(marks, found))
+    certain = [score >= CERTAIN_SCORE and not note for _, _, score, note in found]
+    order = sorted(range(len(found)), key=lambda i: (not certain[i], round(found[i][1] / 100), found[i][0]))
+    close = sum(certain)
+    marks, entries = [], []
+    for number, i in enumerate(order, 1):
+        x, y, score, note = found[i]
+        label = str(number) if certain[i] else f"{number}?"
+        marks.append((x, y, label, CERTAIN if certain[i] else POSSIBLE))
+        entries.append(f"{label} [{x:.0f},{y:.0f}] {score:.2f}" + (f" {note}" if note else ""))
+    listed = "; ".join(entries)
+    scope = (
+        "It also tried every 15 degrees, sizes from 0.7 to 1.45 times and mirror images; those matches are always listed as "
+        "possible. " if thorough else
+        "This area is too large to try other angles and sizes; use crops of about 2000 x 2000 px for that. "
+    )
     return marks, (
         f"Symbol search in this view: {close} close matches (red) and {len(found) - close} possible ones (blue, marked ?). "
-        f"{listed or 'No matches.'}\nThis is a candidate list, not the count. It finds the same size in quarter turns; it "
-        "misses other sizes, angles, mirrored or partly covered symbols, and can match look-alikes, legend entries and "
-        "other views of the same item. Check every mark, look for unmarked symbols area by area, and reconcile the "
+        f"{listed or 'No matches.'}\n{scope}This is a candidate list, not the count: it can miss partly covered symbols "
+        "and match look-alikes, legend entries and other views of the same item. Check every mark, look for unmarked symbols area by area, and reconcile the "
         "total with a schedule."
     )
 
@@ -108,6 +167,10 @@ def _drawing_view(
         metadata, clean = prepare_image_view(source, crop_px, zoom)
         notes, scan = "", True
     size, box = metadata["source_size_px"], metadata["crop_px"]
+    drawing = layouts is not None or max(size) >= LARGE_SHEET_PX
+    if paged and drawing:
+        shapes = shape_notes(page_shapes(pdf, metadata["page"], box))
+        notes += f"\n{shapes}" if shapes else ""
     detailed = (box[2] - box[0]) <= metadata["view_size_px"][0] * 1.05
 
     marks: list[Mark] = []
@@ -128,14 +191,21 @@ def _drawing_view(
         notes += "\n" + found
     trace = None
     if trace_from is not None:
-        if not paged:
-            raise InputError("trace_from needs a PDF or DXF with stored lines; follow the line in close crops instead")
         if isinstance(trace_gap_px, bool) or not isinstance(trace_gap_px, (int, float)) or not 0 <= trace_gap_px <= MAX_GAP:
             raise InputError(f"trace_gap_px must be from 0 to {MAX_GAP}")
         start = _point(trace_from, "trace_from", size)
-        segments, styles, lines = page_strokes(pdf, metadata["page"], texts)
-        trace = trace_line(segments, styles, lines, start, max(float(trace_gap_px), TOUCH))
-        notes += "\n" + trace_notes(trace, max(float(trace_gap_px), TOUCH), PAGE_DPI)
+        gap = max(float(trace_gap_px), TOUCH)
+        if paged:
+            segments, styles, lines = page_strokes(pdf, metadata["page"], texts)
+            try:
+                trace = trace_line(segments, styles, lines, start, gap)
+            except InputError as exc:
+                if "no stored line" not in str(exc):
+                    raise
+        scanned = trace is None
+        if trace is None:
+            trace = _scanned_trace(pdf if paged else source, metadata, paged, start, gap)
+        notes += "\n" + trace_notes(trace, gap, PAGE_DPI, scanned)
     contents = clean
     if grid or marks or trace:
         with Image.open(BytesIO(clean)) as opened:
@@ -147,4 +217,4 @@ def _drawing_view(
         if marks:
             image = draw_marks(image, box, marks)
         contents = encode_view(image)
-    return DrawingView(metadata, contents, clean, notes.strip(), scan and detailed)
+    return DrawingView(metadata, contents, clean, notes.strip(), scan and detailed, drawing)
