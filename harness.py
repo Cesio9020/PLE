@@ -31,6 +31,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import io
 import json
 import os
 import posixpath
@@ -39,6 +40,7 @@ import shlex
 import sys
 import types
 from typing import Any
+import zipfile
 
 import openai
 import taskbridge
@@ -68,7 +70,7 @@ COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "150000"))
 TOOL_RESULT_CHARS = 30_000
 # MCP tools are offered as functions up to this many characters of JSON in all
 DIRECT_MCP_CHARS = 40_000
-# functions one request may offer (OpenAI's limit), built-in tools included
+# functions one request may offer (OpenAI's and Gemini's limit), built-in tools included
 MAX_TOOLS = 128
 KEEP_RECENT_RESULTS = 12
 FINISH_MARGIN_SEC = 180
@@ -183,7 +185,7 @@ It does not extract or verify geometry, check panel capacity or resolve ambiguou
 verify their applicability before using them. Neither establishes coverage, complete load paths or design adequacy.
 - check_panel_connections screens supplied ASD panel shear against supplied embed, base and stability criteria. \
 It does not verify geometry, individual embeds, foundation, or complete connection design.
-- screen_panel_connection_batch and create_panel_connection_review_workbook map coincident spring reactions \
+- screen_panel_connection_batch maps coincident spring reactions \
 to explicitly supplied panels and can compare supplied weld-detail notation. Results remain partial, do not \
 design welds, and do not resolve station ties.
 - compare_diaphragm_mesh_reactions compares selected spring-group reactions across two explicitly supplied \
@@ -192,21 +194,26 @@ models; it does not verify the physical equivalence of those models or establish
 workbook values against a cited relative-change limit and selected demand magnitudes against a cited maximum. \
 Investigate mismatches and inconclusive results before submission; review formulas, missing labels and all \
 relevant cases independently. Check that the selected convergence quantity is the one the governing criteria \
-actually specifies, and reconcile the same case, line and mesh level across schedules. Verify required \
+actually specifies, and reconcile the same case, line and mesh level across schedules. Identical coarse and fine \
+values do not show convergence unless each comes from its own analysis run; never enter placeholder results. Verify required \
 scenario, wall and station combinations, and independently compare stated wind pressures with the governing \
 equation and sourced inputs. These comparisons do not verify model equivalence.
 - run_diaphragm_mesh_study reruns supplied mesh models and compares one selected spring-group reaction; \
 it does not establish that the models are physically equivalent or that the design is adequate.
 - summarize_diaphragm_results extracts specified wall reactions, station shears and bar forces from a \
 semi-rigid report. Ambiguous ties remain inconclusive unless a caller selects a candidate; selections are unverified.
-- create_diaphragm_review_workbook exports those partial results and unresolved station candidates to a \
-review workbook, not a finished task deliverable.
-- review_diaphragm_response and create_diaphragm_response_workbook add signed wall-load aggregation and \
+- review_diaphragm_response adds signed wall-load aggregation and \
 support-relative drift from supplied matching reports; all inputs and the model require independent review.
+- Create DXF drawings with a DXF library such as ezdxf, starting from the issued template when there is one; do not \
+type DXF text by hand, because missing headers, handles or subclass markers make the file unreadable. If no library is \
+available, copy the structure of a supplied DXF that opens. Before finishing, reopen every drawing from the final \
+package with a DXF reader and confirm that the required layers, text and values are present.
 - review_submission_package compares an archive to a caller-supplied file, workbook-header or key-value and top-level JSON \
 field contract. Its optional row_coverage checks caller-selected workbook row keys and literal numeric values, \
 including optional demand-versus-capacity comparisons; use it to check required combinations in final schedules, \
-including missing and duplicate rows. Verify the values, matching units and the applicability of the capacities. \
+including missing and duplicate rows. When a schedule needs one row per case, item and station, give \
+required_combinations with each key's values taken from the governing documents, not from your own workbook. \
+Verify the values, matching units and the applicability of the capacities. \
 Use issued CSV schema columns and XLSX templates directly when available, or transcribe required \
 keys and types from the owner schema; it does not check nested JSON \
 schemas, evaluate engineering contents or prove task compliance.
@@ -425,12 +432,13 @@ blocks and adjacent markup for manual review; similarity does not establish prov
 reports space geometry, fixture candidates grouped by IFC reference and room, and selected polyline raceway \
 routes, with unresolved model issues. Independently reconcile fixture assignments and references to the \
 issued schedule. \
-check_generator_steps screens supplied steps using GSB-01 and optional caller-evidenced load ordering; \
+check_generator_steps screens supplied steps using the recovery model and first-step rule stated in the project's \
+generator basis, plus optional caller-evidenced load ordering; \
 verify transfer delays and staged motor controls independently. review_spec_package checks selected package structure. \
 All are partial and require independently reviewed source data; see engineering/electrical/README.md.
-- calculate_short_circuit evaluates a caller-supplied radial three-phase network with the SCB-01 motor rule. \
-calculate_photometric_room and calculate_photometric_project use the PCB-01 method on explicitly supplied \
-rectangular rooms, layouts and LM-63 data. Do not claim lower fixture wattage with unchanged photometry \
+- calculate_short_circuit evaluates a caller-supplied radial three-phase network with the motor-contribution rule stated in \
+the project's study basis. calculate_photometric_project applies the work plane, grid, interreflection option and target \
+margin stated in the project's calculation basis to explicitly supplied rectangular rooms, layouts and LM-63 data. Do not claim lower fixture wattage with unchanged photometry \
 without substantiating that the candela distribution applies to the proposed luminaire. These do not validate \
 inputs, completeness or engineering compliance.
 - extract_source_rows copies explicitly selected literal XLSX/CSV cells with provenance; it does not determine \
@@ -542,8 +550,12 @@ centroidal moment; equal stiffness, rigid-plate assumptions and omitted failure 
 it does not determine hazard, code factors, load combinations or anchorage.
 - calculate_asce716_equipment_seismic applies a limited ASCE 7-16 component-force equation to supplied \
 parameters; it does not determine the code basis, hazard, classification or anchorage.
-- review_structural_source_claims flags missing and differing manually transcribed values; it does not \
-read sources, determine governing revisions or verify claims.
+- When the task asks for a register of requirements with their documents and clauses, record a row as you apply each \
+requirement, copying the clause number from the document you read. Before finishing, use review_source_claims with \
+register and documents to look up every citation, listing superseded and non-applicable documents as not_governing. \
+Open the document for each flagged row. Correct a wrong citation, and remove a row only after confirming in the \
+document that no clause supports it; an unreadable document, an unrecognized clause format or an unconfirmed match is \
+not evidence that the row is wrong. Never cite a clause you have not read, and do not pad the register. A found clause is not proof that it governs or states the registered value.
 - When the task says how the result is checked (a time limit, a format, a test), check it that way yourself.
 - For an as-of review, distinguish facts in the record from assumptions and later events. Check all requested \
 criteria, respect explicitly separate reviews, and identify missing evidence without inventing approvals or findings.
@@ -924,6 +936,30 @@ except (ValueError, RuntimeError, NotImplementedError, EOFError, zipfile.BadZipF
 except OSError as exc:
     result = {"status": "unverified", "detail": str(exc)}
 print(json.dumps(result))
+"""
+
+TEMPLATE_SEARCH_SCRIPT = """\
+import json, os, stat, sys
+
+root, excluded = sys.argv[1], sys.argv[2]
+found, folders, complete = [], 0, True
+for folder, dirs, files in os.walk(root, followlinks=False):
+    folders += 1
+    if folders > 5000 or len(found) >= 200:
+        complete = False
+        break
+    dirs[:] = [item for item in dirs if os.path.join(folder, item) != excluded]
+    if os.path.basename(folder).lower() not in ("template", "templates"):
+        continue
+    for name in files:
+        path = os.path.join(folder, name)
+        try:
+            info = os.lstat(path)
+        except OSError:
+            continue
+        if stat.S_ISREG(info.st_mode) and 0 < info.st_size <= 5000000:
+            found.append(path)
+print(json.dumps({"paths": sorted(found), "complete": complete}))
 """
 
 SETTLEMENT_PROVENANCE_GUIDANCE = (
@@ -2354,6 +2390,98 @@ class Agent:
         "error": "; ".join(errors),
     }
 
+  async def archive_format_issues(self, path: str) -> list[str]:
+    """Report unreadable files in a ZIP; an unavailable check is only logged."""
+    left = self.session.time_left()
+    if left is not None and left < self.finish_margin + 90:
+      await self.session.log("archive format check skipped: insufficient time")
+      return []
+    try:
+      from engineering.common.package_review import review_archive_readability
+
+      contents = await asyncio.wait_for(self.session.read_file(path), timeout=20)
+      report = await asyncio.wait_for(
+          asyncio.to_thread(review_archive_readability, contents), timeout=60,
+      )
+    except taskbridge.Cancelled:
+      raise
+    # A parser failure here must not end a task whose ZIP is otherwise valid.
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      await self.session.log(f"archive format check unavailable: {taskbridge.error_label(exc)}")
+      return []
+    if report["unchecked"]:
+      await self.session.log(
+          f"archive format check: {len(report['unchecked'])} file(s) not fully checked"
+      )
+    issues = report["issues"] + await self.archive_template_issues(path, contents)
+    if len(issues) > 10:
+      return issues[:10] + [f"{len(issues) - 10} more archive issue(s)"]
+    return issues
+
+  async def file_format_issues(self, name: str, paths: list[str]) -> list[str]:
+    """Report a named file only when no copy opens; an unavailable check is only logged."""
+    left = self.session.time_left()
+    if left is not None and left < self.finish_margin + 90:
+      await self.session.log("file format check skipped: insufficient time")
+      return []
+    first: list[str] = []
+    try:
+      from engineering.common.package_review import review_file_readability
+
+      for path in paths[:5]:
+        contents = await asyncio.wait_for(self.session.read_file(path), timeout=20)
+        report = await asyncio.wait_for(
+            asyncio.to_thread(review_file_readability, name, contents), timeout=60,
+        )
+        if report["unchecked"]:
+          await self.session.log(f"file format check: {path} not fully checked")
+        if not report["issues"]:
+          return []
+        first = first or report["issues"]
+    except taskbridge.Cancelled:
+      raise
+    # A parser failure here must not end a task whose file is otherwise valid.
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      await self.session.log(f"file format check unavailable: {taskbridge.error_label(exc)}")
+      return []
+    return first
+
+  async def archive_template_issues(self, path: str, contents: bytes) -> list[str]:
+    """Compare ZIP members with same-named files in the project's template folders."""
+    output = posixpath.dirname(posixpath.normpath(path))
+    root = posixpath.dirname(output)
+    if not posixpath.isabs(root) or root == "/":
+      return []
+    try:
+      from engineering.common.package_review import match_archive_templates, review_archive_templates
+
+      result = await self.session.exec(
+          "python3 -c " + shlex.quote(TEMPLATE_SEARCH_SCRIPT) + " "
+          + shlex.quote(root) + " " + shlex.quote(output), 20,
+      )
+      if result.get("exit_code") != 0 or result.get("timed_out") or result.get("truncated"):
+        raise ValueError("template search failed")
+      search = json.loads(result.get("output") or "")
+      if not search["complete"]:
+        await self.session.log("archive template check: search stopped at its limit")
+      with zipfile.ZipFile(io.BytesIO(contents)) as archive:
+        names = [item.filename for item in archive.infolist() if not item.is_dir()]
+      matched = match_archive_templates(names, search["paths"])
+      pairs = {}
+      for name, template in list(matched.items())[:20]:
+        pairs[name] = (
+            template, await asyncio.wait_for(self.session.read_file(template), timeout=20),
+        )
+      return await asyncio.wait_for(
+          asyncio.to_thread(review_archive_templates, contents, pairs), timeout=60,
+      )
+    except taskbridge.Cancelled:
+      raise
+    # Templates are optional; a failed comparison must not reject the ZIP.
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      await self.session.log(f"archive template check unavailable: {taskbridge.error_label(exc)}")
+      return []
+
   async def deliverable_issues(self, names: list[str]) -> list[str]:
     """Check named files and explicitly located outputs."""
     issues = []
@@ -2371,6 +2499,9 @@ class Agent:
             raise ValueError("unexpected check response")
           if check["status"] != "ok":
             issues.append(f"{name}: {check['detail']}")
+          # Files at an explicit IFC path get the stricter IFC4 check below.
+          elif not name.lower().endswith(".ifc"):
+            issues.extend(await self.file_format_issues(name, [path]))
         except (taskbridge.TaskError, TypeError, ValueError) as exc:
           issues.append(f"{name}: file verification failed: {exc}")
         continue
@@ -2391,6 +2522,8 @@ class Agent:
             issues.append(f"{name}: invalid ZIP: {check['detail']}")
           elif check["status"] == "unverified":
             issues.append(f"{name}: ZIP verification incomplete: {check['detail']}")
+          else:
+            issues.extend(f"{name}: {issue}" for issue in await self.archive_format_issues(path))
         except (taskbridge.TaskError, TypeError, ValueError) as exc:
           issues.append(f"{name}: ZIP verification failed: {exc}")
         continue
@@ -2430,6 +2563,8 @@ class Agent:
             )
         except (taskbridge.TaskError, TypeError, ValueError) as exc:
           issues.append(f"{name}: DOCX verification failed: {exc}")
+      else:
+        issues.extend(await self.file_format_issues(name, search["matches"]))
     if not issues:
       for name in names:
         if "/" not in name or not name.lower().endswith(".ifc"):

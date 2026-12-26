@@ -1045,12 +1045,23 @@ activity_list_path: "/filesystem/project/programme/activity_list.csv"
 zone_work_schedule_path: "/filesystem/project/programme/zone_work_schedule.csv"
 zone_schedule_path: "/filesystem/project/model/zone_schedule.csv"
 mix_schedule_path: "/filesystem/project/catalogue/concrete_mix_schedule.csv"
-parameter_path: "/filesystem/project/rules/TWP-09_parameters.csv"
+parameter_path: "/filesystem/project/rules/parameters.csv"
 programme_path: "/filesystem/project/output/construction_sequence.csv"
 temporary_works_path: "/filesystem/project/output/temporary_works.json"
+# Only when the project's activity_type codes differ from these:
+activity_codes:
+  columns: COL
+  scaffold: SCAF
+  shoring: SHOR
+  reinforcement: RBAR
+  pour: POUR
+  strike: STRK
+  scaffold_strike: SCST
 ```
 
 These are illustrative paths; use paths to the actual in-force documents.
+Each zone-lift must have exactly one activity for each of the seven steps, but
+the codes may be the project's own.
 The activity and zone schedules, mix and parameter schedules must have their
 issued headers. The candidate programme must contain the columns in the task
 instruction, including `activity_id`, dates, durations, predecessors,
@@ -1118,8 +1129,8 @@ schedule must also contain `crew_type`; the zone work schedule must include
 `scaffold_height_ft` and `clear_height_ft`.
 
 Supply `role_dependencies_evidence` and `additional_role_dependencies`, a
-mapping containing all seven supported roles (`COL`, `SCAF`, `SHOR`, `RBAR`,
-`POUR`, `STRK`, `SCST`). Each value is a list of additional predecessor
+mapping keyed by all seven activity codes (`COL`, `SCAF`, `SHOR`, `RBAR`,
+`POUR`, `STRK`, `SCST`, or the project's own `activity_codes`). Each value is a list of additional predecessor
 roles supported by the evidence. Dependencies must precede the dependent
 role in that order. Empty lists add no dependencies; issued activity
 predecessors and the generator's other construction constraints still apply.
@@ -1162,6 +1173,15 @@ illustrative, not a design):
 ```yaml
 evidence: "Identify the issued documents, revisions and candidate design"
 occupation_inventory_complete: true
+component_selection:
+  plank: "component ID in the scaffold component catalogue"
+  brace: "component ID in the scaffold component catalogue"
+  evidence: "candidate design and catalogue"
+duty_selection:
+  crane_bucket: heavy
+  occupied_below: medium
+  other: light
+  evidence: "project clause assigning scaffold duty classes"
 zone_work_schedule_path: "/filesystem/project/programme/zone_work_schedule.csv"
 zone_schedule_path: "/filesystem/project/model/zone_schedule.csv"
 slab_schedule_path: "/filesystem/project/model/slab_schedule.csv"
@@ -1172,11 +1192,16 @@ shoring_grid_path: "/filesystem/project/catalogue/shoring_grid_options.csv"
 scaffold_catalogue_path: "/filesystem/project/catalogue/scaffold_catalogue.csv"
 scaffold_components_path: "/filesystem/project/catalogue/scaffold_components.csv"
 scaffold_duty_path: "/filesystem/project/catalogue/scaffold_duty_classes.csv"
-parameter_path: "/filesystem/project/rules/TWP-09_parameters.csv"
+parameter_path: "/filesystem/project/rules/parameters.csv"
 crane_chart_path: "/filesystem/project/site/crane_chart.csv"
 crane_positions_path: "/filesystem/project/site/crane_standing_positions.csv"
 temporary_works_path: "/filesystem/project/output/temporary_works.json"
 ```
+
+`component_selection` names the catalogue rows used for plank and bracing
+capacity. `duty_selection` gives the project's scaffold duty class where concrete
+is placed by crane bucket, otherwise where the space below is occupied, and
+otherwise elsewhere; each must exist in the duty schedule.
 
 Set `occupation_inventory_complete` to true only after verifying that an
 absent entry means the space is not occupied. Otherwise, load and duty

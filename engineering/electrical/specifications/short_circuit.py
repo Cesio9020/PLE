@@ -22,7 +22,7 @@ def _positive_integer(value: object, label: str) -> int:
 def calculate_short_circuit(data: object) -> dict[str, Any]:
     data = mapping(data, "input")
     keys = {"basis_evidence", "source", "buses"}
-    check_keys(data, keys, keys, "input")
+    check_keys(data, keys, keys | {"motor_contribution", "prefault_voltage_pu"}, "input")
     basis = text(data["basis_evidence"], "basis_evidence")
     source = mapping(data["source"], "source")
     source_keys = {"voltage_v", "fault_mva", "x_r", "evidence"}
@@ -35,6 +35,22 @@ def calculate_short_circuit(data: object) -> dict[str, Any]:
 
     nodes: dict[str, dict[str, Any]] = {}
     missing_inputs: list[dict[str, str]] = []
+    prefault = (number(data["prefault_voltage_pu"], "prefault_voltage_pu")
+                if data.get("prefault_voltage_pu") is not None else 1.0)
+    multiplier: float | None = None
+    motor_voltages: list[float] = []
+    motor_rule = None
+    if data.get("motor_contribution") is None:
+        missing_inputs.append({"bus": "all", "field": "motor_contribution"})
+    else:
+        rule = mapping(data["motor_contribution"], "motor_contribution")
+        rule_keys = {"fla_multiplier", "voltages_v", "evidence"}
+        check_keys(rule, rule_keys, rule_keys, "motor_contribution")
+        multiplier = number(rule["fla_multiplier"], "motor_contribution.fla_multiplier", allow_zero=True)
+        motor_voltages = [number(value, "motor_contribution.voltages_v")
+                          for value in sequence(rule["voltages_v"], "motor_contribution.voltages_v")]
+        motor_rule = {"fla_multiplier": multiplier, "voltages_v": motor_voltages,
+                      "evidence": text(rule["evidence"], "motor_contribution.evidence")}
     for index, raw in enumerate(sequence(data["buses"], "buses")):
         label = f"buses[{index}]"
         row = mapping(raw, label)
@@ -130,7 +146,8 @@ def calculate_short_circuit(data: object) -> dict[str, Any]:
         motor_fla = 0.0
         motor_buses = []
         missing_motor_buses = []
-        if math.isclose(voltage, 480.0, rel_tol=1e-9):
+        # Without a supplied rule, any motor leaves the total unknown.
+        if multiplier is None or any(math.isclose(voltage, value, rel_tol=1e-9) for value in motor_voltages):
             for candidate, candidate_node in nodes.items():
                 if not math.isclose(candidate_node["voltage_v"], voltage, rel_tol=1e-9):
                     continue
@@ -146,19 +163,16 @@ def calculate_short_circuit(data: object) -> dict[str, Any]:
                             motor_buses.append(candidate)
                         break
                     current = nodes[current]["upstream"]
-        elif node["motor_fla_a"] is None:
-            missing_motor_buses.append(ident)
         elif node["motor_fla_a"]:
-            raise InputError(f"bus {ident}: the SCB-01 motor rule supports motor contributions only at 480 V")
+            issues.append(f"{ident}: motor load at {voltage:g} V is neglected under the supplied motor rule")
         if not math.isfinite(motor_fla):
             raise InputError(f"bus {ident}: accumulated motor current exceeds the supported numeric range")
-        utility_ka = voltage / (math.sqrt(3) * abs(z) * 1000)
-        known_motor_ka = 4 * motor_fla / 1000
+        utility_ka = prefault * voltage / (math.sqrt(3) * abs(z) * 1000)
+        known_motor_ka = (multiplier * motor_fla / 1000 if multiplier is not None else
+                          None if motor_fla else 0.0)
         motor_ka = known_motor_ka if not missing_motor_buses else None
         total = utility_ka + motor_ka if motor_ka is not None else None
-        if not math.isfinite(utility_ka) or not math.isfinite(known_motor_ka) or (
-            total is not None and not math.isfinite(total)
-        ):
+        if not all(math.isfinite(value) for value in (utility_ka, known_motor_ka, total) if value is not None):
             raise InputError(f"bus {ident}: fault current exceeds the supported numeric range")
         ratings, minimum = node["standard_ratings_ka"], node["minimum_rating_ka"]
         rating_complete = total is not None and ratings is not None and minimum is not None
@@ -168,6 +182,8 @@ def calculate_short_circuit(data: object) -> dict[str, Any]:
             issues.append(f"{ident}: no supplied standard rating meets the calculated current and minimum")
         if missing_motor_buses:
             issues.append(f"{ident}: motor contribution is unknown for {', '.join(missing_motor_buses)}")
+        if known_motor_ka is None:
+            issues.append(f"{ident}: motor contribution rule was not supplied")
         if ratings is None or minimum is None:
             issues.append(f"{ident}: standard ratings or minimum rating were not supplied")
         results.append({"bus": ident, "upstream": node["upstream"], "voltage_v": voltage,
@@ -179,11 +195,14 @@ def calculate_short_circuit(data: object) -> dict[str, Any]:
                         "rating_status": "not_evaluated" if not rating_complete else
                                          "selected" if rating is not None else "no_adequate_rating",
                         "elements": components, "evidence": node["evidence"]})
-    return {"status": "partial", "basis_evidence": basis,
+    return {"status": "partial", "basis_evidence": basis, "prefault_voltage_pu": prefault,
+            "motor_contribution": motor_rule,
             "source": {"voltage_v": source_voltage, "fault_mva": mva, "x_r": source_xr,
                        "r_ohm": source_z.real, "x_ohm": source_z.imag, "evidence": source_evidence},
             "buses": results, "issues": issues, "missing_inputs": missing_inputs,
-            "limitations": "Three-phase bolted faults in a supplied radial network only. Applies the SCB-01 "
-            "4x 480 V motor rule and neglects generator and 208 V motor contribution. Does not verify network "
+            "limitations": "Three-phase bolted faults in a supplied radial network only. Adds motor current "
+            "arithmetically as the supplied multiple of full-load amperes, at each bus and at upstream buses of the "
+            "same voltage; it does not carry motor current through transformers, use motor impedances, or model "
+            "generators as sources. Does not verify the supplied motor rule, network "
             "topology, cable selection, motor inventory, utility revision, ratings, protection coordination, "
             "asymmetrical duties or engineering compliance."}

@@ -5,8 +5,12 @@ from __future__ import annotations
 import hashlib
 import io
 import csv
+import itertools
 import json
 import math
+from pathlib import Path, PurePosixPath
+import re
+import tempfile
 import zipfile
 import zlib
 from xml.etree import ElementTree
@@ -21,6 +25,13 @@ from engineering.common.validation import InputError, check_keys, mapping, seque
 
 MAX_MEMBERS = 10000
 MAX_UNCOMPRESSED = 512 * 1024 * 1024
+MAX_READABILITY_MEMBER = 64 * 1024 * 1024
+MAX_READABILITY_CELLS = 500_000
+# EXPRESS validation of a larger model can outlast the caller's time limit.
+MAX_READABILITY_IFC = 5_000_000
+READABLE_FORMATS = {".xlsx", ".dxf", ".pdf", ".json", ".csv", ".ifc"}
+# "#N/A" is omitted because schedules use it deliberately.
+WORKBOOK_ERRORS = {"#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#NUM!", "#NULL!"}
 JSON_TYPES = {"object", "array", "string", "number", "integer", "boolean", "null"}
 
 
@@ -72,6 +83,233 @@ def _bounded_zip(archive: zipfile.ZipFile) -> list[zipfile.ZipInfo]:
     if len(members) > MAX_MEMBERS or sum(item.file_size for item in members) > MAX_UNCOMPRESSED:
         raise ValueError("archive exceeds review limits")
     return members
+
+
+def _workbook_errors(payload: bytes) -> tuple[list[str], bool]:
+    """Return cells holding spreadsheet errors and whether every cell was scanned."""
+    with zipfile.ZipFile(io.BytesIO(payload)) as nested:
+        _bounded_zip(nested)
+    workbook = load_workbook(io.BytesIO(payload), read_only=True, data_only=True)
+    found = []
+    scanned = 0
+    try:
+        for sheet in workbook.worksheets:
+            sheet.reset_dimensions()
+            for row in sheet.iter_rows():
+                scanned += len(row)
+                if scanned > MAX_READABILITY_CELLS:
+                    return found, False
+                found.extend(
+                    f"{sheet.title}!{cell.coordinate} {cell.value}" for cell in row
+                    if cell.data_type == "e" and cell.value in WORKBOOK_ERRORS
+                )
+    finally:
+        workbook.close()
+    return found, True
+
+
+def _ifc_errors(name: str, payload: bytes) -> tuple[list[str], bool]:
+    """Return IFC4 schema issues and whether the model was validated."""
+    schema = re.search(rb"FILE_SCHEMA\s*\(\s*\(\s*'([^']+)'", payload[:65536], re.I)
+    if len(payload) > MAX_READABILITY_IFC or (schema and schema.group(1).upper() != b"IFC4"):
+        return [], False
+    from engineering.common.visual_geometry.ifc_geometry import review_ifc_schema
+
+    report = review_ifc_schema({"ifc_path": name, "evidence": "final file check"}, payload)
+    if not report["schema_issue_count"]:
+        return [], True
+    return [
+        f"{name}: IFC EXPRESS validation found {report['schema_issue_count']} issue(s): "
+        + "; ".join(report["schema_issues"][:3])[:1000]
+    ], True
+
+
+def review_file_readability(name: str, payload: bytes) -> dict[str, list[str]]:
+    """Open one common engineering file; other formats return no findings."""
+    issues: list[str] = []
+    unchecked: list[str] = []
+    suffix = PurePosixPath(name).suffix.lower()
+    if suffix not in READABLE_FORMATS:
+        return {"issues": issues, "unchecked": unchecked}
+    if not payload:
+        return {"issues": [f"{name}: file is empty"], "unchecked": unchecked}
+    if len(payload) > MAX_READABILITY_MEMBER:
+        return {"issues": issues, "unchecked": [name]}
+    try:
+        if suffix == ".xlsx":
+            errors, complete = _workbook_errors(payload)
+            if errors:
+                issues.append(
+                    f"{name}: {len(errors)} spreadsheet error value(s), including "
+                    + ", ".join(errors[:3])
+                )
+            if not complete:
+                unchecked.append(name)
+        elif suffix == ".dxf":
+            # readfile, unlike read, detects the encoding and binary DXF.
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory, "drawing.dxf")
+                path.write_bytes(payload)
+                ezdxf.readfile(path)
+        elif suffix == ".pdf":
+            reader = PdfReader(io.BytesIO(payload))
+            if not reader.is_encrypted and not reader.pages:
+                raise ValueError("PDF has no pages")
+        elif suffix == ".json":
+            json.loads(payload.decode("utf-8-sig"))
+        elif suffix == ".ifc":
+            errors, complete = _ifc_errors(name, payload)
+            issues.extend(errors)
+            if not complete:
+                unchecked.append(name)
+    except (ValueError, KeyError, OSError, EOFError, RuntimeError, NotImplementedError,
+            zipfile.BadZipFile, ElementTree.ParseError, ezdxf.DXFError, PdfReadError, zlib.error) as exc:
+        issues.append(f"{name}: invalid or unreadable {suffix[1:]}: {str(exc)[:300]}")
+    # Damaged files can raise almost anything; report it and let other checks continue.
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        issues.append(f"{name}: the {suffix[1:]} checker failed ({type(exc).__name__}); confirm the file opens")
+    return {"issues": issues, "unchecked": unchecked}
+
+
+def review_archive_readability(contents: bytes) -> dict[str, list[str]]:
+    """Open common engineering formats in a ZIP without needing a contract.
+
+    `issues` are defects in the files; `unchecked` names files that were only
+    partly checked or not checked because of size limits or IFC version.
+    """
+    issues: list[str] = []
+    unchecked: list[str] = []
+    with zipfile.ZipFile(io.BytesIO(contents)) as archive:
+        for member in _bounded_zip(archive):
+            name = member.filename
+            suffix = PurePosixPath(name).suffix.lower()
+            if member.is_dir() or suffix not in READABLE_FORMATS:
+                continue
+            if member.file_size > MAX_READABILITY_MEMBER:
+                unchecked.append(name)
+                continue
+            try:
+                payload = archive.read(member)
+            except (OSError, EOFError, RuntimeError, NotImplementedError, zipfile.BadZipFile, zlib.error) as exc:
+                issues.append(f"{name}: invalid or unreadable {suffix[1:]}: {str(exc)[:300]}")
+                continue
+            report = review_file_readability(name, payload)
+            issues.extend(report["issues"])
+            unchecked.extend(report["unchecked"])
+    return {"issues": issues, "unchecked": unchecked}
+
+
+def _template_target(path: str) -> tuple[str, str] | None:
+    """Return the deliverable stem and format an issued template describes."""
+    name = PurePosixPath(path).name.casefold()
+    if name.endswith(".schema.json"):
+        stem, suffix = name[:-len(".schema.json")], ".csv"
+    else:
+        stem, suffix = PurePosixPath(name).stem, PurePosixPath(name).suffix
+        if suffix not in {".xlsx", ".csv", ".json"}:
+            return None
+    stem = re.sub(r"[ _.-]*template$", "", stem)
+    return (stem, suffix) if stem else None
+
+
+def match_archive_templates(names: list[str], template_paths: list[str]) -> dict[str, str]:
+    """Pair ZIP members with templates, leaving out any ambiguous match."""
+    templates: dict[tuple[str, str], list[str]] = {}
+    for path in template_paths:
+        target = _template_target(path)
+        if target is not None:
+            templates.setdefault(target, []).append(path)
+    members: dict[tuple[str, str], list[str]] = {}
+    for name in names:
+        file = PurePosixPath(name.casefold())
+        members.setdefault((file.stem, file.suffix), []).append(name)
+    return {
+        members[target][0]: paths[0] for target, paths in templates.items()
+        if len(paths) == 1 and len(members.get(target, [])) == 1
+    }
+
+
+def _label(value: object) -> str:
+    return " ".join(str(value).split()).casefold()
+
+
+def _missing(required: list[str], actual: list[object]) -> list[str]:
+    present = {_label(value) for value in actual if value is not None}
+    return [value for value in required if _label(value) not in present]
+
+
+def _workbook_headers(payload: bytes) -> dict[str, list[object]]:
+    with zipfile.ZipFile(io.BytesIO(payload)) as nested:
+        _bounded_zip(nested)
+    workbook = load_workbook(io.BytesIO(payload), read_only=True, data_only=True)
+    try:
+        headers = {}
+        for sheet in workbook.worksheets:
+            sheet.reset_dimensions()
+            headers[sheet.title] = list(next(sheet.iter_rows(min_row=1, max_row=1, values_only=True), ()))
+        return headers
+    finally:
+        workbook.close()
+
+
+def _csv_header(payload: bytes) -> list[object]:
+    return list(next(csv.reader(io.StringIO(payload.decode("utf-8-sig"), newline="")), []))
+
+
+def _template_issues(name: str, payload: bytes, template_path: str, template: bytes) -> list[str]:
+    source = PurePosixPath(template_path).name
+    suffix = PurePosixPath(name).suffix.lower()
+    if suffix == ".xlsx":
+        issues = []
+        actual_sheets = {_label(title): row for title, row in _workbook_headers(payload).items()}
+        for title, row in _workbook_headers(template).items():
+            if _label(title) not in actual_sheets:
+                issues.append(f"{name}: missing sheet {title!r} from template {source}")
+                continue
+            required = [value for value in row if isinstance(value, str) and value.strip()]
+            # A single label is more likely a title than a header row.
+            missing = _missing(required, actual_sheets[_label(title)]) if len(required) > 1 else []
+            if missing:
+                issues.append(f"{name}: sheet {title!r} row 1 is missing template columns {missing[:8]}")
+        return issues
+    if suffix == ".csv":
+        if template_path.casefold().endswith(".schema.json"):
+            schema = json.loads(template.decode("utf-8-sig"))
+            columns = schema.get("columns") if isinstance(schema, dict) else None
+            if not isinstance(columns, list) or not all(isinstance(value, str) for value in columns):
+                return []
+        else:
+            columns = [str(value) for value in _csv_header(template) if str(value).strip()]
+        missing = _missing(columns, _csv_header(payload))
+        return [f"{name}: header is missing columns {missing[:8]} from {source}"] if missing else []
+    expected, actual = (json.loads(value.decode("utf-8-sig")) for value in (template, payload))
+    if not isinstance(expected, dict):
+        return []
+    if not isinstance(actual, dict):
+        return [f"{name}: JSON root must be an object, as in template {source}"]
+    missing = [key for key in expected if key not in actual]
+    return [f"{name}: missing top-level fields {missing[:8]} from template {source}"] if missing else []
+
+
+def review_archive_templates(contents: bytes, pairs: dict[str, tuple[str, bytes]]) -> list[str]:
+    """Report template sheets, columns or JSON fields absent from ZIP members.
+
+    `pairs` maps a member name to its template path and bytes. Additional
+    sheets, columns and fields are accepted. Files that cannot be parsed are
+    skipped because `review_archive_readability` reports them.
+    """
+    issues: list[str] = []
+    with zipfile.ZipFile(io.BytesIO(contents)) as archive:
+        sizes = {member.filename: member.file_size for member in _bounded_zip(archive)}
+        for name, (template_path, template) in pairs.items():
+            if sizes.get(name, MAX_READABILITY_MEMBER + 1) > MAX_READABILITY_MEMBER:
+                continue
+            try:
+                issues.extend(_template_issues(name, archive.read(name), template_path, template))
+            except (ValueError, KeyError, OSError, EOFError, RuntimeError, NotImplementedError,
+                    zipfile.BadZipFile, ElementTree.ParseError, zlib.error, csv.Error):
+                continue
+    return issues
 
 
 def review_package(data: object, contents: bytes, contract_sources: dict[str, bytes] | None = None) -> dict:
@@ -205,8 +443,11 @@ def review_package(data: object, contents: bytes, contract_sources: dict[str, by
                 raise InputError(f"{name}: sheet specifications must not be empty")
             for raw_check in sequence(row.get("row_coverage", []), f"{name}.row_coverage"):
                 check = mapping(raw_check, "row coverage")
-                fields = {"sheet", "key_columns", "numeric_columns", "required_rows", "evidence"}
-                check_keys(check, fields, fields | {"comparisons"}, "row coverage")
+                fields = {"sheet", "key_columns", "numeric_columns", "evidence"}
+                check_keys(check, fields, fields | {"required_rows", "required_combinations", "comparisons"},
+                           "row coverage")
+                if ("required_rows" in check) == ("required_combinations" in check):
+                    raise InputError("row coverage needs exactly one of required_rows or required_combinations")
                 sheet = text(check["sheet"], "row coverage sheet")
                 if sheet in coverage or sheet not in sheets:
                     raise InputError(f"{name}: row coverage sheet must be distinct and have headers specified")
@@ -217,7 +458,16 @@ def review_package(data: object, contents: bytes, contract_sources: dict[str, by
                         or not set(keys + numeric) <= set(sheets[sheet])):
                     raise InputError(f"{name}: row coverage columns must be distinct specified headers")
                 required = []
-                raw_rows = sequence(check["required_rows"], "row coverage required_rows")
+                if "required_combinations" in check:
+                    choices = mapping(check["required_combinations"], "row coverage required_combinations")
+                    check_keys(choices, set(keys), set(keys), "row coverage required_combinations")
+                    options = [sequence(choices[key], f"row coverage required_combinations.{key}") for key in keys]
+                    # Sized before expansion so a large product is never built.
+                    if not 1 <= math.prod(len(values) for values in options) <= 5000:
+                        raise InputError("row coverage required_combinations must expand to 1 to 5000 rows")
+                    raw_rows = [list(values) for values in itertools.product(*options)]
+                else:
+                    raw_rows = sequence(check["required_rows"], "row coverage required_rows")
                 if not 1 <= len(raw_rows) <= 5000:
                     raise InputError("row coverage required_rows must contain 1 to 5000 rows")
                 for raw_values in raw_rows:

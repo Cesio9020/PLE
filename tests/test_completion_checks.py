@@ -1,6 +1,7 @@
 """Tests for missing-file discovery and named-deliverable verification."""
 
 import asyncio
+import io
 from pathlib import Path
 import shlex
 import tempfile
@@ -8,7 +9,9 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
+import ezdxf
 import ifcopenshell.api
+from openpyxl import Workbook
 import taskbridge
 from harness import Agent, IFC_GENERATOR_CHECK_SCRIPT, Reply, ifc_generator_deliverable, named_deliverables
 
@@ -385,6 +388,170 @@ class CompletionTests(unittest.TestCase):
                 archive.writestr("result.txt", "unique payload")
             output.write_bytes(output.read_bytes().replace(b"unique payload", b"broken payload"))
             self.assertIn("CRC error", asyncio.run(ReplyAgent(session).run()))
+
+    def zip_issues(self, members, templates=None, **session_attributes):
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root, "output", "submission.zip")
+            output.parent.mkdir()
+            with zipfile.ZipFile(output, "w") as archive:
+                for name, contents in members.items():
+                    archive.writestr(name, contents)
+            for name, contents in (templates or {}).items():
+                target = Path(root, "project", "templates", name)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(contents)
+            session = LocalSession(root, "Produce `output/submission.zip`.")
+            for name, value in session_attributes.items():
+                setattr(session, name, value)
+            issues = asyncio.run(Agent(session).deliverable_issues(["output/submission.zip"]))
+            return issues, session.logs
+
+    @staticmethod
+    def table_bytes(sheet, header):
+        workbook = Workbook()
+        workbook.active.title = sheet
+        workbook.active.append(header)
+        stream = io.BytesIO()
+        workbook.save(stream)
+        return stream.getvalue()
+
+    def test_zip_members_are_compared_with_issued_templates(self):
+        templates = {
+            "register_TEMPLATE.xlsx": self.table_bytes("REGISTER", ["document", "clause"]),
+            "log.schema.json": b'{"columns": ["ID", "STATUS"]}',
+            "record.json": b'{"system": null, "loads": null}',
+        }
+        good = {
+            "register.xlsx": self.table_bytes("Register", ["Document", "clause", "extra"]),
+            "log.csv": b"ID,STATUS,NOTE\n1,open,\n",
+            "record.json": b'{"system": "a", "loads": 1, "extra": 2}',
+        }
+        self.assertEqual(self.zip_issues(good, templates), ([], []))
+        for name, contents, expected in (
+            ("register.xlsx", self.table_bytes("Sheet", ["document", "clause"]), "missing sheet 'REGISTER'"),
+            ("register.xlsx", self.table_bytes("REGISTER", ["document"]), "['clause']"),
+            ("log.csv", b"ID,STATE\n", "['STATUS']"),
+            ("record.json", b'{"system": "a"}', "['loads']"),
+        ):
+            with self.subTest(name=name, expected=expected):
+                issues, _ = self.zip_issues({**good, name: contents}, templates)
+                self.assertEqual(len(issues), 1, issues)
+                self.assertIn(name, issues[0])
+                self.assertIn(expected, issues[0])
+
+    def test_ambiguous_or_unrelated_templates_are_ignored(self):
+        issues, logs = self.zip_issues({"log.csv": b"A\n"}, {
+            "log.schema.json": b'{"columns": ["B"]}', "log_template.csv": b"C\n",
+            "other.schema.json": b'{"columns": ["D"]}',
+        })
+        self.assertEqual((issues, logs), ([], []))
+
+    @staticmethod
+    def dxf_text():
+        drawing = ezdxf.new("R2010")
+        drawing.modelspace().add_lwpolyline([(0, 0), (1, 0), (1, 1)])
+        stream = io.StringIO()
+        drawing.write(stream)
+        return stream.getvalue()
+
+    @staticmethod
+    def workbook_bytes(value):
+        workbook = Workbook()
+        workbook.active["B2"] = value
+        stream = io.BytesIO()
+        workbook.save(stream)
+        return stream.getvalue()
+
+    def test_zip_reports_unreadable_members(self):
+        valid_dxf = self.dxf_text()
+        broken_dxf = valid_dxf.replace("AcDbPolyline", "AcDbMissing")
+        self.assertNotEqual(valid_dxf, broken_dxf)
+        for name, contents, expected in (
+            ("plan.dxf", broken_dxf, "unreadable dxf"),
+            ("schedule.xlsx", b"not a workbook", "unreadable xlsx"),
+            ("schedule.xlsx", self.workbook_bytes("#REF!"), "B2 #REF!"),
+            ("report.pdf", b"not a PDF", "unreadable pdf"),
+            ("data/result.json", b"{", "unreadable json"),
+            ("rows.csv", b"", "file is empty"),
+        ):
+            with self.subTest(name=name, expected=expected):
+                issues, _ = self.zip_issues({name: contents, "note.txt": "ok"})
+                self.assertEqual(len(issues), 1, issues)
+                self.assertIn(name, issues[0])
+                self.assertIn(expected, issues[0])
+
+    @staticmethod
+    def ifc_text(valid=True):
+        model = ifcopenshell.api.run("project.create_file", version="IFC4")
+        project = ifcopenshell.api.run("root.create_entity", model, ifc_class="IfcProject", name="Project")
+        contents = model.to_string()
+        return contents if valid else contents.replace(f"'{project.GlobalId}'", "$", 1)
+
+    def test_zip_validates_ifc4_members_only(self):
+        self.assertEqual(self.zip_issues({"model.ifc": self.ifc_text()}), ([], []))
+        issues, _ = self.zip_issues({"model.ifc": self.ifc_text(valid=False)})
+        self.assertEqual(len(issues), 1, issues)
+        self.assertIn("IFC EXPRESS validation", issues[0])
+        older = ifcopenshell.api.run("project.create_file", version="IFC2X3").to_string()
+        self.assertEqual(
+            self.zip_issues({"existing.ifc": older}),
+            ([], ["archive format check: 1 file(s) not fully checked"]),
+        )
+
+    def test_loose_deliverables_must_open(self):
+        for name, broken, valid in (
+            ("output/plan.dxf", b"not a drawing", self.dxf_text().encode()),
+            ("schedule.xlsx", self.workbook_bytes("#REF!"), self.workbook_bytes("ok")),
+            ("model.ifc", self.ifc_text(valid=False).encode(), self.ifc_text().encode()),
+        ):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as root:
+                path = Path(root, name)
+                path.parent.mkdir(exist_ok=True)
+                path.write_bytes(broken)
+                agent = Agent(LocalSession(root, "test"))
+                issues = asyncio.run(agent.deliverable_issues([name]))
+                self.assertEqual(len(issues), 1, issues)
+                self.assertIn(name, issues[0])
+                path.write_bytes(valid)
+                self.assertEqual(asyncio.run(agent.deliverable_issues([name])), [])
+
+    def test_same_named_broken_input_does_not_reject_a_readable_output(self):
+        with tempfile.TemporaryDirectory() as root:
+            for folder, contents in (("input", b"{"), ("output", b"{}")):
+                Path(root, folder).mkdir()
+                Path(root, folder, "result.json").write_bytes(contents)
+            agent = Agent(LocalSession(root, "test"))
+            self.assertEqual(asyncio.run(agent.deliverable_issues(["result.json"])), [])
+
+    def test_unexpected_parser_failure_does_not_hide_other_files(self):
+        with patch("engineering.common.package_review.ezdxf.readfile", side_effect=AttributeError("damaged")):
+            issues, _ = self.zip_issues({"plan.dxf": self.dxf_text(), "result.json": b"{"})
+        self.assertEqual(len(issues), 2, issues)
+        self.assertIn("confirm the file opens", issues[0])
+        self.assertIn("unreadable json", issues[1])
+
+    def test_zip_accepts_readable_members_and_deliberate_na(self):
+        issues, logs = self.zip_issues({
+            "plan.dxf": self.dxf_text(), "schedule.xlsx": self.workbook_bytes("#N/A"),
+            "result.json": b"{}", "rows.csv": b"id\n", "empty.txt": b"",
+        })
+        self.assertEqual(issues, [])
+        self.assertEqual(logs, [])
+
+    def test_unavailable_format_check_is_logged_not_reported_as_a_defect(self):
+        async def refuse(_path):
+            raise taskbridge.TaskError("private/path is over the limit")
+
+        issues, logs = self.zip_issues({"rows.csv": b""}, read_file=refuse)
+        self.assertEqual(issues, [])
+        self.assertEqual(logs, ["archive format check unavailable: TaskError"])
+
+    def test_format_check_does_not_swallow_cancellation(self):
+        async def cancel(_path):
+            raise taskbridge.Cancelled("cancelled")
+
+        with self.assertRaises(taskbridge.Cancelled):
+            self.zip_issues({"rows.csv": b""}, read_file=cancel)
 
     def test_zip_retry_accepts_repaired_output(self):
         class RepairAgent(ReplyAgent):

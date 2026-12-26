@@ -228,7 +228,7 @@ def check_cable_tray(data: object, *, _allow_empty: bool = False) -> dict[str, A
         "evidence", "ambient_c", "conductor_rating_c", "convection_w_m2_k",
         "solar_absorptivity", "solar_irradiance_w_m2", "tray_width_m",
         "maximum_fill_fraction", "fill_inventory_complete", "fill_evidence",
-        "additional_cables", "circuits", "thermal_inventory_complete",
+        "additional_cables", "circuits", "thermal_inventory_complete", "grouping_factor",
     }
     optional_keys = {"evidence", "maximum_fill_fraction", "fill_inventory_complete", "fill_evidence",
                      "thermal_inventory_complete"}
@@ -258,6 +258,12 @@ def check_cable_tray(data: object, *, _allow_empty: bool = False) -> dict[str, A
         raise InputError("thermal_inventory_complete must be a boolean or null")
     if thermal_complete is not True and "thermal_inventory_complete" not in missing_inputs:
         missing_inputs.append("thermal_inventory_complete")
+    grouping = mapping(data["grouping_factor"], "grouping_factor")
+    grouping_keys = {"base_conductors", "increment_per_conductor", "evidence"}
+    check_keys(grouping, grouping_keys, grouping_keys, "grouping_factor")
+    base_conductors = _integer(grouping["base_conductors"], "grouping_factor.base_conductors", 1, 10000)
+    increment = number(grouping["increment_per_conductor"], "grouping_factor.increment_per_conductor", allow_zero=True)
+    text(grouping["evidence"], "grouping_factor.evidence")
     raw_circuits = sequence(data["circuits"], "circuits")
     if (not raw_circuits and not _allow_empty) or len(raw_circuits) > 1000:
         raise InputError("circuits must contain between 1 and 1000 entries")
@@ -285,8 +291,8 @@ def check_cable_tray(data: object, *, _allow_empty: bool = False) -> dict[str, A
             "termination": number(c["termination_limit_a_per_set"], f"{label}.termination_limit_a_per_set"),
         })
     total_n = sum(c["sets"] * c["n"] for c in circuits)
-    if total_n < 3 and not (_allow_empty and total_n == 0):
-        raise InputError("the tray model requires at least three current-carrying conductors")
+    if total_n < base_conductors and not (_allow_empty and total_n == 0):
+        raise InputError("the tray model requires at least grouping_factor.base_conductors current-carrying conductors")
     diameter_sum = sum(c["sets"] * c["n"] * c["diameter"] for c in circuits)
     additional = sequence(data["additional_cables"], "additional_cables")
     if len(additional) > 1000:
@@ -302,7 +308,7 @@ def check_cable_tray(data: object, *, _allow_empty: bool = False) -> dict[str, A
             _integer(cable["count"], f"{label}.count", 1, 100000)
             * number(cable["diameter_m"], f"{label}.diameter_m")
         )
-    tray_factor = 1 + 0.06 * (total_n - 3) if total_n else None
+    tray_factor = 1 + increment * (total_n - base_conductors) if total_n else None
     results = []
     for circuit in circuits:
         assert tray_factor is not None

@@ -12,8 +12,8 @@ import yaml
 from engineering.common.source_claims import review_source_claims
 from engineering.common.validation import InputError
 from engineering.structural.source_claims import review_structural_source_claims
-from harness import Agent, TOOLS
-from harness_tools import DISPATCH
+from harness import Agent, MAX_TOOLS, SYSTEM, TOOLS
+from harness_tools import DISPATCH, HIDDEN_TOOLS, MCP_TOOLS
 
 
 def example():
@@ -229,7 +229,12 @@ class SourceClaimsTests(unittest.TestCase):
         }
         self.assertEqual(review_source_claims(data)["relative_checks"][0]["comparison"],
                          "within_supplied_limit_unverified")
-        data["claims"][1]["unit"] = "kips"
+        data["claims"][1]["value"] = 100
+        check = review_source_claims(data)["relative_checks"][0]
+        self.assertEqual(check["relative_change"], 0)
+        self.assertEqual(check["comparison"], "inconclusive")
+        self.assertIn("identical", check["reason"])
+        data["claims"][1].update(value=105, unit="kips")
         self.assertEqual(review_source_claims(data)["relative_checks"][0]["reason"], "Claim units differ.")
         data["claims"][1]["unit"] = "plf"
         data["claims"][0]["value"] = 0
@@ -467,7 +472,12 @@ class SourceClaimsTests(unittest.TestCase):
     def test_registry_and_harness_dispatch(self):
         names = [entry["function"]["name"] for entry in TOOLS]
         self.assertEqual(len(names), len(set(names)))
-        self.assertEqual(set(names) - {"bash", "read_file", "view_image", "write_file", "edit_file"}, set(DISPATCH))
+        base = {"bash", "read_file", "view_image", "write_file", "edit_file"}
+        self.assertEqual((set(names) | HIDDEN_TOOLS) - base, set(DISPATCH))
+        self.assertFalse(set(names) & HIDDEN_TOOLS)
+        self.assertLessEqual(len(TOOLS) + len(MCP_TOOLS), MAX_TOOLS)
+        for name in HIDDEN_TOOLS:
+            self.assertNotIn(name, SYSTEM)
 
         class FakeSession:
             workdir = "/work"

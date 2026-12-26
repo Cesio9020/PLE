@@ -44,6 +44,7 @@ def tray_config():
         "evidence": "design basis and tray inventory", "ambient_c": 46,
         "conductor_rating_c": 90, "convection_w_m2_k": 14,
         "solar_absorptivity": 0.6, "solar_irradiance_w_m2": 1030,
+        "grouping_factor": {"base_conductors": 3, "increment_per_conductor": 0.06, "evidence": "test"},
         "tray_width_m": 0.45, "maximum_fill_fraction": 0.9,
         "fill_inventory_complete": True, "fill_evidence": "full tray cable list",
         "thermal_inventory_complete": True,
@@ -255,6 +256,23 @@ class SharedThermalTests(unittest.TestCase):
         self.assertEqual(check_cable_tray(data)["fill_comparison"], "fail")
         data["circuits"][0]["design_current_a"] = 1000
         self.assertEqual(check_cable_tray(data)["circuits"][0]["comparison"], "fail")
+
+    def test_tray_grouping_factor_comes_from_the_input(self):
+        data = tray_config()
+        baseline = check_cable_tray(data)
+        self.assertAlmostEqual(baseline["tray_factor"], 1.18)
+        data["grouping_factor"].update(base_conductors=2, increment_per_conductor=0.1)
+        report = check_cable_tray(data)
+        self.assertAlmostEqual(report["tray_factor"], 1.4)
+        self.assertAlmostEqual(
+            report["circuits"][0]["ampacity_before_termination_a_per_set"],
+            baseline["circuits"][0]["ampacity_before_termination_a_per_set"] * math.sqrt(1.18 / 1.4))
+        data["grouping_factor"]["base_conductors"] = 7
+        with self.assertRaisesRegex(InputError, "base_conductors"):
+            check_cable_tray(data)
+        del data["grouping_factor"]
+        with self.assertRaisesRegex(InputError, "grouping_factor"):
+            check_cable_tray(data)
 
     def test_missing_tray_fill_criteria_do_not_block_thermal_review(self):
         data = tray_config()

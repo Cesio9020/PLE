@@ -1,4 +1,4 @@
-"""PCB-01 rectangular-room photometric calculations using Type C LM-63 data."""
+"""Rectangular-room photometric calculations using Type C LM-63 data and a supplied method."""
 
 from __future__ import annotations
 
@@ -8,6 +8,9 @@ import math
 from typing import Any
 
 from engineering.common.validation import InputError, check_keys, mapping, number, sequence, text
+
+
+LM63_VERSIONS = {"IESNA:LM-63-1995", "IESNA:LM-63-2002", "IES:LM-63-2019"}
 
 
 def _finite(value: object, label: str) -> float:
@@ -28,8 +31,9 @@ def _ies(source: bytes) -> dict[str, Any]:
     except UnicodeDecodeError as exc:
         raise InputError("photometric file must be ASCII LM-63") from exc
     lines = raw.splitlines()
-    if not lines or lines[0].strip() != "IESNA:LM-63-2002":
-        raise InputError("photometric file must use LM-63-2002")
+    version = lines[0].strip().upper() if lines else ""
+    if version not in LM63_VERSIONS:
+        raise InputError("photometric file must use LM-63-1995, 2002 or 2019")
     tilts = [i for i, line in enumerate(lines) if line.strip().upper().startswith("TILT=")]
     if len(tilts) != 1 or lines[tilts[0]].strip().upper() != "TILT=NONE":
         raise InputError("only one TILT=NONE photometric file is supported")
@@ -40,49 +44,53 @@ def _ies(source: bytes) -> dict[str, Any]:
     if len(values) < 13 or not all(math.isfinite(value) for value in values):
         raise InputError("photometric header is incomplete or nonfinite")
     count_v, count_h = values[3:5]
-    if count_v != 19 or count_h != int(count_h) or not 1 <= count_h <= 100:
-        raise InputError("photometric file must have 19 vertical angles and at least one horizontal plane")
+    if count_v != int(count_v) or not 2 <= count_v <= 1000 or count_h != int(count_h) or not 1 <= count_h <= 1000:
+        raise InputError("photometric file must have at least two vertical angles and one horizontal plane")
     if values[5] != 1 or values[2] <= 0:
         raise InputError("only Type C data with a positive candela multiplier are supported")
-    if values[10] != 1 or values[11] != 1:
+    # LM-63-2019 reuses the second field for the file generation type.
+    if values[10] != 1 or (values[11] != 1 and version != "IES:LM-63-2019"):
         raise InputError("non-unit ballast factors require independent photometric review")
-    nh = int(count_h)
-    expected = 13 + 19 + nh + nh * 19
+    nv, nh = int(count_v), int(count_h)
+    expected = 13 + nv + nh + nh * nv
     if len(values) != expected:
         raise InputError(f"photometric numeric data have {len(values)} values; expected {expected}")
-    vertical = values[13:32]
-    if any(not math.isclose(value, index * 5, abs_tol=1e-8) for index, value in enumerate(vertical)):
-        raise InputError("vertical angles must run from 0 to 90 degrees in 5-degree steps")
-    horizontal = values[32:32 + nh]
-    if horizontal[0] != 0 or (nh > 1 and horizontal[-1] != 90) or any(
+    vertical = values[13:13 + nv]
+    if vertical[0] != 0 or vertical[-1] not in (90, 180) or any(a >= b for a, b in zip(vertical, vertical[1:])):
+        raise InputError("vertical angles must increase from 0 to 90 or 180 degrees")
+    horizontal = values[13 + nv:13 + nv + nh]
+    if horizontal[0] != 0 or (nh > 1 and horizontal[-1] not in (90, 180, 360)) or any(
             a >= b for a, b in zip(horizontal, horizontal[1:])):
-        raise InputError("horizontal planes must be one plane at 0 or span 0 to 90 degrees")
-    candelas = values[32 + nh:]
+        raise InputError("horizontal planes must be one plane at 0 or span 0 to 90, 180 or 360 degrees")
+    candelas = values[13 + nv + nh:]
     if any(value < 0 for value in candelas):
         raise InputError("candela values must be non-negative")
     multiplier = values[2]
-    table = [[candelas[h * 19 + v] * multiplier for v in range(19)] for h in range(nh)]
+    table = [[candelas[h * nv + v] * multiplier for v in range(nv)] for h in range(nh)]
     if nh == 1:
         means = table[0]
     else:
         means = [sum((table[h][v] + table[h + 1][v]) / 2 * (horizontal[h + 1] - horizontal[h])
-                     for h in range(nh - 1)) / (horizontal[-1] - horizontal[0]) for v in range(19)]
+                     for h in range(nh - 1)) / (horizontal[-1] - horizontal[0]) for v in range(nv)]
     flux = sum(2 * math.pi * (math.cos(math.radians(vertical[v])) - math.cos(math.radians(vertical[v + 1])))
-               * (means[v] + means[v + 1]) / 2 for v in range(18))
-    return {"horizontal": horizontal, "table": table, "flux_lumens": flux,
+               * (means[v] + means[v + 1]) / 2 for v in range(nv - 1))
+    return {"vertical": vertical, "horizontal": horizontal, "table": table, "flux_lumens": flux,
             "input_watts_in_ies": values[12]}
 
 
 def _intensity(photometry: dict[str, Any], theta: float, phi: float) -> float:
     if theta >= 90:
         return 0.0
-    horizontal = photometry["horizontal"]
+    vertical, horizontal = photometry["vertical"], photometry["horizontal"]
     table = photometry["table"]
-    phi = abs(phi) % 180
-    if phi > 90:
+    # The last horizontal plane states the symmetry: quadrant, bilateral or none.
+    phi %= 360
+    if horizontal[-1] <= 180 and phi > 180:
+        phi = 360 - phi
+    if horizontal[-1] <= 90 and phi > 90:
         phi = 180 - phi
-    vertical_index = min(int(theta // 5), 17)
-    vf = (theta - 5 * vertical_index) / 5
+    vertical_index = min(bisect_right(vertical, theta) - 1, len(vertical) - 2)
+    vf = (theta - vertical[vertical_index]) / (vertical[vertical_index + 1] - vertical[vertical_index])
 
     def at_plane(index: int) -> float:
         row = table[index]
@@ -99,7 +107,7 @@ def calculate_photometric_room(data: object, source: bytes) -> dict[str, Any]:
     data = mapping(data, "input")
     keys = {"photometric_path", "photometric_evidence", "basis_evidence", "room_id", "room_evidence",
             "origin_ft", "width_ft", "depth_ft", "ceiling_height_ft", "mounting_height_ft",
-            "reflectances", "light_loss_factor", "input_watts", "watts_evidence", "layout"}
+            "reflectances", "light_loss_factor", "input_watts", "watts_evidence", "layout", "method"}
     check_keys(data, keys - {"input_watts", "watts_evidence"}, keys, "input")
     path = text(data["photometric_path"], "photometric_path")
     evidence = text(data["photometric_evidence"], "photometric_evidence")
@@ -114,7 +122,20 @@ def calculate_photometric_room(data: object, source: bytes) -> dict[str, Any]:
     depth = number(data["depth_ft"], "depth_ft")
     ceiling = number(data["ceiling_height_ft"], "ceiling_height_ft")
     mounting = number(data["mounting_height_ft"], "mounting_height_ft")
-    if mounting <= 2.5 or mounting > ceiling + 1e-8:
+    method = mapping(data["method"], "method")
+    method_keys = {"work_plane_height_ft", "grid_spacing_ft", "grid_offset_ft", "interreflection", "evidence"}
+    check_keys(method, method_keys, method_keys | {"luminaire_axis_deg"}, "method")
+    work_plane = number(method["work_plane_height_ft"], "method.work_plane_height_ft", allow_zero=True)
+    spacing = number(method["grid_spacing_ft"], "method.grid_spacing_ft")
+    offset = number(method["grid_offset_ft"], "method.grid_offset_ft", allow_zero=True)
+    if offset >= min(width, depth):
+        raise InputError("method.grid_offset_ft must be less than the room width and depth")
+    axis = _finite(method.get("luminaire_axis_deg", 0), "method.luminaire_axis_deg")
+    interreflection = text(method["interreflection"], "method.interreflection")
+    if interreflection not in {"average_reflectance", "none"}:
+        raise InputError("method.interreflection must be average_reflectance or none")
+    method_evidence = text(method["evidence"], "method.evidence")
+    if mounting <= work_plane or mounting > ceiling + 1e-8:
         raise InputError("mounting height must exceed the work plane and not exceed the ceiling height")
     loss = number(data["light_loss_factor"], "light_loss_factor")
     if loss > 1:
@@ -147,34 +168,38 @@ def calculate_photometric_room(data: object, source: bytes) -> dict[str, Any]:
         if not positions:
             raise InputError("layout.positions_ft must not be empty")
     elif mode == "revised":
-        check_keys(layout, {"mode", "quantity", "evidence"}, {"mode", "quantity", "evidence"}, "layout")
+        check_keys(layout, {"mode", "quantity", "evidence"}, {"mode", "quantity", "columns", "evidence"}, "layout")
         quantity = layout["quantity"]
         if type(quantity) is not int or not 1 <= quantity <= 10000:
             raise InputError("layout.quantity must be an integer from 1 to 10000")
-        columns = min(quantity, max(1, math.floor(math.sqrt(quantity * width / depth) + 0.5)))
+        columns = layout.get("columns")
+        if columns is None:
+            columns = min(quantity, max(1, math.floor(math.sqrt(quantity * width / depth) + 0.5)))
+        elif type(columns) is not int or not 1 <= columns <= quantity:
+            raise InputError("layout.columns must be an integer from 1 to layout.quantity")
         rows = math.ceil(quantity / columns)
         positions = [(ox + width * (index % columns + 0.5) / columns,
                       oy + depth * (index // columns + 0.5) / rows) for index in range(quantity)]
     else:
         raise InputError("layout.mode must be model or revised")
     layout_evidence = text(layout["evidence"], "layout.evidence")
-    nx = max(1, math.floor(width - 1 + 1e-9) + 1)
-    ny = max(1, math.floor(depth - 1 + 1e-9) + 1)
+    # The tolerance keeps points that unit conversion moves just past the edge.
+    nx, ny = (max(1, math.floor((extent - 2 * offset) / spacing + 1e-9) + 1) for extent in (width, depth))
     if nx * ny * len(positions) > 5_000_000:
         raise InputError("grid and fixture count exceed the local calculation limit")
     photometry = _ies(source)
-    height = mounting - 2.5
+    height = mounting - work_plane
     direct = []
     for iy in range(ny):
-        y = oy + 0.5 + iy
+        y = oy + offset + spacing * iy
         for ix in range(nx):
-            x = ox + 0.5 + ix
+            x = ox + offset + spacing * ix
             value = 0.0
             for lx, ly in positions:
                 dx, dy = x - lx, y - ly
                 distance = math.sqrt(dx * dx + dy * dy + height * height)
                 theta = math.degrees(math.atan2(math.hypot(dx, dy), height))
-                phi = math.degrees(math.atan2(abs(dy), abs(dx)))
+                phi = math.degrees(math.atan2(dy, dx)) - axis
                 value += _intensity(photometry, theta, phi) * height / distance ** 3
             direct.append(value * loss)
     average_direct = math.fsum(direct) / len(direct)
@@ -183,7 +208,8 @@ def calculate_photometric_room(data: object, source: bytes) -> dict[str, Any]:
     surface_area = 2 * floor_area + wall_area
     weighted_rho = (rho["ceiling"] * floor_area + rho["floor"] * floor_area + rho["wall"] * wall_area) / surface_area
     flux = photometry["flux_lumens"] * len(positions)
-    indirect = weighted_rho / (1 - weighted_rho) * max(0.0, flux * loss - average_direct * floor_area) / surface_area
+    indirect = (weighted_rho / (1 - weighted_rho) * max(0.0, flux * loss - average_direct * floor_area) / surface_area
+                if interreflection == "average_reflectance" else 0.0)
     average = average_direct + indirect
     minimum = min(direct) + indirect
     uniformity = average / minimum if minimum > 0 else None
@@ -203,6 +229,8 @@ def calculate_photometric_room(data: object, source: bytes) -> dict[str, Any]:
             "layout_evidence": layout_evidence, "quantity": len(positions), "positions_ft": positions,
             "geometry": {"origin_ft": [ox, oy], "width_ft": width, "depth_ft": depth,
                          "ceiling_height_ft": ceiling, "mounting_height_ft": mounting},
+            "method": {"work_plane_height_ft": work_plane, "grid_spacing_ft": spacing, "grid_offset_ft": offset,
+                       "luminaire_axis_deg": axis, "interreflection": interreflection, "evidence": method_evidence},
             "reflectances": rho, "light_loss_factor": loss,
             "grid_points": len(direct), "floor_area_ft2": floor_area, "flux_per_luminaire_lm": photometry["flux_lumens"],
             "direct_average_fc": average_direct, "interreflected_fc": indirect,
@@ -212,8 +240,10 @@ def calculate_photometric_room(data: object, source: bytes) -> dict[str, Any]:
             "lpd_w_ft2": len(positions) * watts / floor_area if watts is not None else None,
             "missing_inputs": missing_inputs,
             "issues": issues,
-            "limitations": "Implements PCB-01 for a supplied rectangular room with one luminaire type, "
-            "a uniform mounting height and the model +X luminaire axis. Source selection, geometry, "
+            "limitations": "Point-by-point direct illuminance for a supplied rectangular room with one luminaire "
+            "type and a uniform mounting height and axis, using flux integrated from the candela table. The "
+            "average_reflectance option spreads the remaining flux evenly over the room surfaces. Confirm that the "
+            "project's stated method matches; otherwise use its own procedure. Source selection, geometry, "
             "reflectances, fixture assignment, targets, revised quantity, layout applicability and "
             "whole-building LPD require independent verification."}
 
@@ -223,7 +253,7 @@ def calculate_photometric_project(data: object, sources: dict[str, bytes]) -> di
     keys = {"rooms", "inventory_evidence", "inventory_complete", "building_lpd_limit_w_ft2",
             "building_limit_evidence"}
     check_keys(data, keys - {"inventory_complete", "building_lpd_limit_w_ft2", "building_limit_evidence"},
-               keys | {"additional_loads"}, "input")
+               keys | {"additional_loads", "method", "target_margin"}, "input")
     inventory_evidence = text(data["inventory_evidence"], "inventory_evidence")
     inventory = data.get("inventory_complete")
     if inventory is not None and type(inventory) is not bool:
@@ -236,6 +266,27 @@ def calculate_photometric_project(data: object, sources: dict[str, bytes]) -> di
                                              ("building_lpd_limit_w_ft2", limit)) if value is None]
     if limit is not None and limit_evidence is None:
         missing_inputs.append("building_limit_evidence")
+    margins: dict[str, Any] | None = None
+    if data.get("target_margin") is None:
+        missing_inputs.append("target_margin")
+    else:
+        margin = mapping(data["target_margin"], "target_margin")
+        margin_keys = {"average_fraction", "uniformity_fraction", "evidence"}
+        check_keys(margin, margin_keys, margin_keys, "target_margin")
+        margins = {key: number(margin[key], f"target_margin.{key}", allow_zero=True)
+                   for key in ("average_fraction", "uniformity_fraction")}
+        if margins["average_fraction"] >= 1:
+            raise InputError("target_margin.average_fraction must be less than 1")
+        margins["evidence"] = text(margin["evidence"], "target_margin.evidence")
+
+    def within(passes_target: bool, passes_with_margin: bool) -> bool | None:
+        """Meeting the target needs no margin; missing it is unknown until the margin is."""
+        if passes_target or passes_with_margin:
+            return True
+        return False if margins is not None else None
+
+    average_factor = 1 - (margins["average_fraction"] if margins else 0)
+    uniformity_factor = 1 + (margins["uniformity_fraction"] if margins else 0)
     rooms = []
     seen = set()
     issues = []
@@ -248,6 +299,8 @@ def calculate_photometric_project(data: object, sources: dict[str, bytes]) -> di
         path = text(calculation.get("photometric_path"), f"{label}.calculation.photometric_path")
         if path not in sources:
             raise InputError(f"{label}: photometric source {path!r} was not supplied")
+        if "method" not in calculation and data.get("method") is not None:
+            calculation = {**calculation, "method": data["method"]}
         room = calculate_photometric_room(calculation, sources[path])
         if room["room_id"] in seen:
             raise InputError(f"duplicate room_id {room['room_id']}")
@@ -264,10 +317,12 @@ def calculate_photometric_project(data: object, sources: dict[str, bytes]) -> di
                              if row.get("criteria_evidence") is not None else None)
         if criteria_evidence is None:
             missing_inputs.append(f"rooms[{room['room_id']}].criteria_evidence")
-        average_ok = (room["avg_maintained_fc"] >= 0.9 * target
+        average, uniformity = room["avg_maintained_fc"], room["uniformity"]
+        average_ok = (within(average >= target, average >= average_factor * target)
                       if target is not None and criteria_evidence is not None else None)
-        uniformity_ok = (room["uniformity"] is not None and room["uniformity"] <= 1.1 * uniformity_limit
-                         if uniformity_limit is not None and criteria_evidence is not None else None)
+        uniformity_ok = (None if uniformity_limit is None or criteria_evidence is None else
+                         False if uniformity is None else
+                         within(uniformity <= uniformity_limit, uniformity <= uniformity_factor * uniformity_limit))
         room.update({"minimum_average_fc": target, "max_uniformity": uniformity_limit,
                      "criteria_evidence": criteria_evidence, "average_within_margin": average_ok,
                      "uniformity_within_margin": uniformity_ok})
@@ -327,7 +382,7 @@ def calculate_photometric_project(data: object, sources: dict[str, bytes]) -> di
         issues.append("whole-building LPD exceeds the supplied limit")
     return {"status": "partial", "inventory_evidence": inventory_evidence,
             "inventory_complete": inventory, "building_limit_evidence": limit_evidence,
-            "missing_inputs": sorted(missing_inputs),
+            "missing_inputs": sorted(missing_inputs), "target_margin": margins,
             "room_watts": room_watts, "known_room_watts": known_room_watts, "additional_loads": additional,
             "additional_loads_accounted_for": data.get("additional_loads") is not None,
             "additional_watts": additional_watts, "known_additional_watts": known_additional_watts, "total_watts": watts,
@@ -336,7 +391,7 @@ def calculate_photometric_project(data: object, sources: dict[str, bytes]) -> di
             "building_lpd_comparison": ("inconclusive" if not complete or lpd is None or limit is None
                                         else "within_limit" if lpd <= limit else "exceeds_limit"),
             "rooms": rooms, "issues": issues,
-            "limitations": "PCB-01 arithmetic on caller-supplied rectangular rooms, single-type fixture layouts "
-            "and limits. Inventory confirmation and all inputs require independent review. This does not select "
+            "limitations": "Arithmetic on caller-supplied rectangular rooms, single-type fixture layouts, method, "
+            "margin and limits. Inventory confirmation and all inputs require independent review. This does not select "
             "minimum quantities, establish source correctness, prevent double counting of additional loads, "
             "check obstructions or approve the design."}

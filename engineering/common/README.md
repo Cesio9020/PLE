@@ -149,8 +149,46 @@ value, so supply a magnitude when the criterion governs magnitude. The report fl
 individual claims outside the criterion and missing or incomparable claims;
 even matching values remain unverified. It does not read or authenticate
 sources, verify revisions, determine authority or applicability, or resolve
-conflicts. The existing `review_structural_source_claims` tool remains
+conflicts. The older `review_structural_source_claims` tool is no longer offered to the model but remains
 available with its original schema and behavior.
+
+### Register citations
+
+With `register` and `documents` instead of claims, `review_source_claims` looks up
+every clause cited in a CSV or XLSX requirements register:
+
+```yaml
+register:
+  path: /filesystem/project/output/submission.zip
+  archive_member: register.xlsx   # only when the register is inside a ZIP
+  sheet: Register                 # needed when the workbook has several sheets
+  document_column: document
+  clause_column: clause
+  value_column: value             # optional
+documents:
+  - path: /filesystem/project/criteria.pdf
+    names: ["CRIT-1", "Design Criteria"]
+  - path: /filesystem/project/old/criteria_rev0.pdf
+    names: ["CRIT-1 Rev 0"]
+    use: not_governing
+```
+
+Headers must be in row 1. A document matches by its file name or any listed
+name; the longest match wins and ties are reported. PDF, DOCX, XLSX and text
+formats are read. Files over the 10 MB transfer limit and scanned PDFs cannot be
+searched: extract the text to a `.txt` file and list that instead.
+
+Each row is `clause_found_unverified`, `clause_not_found`, `clause_not_confirmed`,
+`clause_not_recognized`, `document_not_supplied`, `document_ambiguous`,
+`document_not_governing`, `document_unreadable` or `citation_incomplete`. Clauses that
+appear only within running text may be cross-references, and values absent from
+the text after the clause are listed. `clause_not_confirmed` means the text is
+incomplete, for example because Word generates the numbers. Subparagraphs such as
+`(a)` are not checked; for one written like `6.g`, clause 6 is looked up and the row
+is flagged with `subparagraph_not_checked`. Only `clause_not_found` and
+`document_not_governing` suggest that a citation is wrong; the other flagged rows
+need the document read before they are changed. A found clause is not evidence that it governs or supports
+the row, and the register's completeness is not assessed.
 
 For explicitly selected workbook values, `review_source_claims` additionally
 accepts `workbook_claims` entries:
@@ -192,7 +230,10 @@ relative_checks:
 
 The change is `abs(fine - coarse) / abs(reference)`. Missing or multiple
 claims, unresolved workbook cells, differing unit labels and a zero
-reference are inconclusive. The selected values, case equivalence, mesh
+reference are inconclusive. Exactly identical values are also inconclusive,
+because a copied or placeholder value looks the same as a converged one; some
+quantities genuinely do not vary with the mesh, so confirm that each value comes
+from its own analysis run. The selected values, case equivalence, mesh
 ordering, criterion and units require independent review; this is not proof of
 overall mesh convergence or design adequacy.
 
@@ -528,6 +569,20 @@ specification. For example:
           - [case-1, wall-A, 0.5]
         evidence: source for the required combinations and result columns
 ```
+
+When every combination of the key values is required, replace `required_rows`
+with `required_combinations`, listing the values for each key column:
+
+```yaml
+        required_combinations:
+          case: [case-1, case-2]
+          wall: [wall-A, wall-B]
+          fraction: [0.25, 0.5]
+```
+
+This example requires eight rows. Supply exactly one of the two forms, and take
+the values from the governing documents rather than from the workbook under
+review. If only some combinations apply, list them in `required_rows`.
 
 Each specified sheet must have an explicit or template-derived header
 contract. The tool checks up to 5,000 required keys and 5,000 data rows:

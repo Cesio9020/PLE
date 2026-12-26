@@ -25,17 +25,23 @@ def photometry(horizontal=(0,), intensities=None):
 
 
 def room():
-    return {"photometric_path": "test.ies", "photometric_evidence": "test", "basis_evidence": "PCB-01",
+    return {"photometric_path": "test.ies", "photometric_evidence": "test", "basis_evidence": "test",
             "room_id": "R1", "room_evidence": "test", "origin_ft": [0, 0], "width_ft": 1,
             "depth_ft": 1, "ceiling_height_ft": 12.5, "mounting_height_ft": 12.5,
             "reflectances": {"ceiling": 0, "wall": 0, "floor": 0, "evidence": "test"},
             "light_loss_factor": 1, "input_watts": 20, "watts_evidence": "test",
+            "method": {"work_plane_height_ft": 2.5, "grid_spacing_ft": 1, "grid_offset_ft": 0.5,
+                       "interreflection": "average_reflectance", "evidence": "test"},
             "layout": {"mode": "model", "positions_ft": [[0.5, 0.5]], "evidence": "test"}}
+
+
+MARGIN = {"target_margin": {"average_fraction": 0.1, "uniformity_fraction": 0.1, "evidence": "test"}}
 
 
 def faults():
     rating = [2, 5, 10]
-    return {"basis_evidence": "SCB-01",
+    return {"basis_evidence": "test",
+            "motor_contribution": {"fla_multiplier": 4, "voltages_v": [480], "evidence": "test"},
             "source": {"voltage_v": 480, "fault_mva": 1, "x_r": 0, "evidence": "test"},
             "buses": [
                 {"id": "A", "upstream": None, "voltage_v": 480, "motor_fla_a": 10, "elements": [],
@@ -132,6 +138,84 @@ class SpecificationCalculationTests(unittest.TestCase):
         self.assertEqual(report["buses"][0]["missing_motor_buses"], ["B"])
         self.assertIsNone(report["buses"][0]["available_fault_ka"])
 
+    def test_motor_rule_and_prefault_voltage_come_from_the_input(self):
+        data = faults()
+        data["buses"][2]["motor_fla_a"] = 50
+        baseline = calculate_short_circuit(data)
+        self.assertEqual(baseline["buses"][2]["motor_contribution_ka"], 0)
+        self.assertTrue(any(issue.startswith("C: motor load at 208 V is neglected") for issue in baseline["issues"]))
+        data["motor_contribution"].update(fla_multiplier=6, voltages_v=[208, 480])
+        data["prefault_voltage_pu"] = 1.05
+        report = calculate_short_circuit(data)
+        self.assertEqual([round(row["motor_contribution_ka"], 9) for row in report["buses"]], [0.18, 0.12, 0.3])
+        for before, after in zip(baseline["buses"], report["buses"]):
+            self.assertAlmostEqual(after["utility_fault_ka"], 1.05 * before["utility_fault_ka"])
+
+    def test_missing_motor_rule_withholds_only_totals_with_motor_load(self):
+        data = faults()
+        del data["motor_contribution"]
+        report = calculate_short_circuit(data)
+        self.assertEqual(report["missing_inputs"], [{"bus": "all", "field": "motor_contribution"}])
+        self.assertEqual([row["available_fault_ka"] is None for row in report["buses"]], [True, True, False])
+        self.assertEqual(report["buses"][0]["rating_status"], "not_evaluated")
+        self.assertGreater(report["buses"][0]["utility_fault_ka"], 0)
+
+    def test_photometric_method_comes_from_the_input(self):
+        data = room()
+        data.update(width_ft=4, depth_ft=2)
+        data["layout"]["positions_ft"] = [[2, 1]]
+        data["reflectances"].update(ceiling=0.5, wall=0.5, floor=0.5)
+        data["method"].update(work_plane_height_ft=0, grid_spacing_ft=2, grid_offset_ft=1, interreflection="none")
+        result = calculate_photometric_room(data, photometry())
+        self.assertEqual(result["grid_points"], 2)
+        self.assertEqual(result["interreflected_fc"], 0)
+        self.assertAlmostEqual(result["avg_maintained_fc"], 100 * 12.5 / (1 + 12.5 ** 2) ** 1.5)
+        del data["method"]
+        with self.assertRaisesRegex(InputError, "method"):
+            calculate_photometric_room(data, photometry())
+        project = {**MARGIN, "method": room()["method"], "rooms": [{"calculation": data}], "inventory_evidence": "test"}
+        report = calculate_photometric_project(project, {"test.ies": photometry()})
+        self.assertEqual(report["rooms"][0]["grid_points"], 8)
+
+    def test_luminaire_axis_rotates_the_distribution(self):
+        data = room()
+        data.update(width_ft=20)
+        data["layout"]["positions_ft"] = [[0, 0.5]]
+        source = photometry((0, 90), [100, 200])
+        along = calculate_photometric_room(data, source)["direct_average_fc"]
+        data["method"]["luminaire_axis_deg"] = 90
+        self.assertAlmostEqual(calculate_photometric_room(data, source)["direct_average_fc"], 2 * along)
+
+    def test_unknown_target_margin_is_inconclusive_only_when_the_target_is_missed(self):
+        def average_ok(target, **margin):
+            project = {"rooms": [{"calculation": room(), "minimum_average_fc": target, "max_uniformity": 1,
+                                  "criteria_evidence": "test"}], "inventory_evidence": "test", **margin}
+            report = calculate_photometric_project(project, {"test.ies": photometry()})
+            self.assertEqual("target_margin" in report["missing_inputs"], not margin)
+            return report["rooms"][0]["average_within_margin"]
+
+        zero = {"target_margin": {"average_fraction": 0, "uniformity_fraction": 0, "evidence": "test"}}
+        self.assertTrue(average_ok(0.9))
+        self.assertIsNone(average_ok(1.05))
+        self.assertTrue(average_ok(1.05, **MARGIN))
+        self.assertFalse(average_ok(1.05, **zero))
+
+    def test_reads_other_lm63_versions_angles_and_symmetry(self):
+        def file(version, vertical, planes, second_factor=1):
+            values = [1, 2000, 1, len(vertical), len(planes), 1, 2, 1, 1, 0, 1, second_factor, 20]
+            values += list(vertical) + list(planes)
+            values += [value for intensity in planes.values() for value in [intensity] * len(vertical)]
+            return (version + "\nTILT=NONE\n" + " ".join(map(str, values))).encode()
+
+        bilateral = _ies(file("IESNA:LM-63-1995", range(0, 91, 10), {0: 100, 90: 200, 180: 300}))
+        self.assertAlmostEqual(_intensity(bilateral, 25, 180), 300)
+        self.assertAlmostEqual(_intensity(bilateral, 25, -45), 150)
+        full = _ies(file("IES:LM-63-2019", (0, 45, 90, 180), {0: 100, 180: 300, 360: 100}, 1.00001))
+        self.assertAlmostEqual(_intensity(full, 60, 270), 200)
+        self.assertAlmostEqual(full["flux_lumens"], 4 * math.pi * 200)
+        with self.assertRaisesRegex(InputError, "LM-63"):
+            _ies(file("IESNA91", range(0, 91, 10), {0: 100}))
+
     def test_zonal_flux_direct_and_bilinear_interpolation(self):
         data = _ies(photometry((0, 90), [100, 200]))
         self.assertAlmostEqual(data["flux_lumens"], 2 * math.pi * 150)
@@ -170,14 +254,14 @@ class SpecificationCalculationTests(unittest.TestCase):
                               "criteria_evidence": "test"}], "inventory_evidence": "test",
                    "inventory_complete": False, "building_lpd_limit_w_ft2": 1,
                    "building_limit_evidence": "test"}
-        report = calculate_photometric_project(project, {"test.ies": photometry()})
+        report = calculate_photometric_project({**MARGIN, **project}, {"test.ies": photometry()})
         self.assertTrue(report["rooms"][0]["average_within_margin"])
         self.assertEqual(report["building_lpd_comparison"], "inconclusive")
         project["inventory_complete"] = True
-        self.assertEqual(calculate_photometric_project(project, {"test.ies": photometry()})
+        self.assertEqual(calculate_photometric_project({**MARGIN, **project}, {"test.ies": photometry()})
                          ["building_lpd_comparison"], "inconclusive")
         project["additional_loads"] = []
-        self.assertEqual(calculate_photometric_project(project, {"test.ies": photometry()})
+        self.assertEqual(calculate_photometric_project({**MARGIN, **project}, {"test.ies": photometry()})
                          ["building_lpd_comparison"], "exceeds_limit")
 
     def test_project_additional_connected_loads(self):
@@ -186,13 +270,13 @@ class SpecificationCalculationTests(unittest.TestCase):
                    "inventory_complete": True, "building_lpd_limit_w_ft2": 25,
                    "building_limit_evidence": "test",
                    "additional_loads": [{"id": "exit signs", "quantity": 3, "input_watts": 2, "evidence": "test"}]}
-        result = calculate_photometric_project(project, {"test.ies": photometry()})
+        result = calculate_photometric_project({**MARGIN, **project}, {"test.ies": photometry()})
         self.assertEqual(result["room_watts"], 20)
         self.assertEqual(result["additional_watts"], 6)
         self.assertEqual(result["building_lpd_comparison"], "exceeds_limit")
         project["additional_loads"].append(project["additional_loads"][0])
         with self.assertRaisesRegex(InputError, "duplicate additional load"):
-            calculate_photometric_project(project, {"test.ies": photometry()})
+            calculate_photometric_project({**MARGIN, **project}, {"test.ies": photometry()})
 
     def test_missing_power_and_targets_preserve_illumination_without_lpd_pass(self):
         data = room()
@@ -209,7 +293,7 @@ class SpecificationCalculationTests(unittest.TestCase):
             "building_lpd_limit_w_ft2": 25, "building_limit_evidence": "test",
             "additional_loads": [{"id": "exit", "quantity": 1, "input_watts": None, "evidence": "test"}],
         }
-        report = calculate_photometric_project(project, {"test.ies": photometry()})
+        report = calculate_photometric_project({**MARGIN, **project}, {"test.ies": photometry()})
         self.assertAlmostEqual(report["rooms"][0]["avg_maintained_fc"], 1)
         self.assertIsNone(report["rooms"][0]["average_within_margin"])
         self.assertTrue(report["rooms"][0]["uniformity_within_margin"])
@@ -221,12 +305,12 @@ class SpecificationCalculationTests(unittest.TestCase):
         data["input_watts"] = 20
         project["rooms"][0]["minimum_average_fc"] = 1
         project["additional_loads"][0]["input_watts"] = 2
-        report = calculate_photometric_project(project, {"test.ies": photometry()})
+        report = calculate_photometric_project({**MARGIN, **project}, {"test.ies": photometry()})
         self.assertEqual(report["missing_inputs"], [])
         self.assertEqual(report["building_lpd_w_ft2"], 22)
         self.assertEqual(report["building_lpd_comparison"], "within_limit")
         project["additional_loads"] = None
-        report = calculate_photometric_project(project, {"test.ies": photometry()})
+        report = calculate_photometric_project({**MARGIN, **project}, {"test.ies": photometry()})
         self.assertIsNone(report["additional_watts"])
         self.assertIsNone(report["building_lpd_w_ft2"])
         self.assertIn("additional_loads", report["missing_inputs"])
@@ -250,12 +334,12 @@ class SpecificationCalculationTests(unittest.TestCase):
             "inventory_evidence": "test", "inventory_complete": True,
             "building_lpd_limit_w_ft2": 25, "building_limit_evidence": "test", "additional_loads": [],
         }
-        report = calculate_photometric_project(project, {"test.ies": photometry()})
+        report = calculate_photometric_project({**MARGIN, **project}, {"test.ies": photometry()})
         self.assertEqual(report["building_lpd_w_ft2"], 20)
         self.assertEqual(report["building_lpd_comparison"], "inconclusive")
         self.assertIn("rooms[R1].calculation.watts_evidence", report["missing_inputs"])
         data["watts_evidence"] = "test"
-        self.assertEqual(calculate_photometric_project(project, {"test.ies": photometry()})
+        self.assertEqual(calculate_photometric_project({**MARGIN, **project}, {"test.ies": photometry()})
                          ["building_lpd_comparison"], "within_limit")
         data["watts_evidence"] = ""
         with self.assertRaises(InputError):
@@ -267,7 +351,7 @@ class SpecificationCalculationTests(unittest.TestCase):
             "inventory_evidence": "test", "inventory_complete": True,
             "building_lpd_limit_w_ft2": 25, "building_limit_evidence": None, "additional_loads": [],
         }
-        report = calculate_photometric_project(project, {"test.ies": photometry()})
+        report = calculate_photometric_project({**MARGIN, **project}, {"test.ies": photometry()})
         self.assertEqual(report["missing_inputs"], ["building_limit_evidence", "rooms[R1].criteria_evidence"])
         self.assertAlmostEqual(report["rooms"][0]["avg_maintained_fc"], 1)
         self.assertIsNone(report["rooms"][0]["average_within_margin"])
@@ -275,19 +359,19 @@ class SpecificationCalculationTests(unittest.TestCase):
         self.assertEqual(report["building_lpd_w_ft2"], 20)
         self.assertEqual(report["building_lpd_comparison"], "inconclusive")
         project["building_limit_evidence"] = "test"
-        report = calculate_photometric_project(project, {"test.ies": photometry()})
+        report = calculate_photometric_project({**MARGIN, **project}, {"test.ies": photometry()})
         self.assertEqual(report["building_lpd_comparison"], "within_limit")
         self.assertIsNone(report["rooms"][0]["average_within_margin"])
         project["rooms"][0]["criteria_evidence"] = "test"
-        self.assertTrue(calculate_photometric_project(project, {"test.ies": photometry()})
+        self.assertTrue(calculate_photometric_project({**MARGIN, **project}, {"test.ies": photometry()})
                         ["rooms"][0]["average_within_margin"])
         project["rooms"][0]["criteria_evidence"] = ""
         with self.assertRaises(InputError):
-            calculate_photometric_project(project, {"test.ies": photometry()})
+            calculate_photometric_project({**MARGIN, **project}, {"test.ies": photometry()})
         project["rooms"][0]["criteria_evidence"] = None
         project["building_limit_evidence"] = ""
         with self.assertRaises(InputError):
-            calculate_photometric_project(project, {"test.ies": photometry()})
+            calculate_photometric_project({**MARGIN, **project}, {"test.ies": photometry()})
 
     def test_changed_watts_require_photometry_reconciliation(self):
         data = room()
@@ -300,7 +384,7 @@ class SpecificationCalculationTests(unittest.TestCase):
                               "criteria_evidence": "test"}], "inventory_evidence": "test",
                    "inventory_complete": True, "building_lpd_limit_w_ft2": 25,
                    "building_limit_evidence": "test", "additional_loads": []}
-        report = calculate_photometric_project(project, {"test.ies": photometry()})
+        report = calculate_photometric_project({**MARGIN, **project}, {"test.ies": photometry()})
         self.assertEqual(report["building_lpd_w_ft2"], 19)
         self.assertEqual(report["building_lpd_comparison"], "inconclusive")
 

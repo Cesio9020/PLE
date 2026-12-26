@@ -119,12 +119,23 @@ missing or invalid, the agent has up to two chances to correct it; unresolved
 checks and time-limit summaries are marked unverified. These bounded checks
 also check that explicitly named non-Word output paths introduced with
 `named`, `called`, or `as` contain a nonempty regular file at that exact
-location; they do not validate its format or contents.
+location. Named `.xlsx`, `.dxf`, `.pdf`, `.json` and `.ifc` files are then opened
+with the same parsers as ZIP members, described below. A filename without a path is
+reported only when no copy found in the task folders opens.
 The checks also recognize certain directly requested, quoted `output/*.zip` paths and
 check the exact path for a nonempty readable ZIP with valid member CRCs.
 Archives over 10,000 entries or 512 MiB uncompressed are unverified, as are
-checks that time out. ZIP completion checks do not verify required members,
-their formats, or their contents. All these checks remain structural, not
+checks that time out. ZIP completion checks also open `.xlsx`, `.dxf`, `.pdf`
+and `.json` members with real parsers, and report unreadable files, empty files
+(including `.csv`) and workbook cells holding errors such as `#REF!`; `#N/A` is
+allowed. IFC4 members up to 5 MB get EXPRESS validation; larger models and other
+IFC versions are logged as not checked. This format check is logged and skipped when the ZIP cannot be
+transferred (10 MB limit), a parser fails unexpectedly, or little time remains.
+Where the project has a `templates/` folder, members are also compared with the
+matching `name`, `name_template` or `name.schema.json` file. Missing sheets,
+row-1 columns or top-level JSON fields are reported; extras are allowed, and
+ambiguous matches are skipped. These checks do not verify required members or
+content; use `review_submission_package` for an explicit contract. All these checks remain structural, not
 engineering verification. Filename-only checks do not
 confirm the required location. These checks do not cover every way a task can
 specify a deliverable.

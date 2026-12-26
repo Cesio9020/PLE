@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import posixpath
 from typing import Any, Callable
@@ -9,6 +10,7 @@ from typing import Any, Callable
 import yaml
 from engineering.common.validation import InputError
 from harness_tools.definition import tool
+from taskbridge import TaskError
 
 TOOLS = [
     tool(
@@ -43,7 +45,8 @@ TOOLS = [
     tool(
         "review_submission_package",
         "Review an explicitly supplied ZIP contract for required files, readable formats, workbook headers "
-        "or key-value sheets, selected workbook row coverage and literal numeric comparisons, "
+        "or key-value sheets, selected workbook row coverage (listed rows, or every combination of supplied "
+        "key values) and literal numeric comparisons, "
         "and required top-level JSON field types; "
         "optionally use supplied CSV schemas "
         "and XLSX templates. "
@@ -58,7 +61,8 @@ TOOLS = [
         "with each other and optional explicit "
         "source-backed requirements, relative-change limits, selected component sums, or explicit products across any discipline. Reports discrepancies, missing values "
         "and incomparable units; does not interpret documents, calculate formulas, verify revisions, convert units, or choose "
-        "an authoritative source. "
+        "an authoritative source. Alternatively, supply register and documents to look up every clause cited in a CSV or "
+        "XLSX requirements register and flag citations that are absent from the cited document. "
         "See engineering/common/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to source-claim YAML."},
@@ -121,6 +125,34 @@ TOOLS = [
         output_path={"type": "string", "description": "Path for partial JSON report."},
     ),
 ]
+
+async def review_register_citations(self: Any, data: Any, args: dict[str, Any], clip: Callable[..., str]) -> str:
+    from engineering.common.register_review import needs_review, register_review_paths, review_register
+
+    register_path, document_paths = register_review_paths(data)
+    if posixpath.normpath(self.path(args["output_path"])) in {
+        posixpath.normpath(self.path(path)) for path in [args["input_path"], register_path, *document_paths]
+    }:
+      raise InputError("output_path must differ from the input, register and document paths")
+    sources: dict[str, bytes | None] = {register_path: await self.session.read_file(self.path(register_path))}
+    for path in document_paths:
+      try:
+        sources[path] = await self.session.read_file(self.path(path))
+      except TaskError:
+        # Reported per document so one large or missing file does not stop the rest.
+        sources[path] = None
+    report = await asyncio.to_thread(review_register, data, sources)
+    contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+    size = await self.session.write_file(args["output_path"], contents)
+    flagged = [row for row in report["rows"] if needs_review(row)]
+    return clip(
+        f"Wrote {size} bytes to {args['output_path']}\n"
+        f"Checker status: partial; {report['needs_review']} of {report['row_count']} register rows need review; "
+        "found clauses are not verified as governing or correct.\n"
+        + json.dumps({"status_counts": report["status_counts"], "documents": report["documents"],
+                      "rows_needing_review": flagged}, indent=2)
+    )
+
 
 async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..., str]) -> str:
     if name == "review_numeric_records":
@@ -311,6 +343,8 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
 
       raw = await self.session.read_file(args["input_path"])
       data = yaml.safe_load(raw.decode("utf-8"))
+      if isinstance(data, dict) and "register" in data:
+        return await review_register_citations(self, data, args, clip)
       paths = workbook_claim_paths(data)
       output = posixpath.normpath(self.path(args["output_path"]))
       if output in {posixpath.normpath(self.path(path)) for path in [args["input_path"], *paths]}:

@@ -54,9 +54,10 @@ def flagged_draft(section="SECTION 26 20 00"):
 
 
 def step_input():
-    return {"basis_evidence": "GSB-01", "generator_evidence": "data sheet", "limits_evidence": "standard",
+    return {"basis_evidence": "test", "generator_evidence": "data sheet", "limits_evidence": "standard",
             "alternator_kva": 100, "xd2": 0.1, "rated_power_factor": 0.8, "standby_kw": 80,
-            "max_dip_pct": 5, "max_recovery_s": 1,
+            "max_dip_pct": 5, "max_recovery_s": 1, "emergency_in_first_step": True,
+            "recovery_model": {"base_s": 0.6, "seconds_per_pct_dip": 0.08, "evidence": "test"},
             "loads": [{"tag": "E", "starting_kva": 20, "running_kva": 10, "emergency": True,
                        "evidence": "schedule"},
                       {"tag": "M", "starting_kva": 40, "running_kva": 20, "emergency": False,
@@ -258,6 +259,23 @@ class SpecificationToolsTests(unittest.TestCase):
         duplicate["steps"] = [["E"], ["M", "E"]]
         with self.assertRaisesRegex(InputError, "more than once"):
             check_generator_steps(duplicate)
+
+    def test_generator_recovery_model_and_first_step_rule_are_inputs(self):
+        data = step_input()
+        data["recovery_model"].update(base_s=0.2, seconds_per_pct_dip=0.01)
+        self.assertAlmostEqual(check_generator_steps(data)["steps"][1]["recovery_s"], 0.2 + 0.01 * 400 / 105)
+        data["steps"] = [["M"], ["E"]]
+        self.assertEqual(check_generator_steps(data)["issues"], ["emergency load tags not in first step: E"])
+        data["emergency_in_first_step"] = False
+        report = check_generator_steps(data)
+        self.assertEqual(report["issues"], [])
+        self.assertEqual(report["emergency_loads_after_first_step"], ["E"])
+        del data["recovery_model"]
+        report = check_generator_steps(data)
+        self.assertEqual(report["missing_inputs"], ["recovery_model"])
+        self.assertIsNone(report["steps"][0]["recovery_s"])
+        self.assertIsNone(report["steps"][0]["recovery_within_limit"])
+        self.assertTrue(report["steps"][0]["dip_within_limit"])
 
     def test_generator_caller_supplied_transfer_order(self):
         data = step_input()

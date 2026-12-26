@@ -55,8 +55,8 @@ def example():
         "shoring_catalogue_path": csv_bytes([{"post_type": "SP", "max_extension_ft": 16, "rated_capacity_lb": 6000}]),
         "shoring_grid_path": csv_bytes([{"spacing_ft": 3.5}, {"spacing_ft": 4.0}]),
         "scaffold_catalogue_path": csv_bytes([{"system": "SF", "base_width_ft": 3, "bay_length_ft": 7, "frame_height_ft": 6.5}]),
-        "scaffold_components_path": csv_bytes([{"component": "PL-95", "width_in": 9.5, "ultimate_capacity_lb": 1500},
-                                                {"component": "XB-1", "width_in": "", "ultimate_capacity_lb": 4000}]),
+        "scaffold_components_path": csv_bytes([{"component": "PLANK", "width_in": 9.5, "ultimate_capacity_lb": 1500},
+                                                {"component": "BRACE", "width_in": "", "ultimate_capacity_lb": 4000}]),
         "scaffold_duty_path": csv_bytes([{"duty_class": "light", "maximum_intended_load_lb_per_bay": 750},
                                          {"duty_class": "medium", "maximum_intended_load_lb_per_bay": 1000},
                                          {"duty_class": "heavy", "maximum_intended_load_lb_per_bay": 1750}]),
@@ -69,6 +69,9 @@ def example():
         "temporary_works_path": json.dumps({"zone_lifts": {"L2-A": candidate}}).encode(),
     }
     config = {"evidence": "synthetic only", "occupation_inventory_complete": True,
+              "component_selection": {"plank": "PLANK", "brace": "BRACE", "evidence": "test"},
+              "duty_selection": {"crane_bucket": "heavy", "occupied_below": "medium", "other": "light",
+                                 "evidence": "test"},
               **{key: key for key in SOURCE_KEYS}}
     return config, sources, candidate
 
@@ -127,6 +130,18 @@ class FrameTemporaryTests(unittest.TestCase):
         self.assertEqual(item["scaffold"]["tie_layout_comparison"], "pass")
         self.assertEqual(item["crane"]["capacity_comparison"], "pass")
         self.assertEqual(item["crane"]["option3_distance_comparison"], "pass")
+
+    def test_components_and_duty_classes_come_from_the_input(self):
+        config, sources, _ = example()
+        config["duty_selection"]["occupied_below"] = "heavy"
+        scaffold = check_frame_temporary(config, sources)["zone_lifts"][0]["scaffold"]
+        self.assertEqual(scaffold["duty_class"], "heavy")
+        self.assertEqual(scaffold["maximum_intended_load_lb"], 1750)
+        for name, key in (("component_selection", "brace"), ("duty_selection", "other")):
+            config, sources, _ = example()
+            config[name][key] = "unlisted"
+            with self.subTest(name=name), self.assertRaisesRegex(InputError, name):
+                check_frame_temporary(config, sources)
 
     def test_detects_unsafe_numbers_and_improper_crane_declaration(self):
         config, sources, candidate = example()

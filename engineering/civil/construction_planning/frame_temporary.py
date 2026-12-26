@@ -19,6 +19,11 @@ SOURCE_KEYS = {
 }
 
 
+CONFIG_KEYS = SOURCE_KEYS | {
+    "evidence", "occupation_inventory_complete", "component_selection", "duty_selection",
+}
+
+
 def _named_csv(sources: dict[str, bytes], key: str, fields: set[str], ident: str) -> dict[str, dict[str, str]]:
     return _unique(_csv(sources[key], fields, key), ident, key)
 
@@ -37,8 +42,15 @@ def _yes_no(value: object, label: str) -> bool:
 def check_frame_temporary(config: object, sources: dict[str, bytes]) -> dict[str, Any]:
     """Compare listed candidates to supplied project values; never approve construction."""
     config = mapping(config, "input")
-    keys = SOURCE_KEYS | {"evidence", "occupation_inventory_complete"}
-    check_keys(config, keys, keys, "input")
+    check_keys(config, CONFIG_KEYS, CONFIG_KEYS, "input")
+
+    def selection(name: str, fields: set[str]) -> dict[str, str]:
+        chosen = mapping(config[name], name)
+        check_keys(chosen, fields | {"evidence"}, fields | {"evidence"}, name)
+        return {key: text(chosen[key], f"{name}.{key}") for key in sorted(fields | {"evidence"})}
+
+    component = selection("component_selection", {"plank", "brace"})
+    duty_class = selection("duty_selection", {"crane_bucket", "occupied_below", "other"})
     evidence = text(config["evidence"], "evidence")
     complete = config["occupation_inventory_complete"]
     if not isinstance(complete, bool):
@@ -81,15 +93,18 @@ def check_frame_temporary(config: object, sources: dict[str, bytes]) -> dict[str
         "tie_horizontal_interval_max_ft", "allowable_bearing_psf", "fall_protection_height_ft",
         "guardrail_min_height_in", "guardrail_max_height_in", "table_a_min_approach_ft",
     }
-    if not required_params <= params.keys() or not {"PL-95", "XB-1"} <= components.keys():
-        raise InputError("required project parameters or PL-95/XB-1 catalogue entries are missing")
+    if not required_params <= params.keys():
+        raise InputError(f"parameter schedule is missing: {', '.join(sorted(required_params - params.keys()))}")
+    plank, brace_type = component["plank"], component["brace"]
+    if not {plank, brace_type} <= components.keys():
+        raise InputError("component_selection must name components in the scaffold component catalogue")
     p = {key: _num(params[key]["value"], f"parameter.{key}", positive=True) for key in required_params}
     if p["notional_lateral_fraction"] > 1:
         raise InputError("notional_lateral_fraction must not exceed 1")
     if p["guardrail_min_height_in"] > p["guardrail_max_height_in"]:
         raise InputError("guardrail minimum height exceeds maximum height")
-    if not {"light", "medium", "heavy"} <= duties.keys():
-        raise InputError("scaffold duty schedule must include light, medium and heavy")
+    if not {duty_class[key] for key in ("crane_bucket", "occupied_below", "other")} <= duties.keys():
+        raise InputError("duty_selection must name classes in the scaffold duty schedule")
     if not spacings or not zones:
         raise InputError("zone and shore-grid schedules must not be empty")
     try:
@@ -167,7 +182,7 @@ def check_frame_temporary(config: object, sources: dict[str, bytes]) -> dict[str
         bays = _num(brace.get("braced_bays"), f"{ident}.braced_bays", integer=True)
         declared_capacity = _num(brace.get("capacity_lb"), f"{ident}.bracing.capacity_lb")
         if lateral_system == "temporary_bracing":
-            capacity = bays * _num(components["XB-1"]["ultimate_capacity_lb"], "XB-1.capacity", positive=True)
+            capacity = bays * _num(components[brace_type]["ultimate_capacity_lb"], f"{brace_type}.capacity", positive=True)
             brace_report = {"demand_lb": lateral if occupied_known else None, "capacity_lb": capacity,
                             "declared_capacity_comparison": _compare(math.isclose(capacity, declared_capacity, rel_tol=0, abs_tol=1e-6)),
                             "capacity_comparison": _compare(capacity >= lateral) if occupied_known else "inconclusive"}
@@ -190,11 +205,11 @@ def check_frame_temporary(config: object, sources: dict[str, bytes]) -> dict[str
         height = _num(row["scaffold_height_ft"], f"{ident}.scaffold_height_ft", positive=True)
         bay_count = _num(scaffold.get("bays"), f"{ident}.scaffold.bays", integer=True, positive=True)
         plank_count = _num(scaffold.get("planks_per_bay"), f"{ident}.planks_per_bay", integer=True, positive=True)
-        plank_width = _num(components["PL-95"]["width_in"], "PL-95.width_in", positive=True)
-        plank_capacity = _num(components["PL-95"]["ultimate_capacity_lb"], "PL-95.capacity", positive=True)
+        plank_width = _num(components[plank]["width_in"], f"{plank}.width_in", positive=True)
+        plank_capacity = _num(components[plank]["ultimate_capacity_lb"], f"{plank}.capacity", positive=True)
         platform_width = plank_count * plank_width
         platform_capacity = plank_count * plank_capacity
-        duty = "heavy" if placement == "crane_bucket" else "medium" if occupied else "light"
+        duty = duty_class["crane_bucket" if placement == "crane_bucket" else "occupied_below" if occupied else "other"]
         intended = _num(duties[duty]["maximum_intended_load_lb_per_bay"], f"{duty}.maximum_intended_load_lb_per_bay", positive=True)
         declared_width = _num(scaffold.get("platform_width_in"), f"{ident}.platform_width_in", positive=True)
         declared_platform_capacity = _num(scaffold.get("platform_capacity_lb"), f"{ident}.platform_capacity_lb", positive=True)
@@ -289,6 +304,7 @@ def check_frame_temporary(config: object, sources: dict[str, bytes]) -> dict[str
     return {
         "status": "partial", "evidence": evidence, "occupation_inventory_complete": complete,
         "sources": {key: {"path": config[key], "sha256": hashlib.sha256(sources[key]).hexdigest()} for key in sorted(SOURCE_KEYS)},
+        "component_selection": component, "duty_selection": duty_class,
         "zone_lifts": reports, "unexpected_temporary_works_zone_lifts": unexpected,
         "missing_inputs": missing_inputs,
         "limitations": (

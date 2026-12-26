@@ -297,8 +297,14 @@ def review_source_claims(data: object, workbook_sources: dict[str, bytes] | None
                         check["reason"] = "Reference is zero or relative change is not finite."
                     else:
                         check["relative_change"] = change
-                        check["comparison"] = ("within_supplied_limit_unverified" if change <= limit
-                                               else "exceeds_supplied_limit")
+                        if first["value"] == second["value"]:
+                            check["reason"] = (
+                                "Values are identical; confirm each comes from its own analysis run "
+                                "rather than a copied or placeholder value."
+                            )
+                        else:
+                            check["comparison"] = ("within_supplied_limit_unverified" if change <= limit
+                                                   else "exceeds_supplied_limit")
             checks.append(check)
         result["relative_checks"] = checks
         result["limitations"] += (

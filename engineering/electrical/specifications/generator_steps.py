@@ -11,9 +11,9 @@ def check_generator_steps(data: object) -> dict:
     data = mapping(data, "input")
     fields = {"basis_evidence", "generator_evidence", "limits_evidence", "alternator_kva",
               "xd2", "rated_power_factor", "standby_kw", "max_dip_pct",
-              "max_recovery_s", "loads", "steps"}
+              "max_recovery_s", "recovery_model", "emergency_in_first_step", "loads", "steps"}
     optional = {"alternator_kva", "xd2", "rated_power_factor", "standby_kw", "max_dip_pct", "max_recovery_s",
-                "generator_evidence", "limits_evidence"}
+                "generator_evidence", "limits_evidence", "recovery_model", "emergency_in_first_step"}
     check_keys(data, fields - optional, fields | {"step_order_constraints"}, "input")
     missing_inputs = sorted(field for field in optional if data.get(field) is None)
     basis = text(data["basis_evidence"], "basis_evidence")
@@ -29,6 +29,20 @@ def check_generator_steps(data: object) -> dict:
     standby_kw = number(data["standby_kw"], "standby_kw") if data.get("standby_kw") is not None else None
     dip_limit = number(data["max_dip_pct"], "max_dip_pct") if data.get("max_dip_pct") is not None else None
     recovery_limit = number(data["max_recovery_s"], "max_recovery_s") if data.get("max_recovery_s") is not None else None
+    recovery_model = None
+    if data.get("recovery_model") is not None:
+        model = mapping(data["recovery_model"], "recovery_model")
+        model_keys = {"base_s", "seconds_per_pct_dip", "evidence"}
+        check_keys(model, model_keys, model_keys, "recovery_model")
+        recovery_model = {
+            "base_s": number(model["base_s"], "recovery_model.base_s", allow_zero=True),
+            "seconds_per_pct_dip": number(model["seconds_per_pct_dip"], "recovery_model.seconds_per_pct_dip",
+                                          allow_zero=True),
+            "evidence": text(model["evidence"], "recovery_model.evidence"),
+        }
+    emergency_first = data.get("emergency_in_first_step")
+    if emergency_first is not None and type(emergency_first) is not bool:
+        raise InputError("emergency_in_first_step must be boolean or null")
     loads = {}
     for index, raw in enumerate(sequence(data["loads"], "loads")):
         label = f"loads[{index}]"
@@ -89,7 +103,10 @@ def check_generator_steps(data: object) -> dict:
             next_running = math.fsum((running, step_running)) if running is not None and step_running is not None else None
         except OverflowError as exc:
             raise InputError("step calculation exceeds the supported numeric range") from exc
-        recovery = 0.6 + 0.08 * dip if dip is not None else None
+        recovery = (recovery_model["base_s"] + recovery_model["seconds_per_pct_dip"] * dip
+                    if dip is not None and recovery_model is not None else None)
+        if recovery is not None and not math.isfinite(recovery):
+            raise InputError("step calculation exceeds the supported numeric range")
         results.append({"step": index + 1, "loads": tags, "step_kva_start": start,
                         "known_step_kva_start": known_start,
                         "prior_running_kva": running, "known_prior_running_kva": known_running, "voltage_dip_pct": dip,
@@ -110,7 +127,7 @@ def check_generator_steps(data: object) -> dict:
     issues = []
     if missing:
         issues.append("load tags omitted from sequence: " + ", ".join(missing))
-    if emergency_missing_first:
+    if emergency_missing_first and emergency_first:
         issues.append("emergency load tags not in first step: " + ", ".join(emergency_missing_first))
     if running_kw is not None and standby_kw is not None and generator_evidence is not None and running_kw > standby_kw:
         issues.append("total sequenced running kW exceeds standby rating")
@@ -153,9 +170,12 @@ def check_generator_steps(data: object) -> dict:
             "inconclusive_missing_inputs" if missing_inputs else "supplied_sequence_within_limits"),
             "missing_inputs": sorted(missing_inputs),
             "basis_evidence": basis, "generator_evidence": generator_evidence, "limits_evidence": limits_evidence,
+            "recovery_model": recovery_model, "emergency_in_first_step": emergency_first,
+            "emergency_loads_after_first_step": emergency_missing_first,
             "loads": loads, "steps": results, "sequenced_running_kva": running, "known_sequenced_running_kva": known_running,
             "sequenced_running_kw": running_kw, "step_order_checks": order_checks, "issues": issues,
-            "limitations": "Uses the supplied GSB-01 method only; inputs, load inventory, transfer-switch "
+            "limitations": "Voltage dip is 100*xd2*S/(kVA + xd2*(S + prior running kVA)), and recovery is linear in dip "
+            "using the supplied coefficients. Confirm that the project's basis uses this model. Inputs, load inventory, transfer-switch "
             "classification, source applicability and limit values require independent verification. "
             "Ordering checks do not verify elapsed seconds, actual transfer timing or staged-control hardware. "
             "Does not optimize step count, assess engine dynamics, starting time or approve the design."}

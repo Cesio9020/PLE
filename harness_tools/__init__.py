@@ -211,7 +211,18 @@ for group in _GROUPS:
         DISPATCH[name] = group.dispatch
 if len(TOOL_ORDER) != len(set(TOOL_ORDER)) or set(TOOL_ORDER) != set(_definitions):
     raise ValueError('tool order does not match registered definitions')
-TOOLS = [_definitions[name] for name in TOOL_ORDER]
+# Still dispatchable, but not offered to the model: the API accepts at most 128
+# functions per request, and each of these repeats another tool's results.
+HIDDEN_TOOLS = {
+    "review_structural_source_claims",
+    "calculate_photometric_room",
+    "create_diaphragm_review_workbook",
+    "create_diaphragm_response_workbook",
+    "create_panel_connection_review_workbook",
+}
+if not HIDDEN_TOOLS <= set(_definitions):
+    raise ValueError('hidden tools do not match registered definitions')
+TOOLS = [_definitions[name] for name in TOOL_ORDER if name not in HIDDEN_TOOLS]
 
 MCP_TOOLS = [
     tool(

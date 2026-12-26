@@ -177,7 +177,8 @@ TOOLS = [
     tool(
         "check_cable_tray",
         "Compare tray circuit ampacities under the documented shared solar and "
-        "group-heating model and compare the selected cable diameter sum with "
+        "group-heating model, with the grouping factor stated in the project's design standard, "
+        "and compare the selected cable diameter sum with "
         "the supplied tray limit. Thermal passes require explicit inventory "
         "confirmation; missing fill criteria or evidence do not block thermal calculations. "
         "Read engineering/electrical/README.md for the "
@@ -353,7 +354,8 @@ TOOLS = [
     ),
     tool(
         "check_generator_steps",
-        "Check an explicitly supplied generator load sequence using the GSB-01 method. "
+        "Check an explicitly supplied generator load sequence for voltage dip, recovery time and running load. "
+        "The recovery-time coefficients and whether emergency loads must start first come from the project's basis. "
         "Missing model inputs, limits or supporting evidence are flagged without blocking independent calculations; unsupported comparisons are withheld. "
         "Read engineering/electrical/README.md for required inputs.",
         ["input_path", "output_path"],
@@ -370,7 +372,8 @@ TOOLS = [
     ),
     tool(
         "calculate_short_circuit",
-        "Calculate three-phase bolted-fault currents for a supplied radial network using SCB-01. "
+        "Calculate three-phase bolted-fault currents for a supplied radial network. The motor-contribution rule "
+        "(multiple of full-load amperes and the voltages it applies to) must come from the project's study basis. "
         "Missing motor and rating inputs are flagged without blocking independent results. "
         "Read engineering/electrical/README.md for scope.",
         ["input_path", "output_path"],
@@ -379,7 +382,7 @@ TOOLS = [
     ),
     tool(
         "calculate_photometric_room",
-        "Calculate PCB-01 illuminance for a supplied rectangular room and LM-63 file; "
+        "Calculate illuminance for a supplied rectangular room and LM-63 file using the project's stated method; "
         "missing input watts or watt evidence are flagged without blocking independent results. "
         "Read engineering/electrical/README.md for scope.",
         ["input_path", "output_path"],
@@ -388,7 +391,8 @@ TOOLS = [
     ),
     tool(
         "calculate_photometric_project",
-        "Calculate supplied PCB-01 rooms and whole-building LPD, with explicit criteria; "
+        "Calculate illuminance for supplied rectangular rooms and whole-building LPD. The work plane, grid, "
+        "interreflection option, target margin and criteria must come from the project's documents; "
         "missing power, criteria or supporting evidence are flagged without blocking independent results. "
         "Read engineering/electrical/README.md for scope.",
         ["input_path", "output_path"],

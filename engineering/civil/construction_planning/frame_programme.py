@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import csv
 import hashlib
 import json
@@ -16,6 +17,25 @@ SOURCE_KEYS = {
     "activity_list_path", "zone_work_schedule_path", "zone_schedule_path",
     "mix_schedule_path", "parameter_path", "programme_path", "temporary_works_path",
 }
+
+
+# Construction steps the checks depend on, and the short role used for each.
+ACTIVITY_ROLES = {
+    "columns": "COL", "scaffold": "SCAF", "shoring": "SHOR", "reinforcement": "RBAR",
+    "pour": "POUR", "strike": "STRK", "scaffold_strike": "SCST",
+}
+
+
+def activity_codes(config: Mapping[str, object]) -> dict[str, str]:
+    """Map each role to the project's activity_type code, by default the role itself."""
+    if config.get("activity_codes") is None:
+        return {role: role for role in ACTIVITY_ROLES.values()}
+    supplied = mapping(config["activity_codes"], "activity_codes")
+    check_keys(supplied, set(ACTIVITY_ROLES), set(ACTIVITY_ROLES), "activity_codes")
+    codes = {role: text(supplied[step], f"activity_codes.{step}") for step, role in ACTIVITY_ROLES.items()}
+    if len(set(codes.values())) != len(codes):
+        raise InputError("activity_codes must be distinct")
+    return codes
 
 
 def _csv(source: bytes, required: set[str], label: str) -> list[dict[str, str]]:
@@ -86,7 +106,9 @@ def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 def check_frame_programme(config: object, sources: dict[str, bytes]) -> dict[str, Any]:
     """Compare issued activity logic and selected resources, without approving works."""
     config = mapping(config, "input")
-    check_keys(config, SOURCE_KEYS | {"evidence"}, SOURCE_KEYS | {"evidence"}, "input")
+    check_keys(config, SOURCE_KEYS | {"evidence"}, SOURCE_KEYS | {"evidence", "activity_codes"}, "input")
+    codes = activity_codes(config)
+    role_of = {code: role for role, code in codes.items()}
     evidence = text(config["evidence"], "evidence")
     for key in SOURCE_KEYS:
         text(config[key], key)
@@ -153,18 +175,20 @@ def check_frame_programme(config: object, sources: dict[str, bytes]) -> dict[str
             "missing_inputs": zone_missing,
         }
 
-    roles = {"COL", "SCAF", "SHOR", "RBAR", "POUR", "STRK", "SCST"}
     issued: dict[str, dict[str, Any]] = {}
     for ident, row in activities.items():
         zone_id = text(row["zone_lift"], f"{ident}.zone_lift")
-        kind = text(row["activity_type"], f"{ident}.activity_type")
-        if zone_id not in zone_data or kind not in roles or kind in zone_data[zone_id]["activities"]:
+        code = text(row["activity_type"], f"{ident}.activity_type")
+        kind = role_of.get(code)
+        if kind is None:
+            raise InputError(f"{ident} has activity type {code!r}, which is not in activity_codes")
+        if zone_id not in zone_data or kind in zone_data[zone_id]["activities"]:
             raise InputError(f"{ident} must uniquely identify an issued activity type within a known zone-lift")
         zone = zone_data[zone_id]
         if row["zone"] != zone["zone"] or row["level"] != zone["level"]:
             raise InputError(f"{ident} zone and level do not match the zone work schedule")
         issued[ident] = {
-            "zone_lift": zone_id, "zone": zone["zone"], "level": zone["level"], "type": kind,
+            "zone_lift": zone_id, "zone": zone["zone"], "level": zone["level"], "type": code,
             "duration": _num(row["duration_days"], f"{ident}.duration_days", integer=True, positive=True),
             "crane": _num(row["crane_hours"], f"{ident}.crane_hours"),
             "predecessors": _predecessors(row["predecessors"], f"{ident}.predecessors"),
@@ -173,8 +197,8 @@ def check_frame_programme(config: object, sources: dict[str, bytes]) -> dict[str
     for ident, item in issued.items():
         if not set(item["predecessors"]) <= issued.keys() or ident in item["predecessors"]:
             raise InputError(f"{ident} has an unknown or self-referencing issued predecessor")
-    if any(set(zone["activities"]) != roles for zone in zone_data.values()):
-        raise InputError("every zone-lift must have one each of COL, SCAF, SHOR, RBAR, POUR, STRK and SCST")
+    if any(set(zone["activities"]) != set(codes) for zone in zone_data.values()):
+        raise InputError(f"every zone-lift must have one each of {', '.join(codes.values())}")
     remaining = set(issued)
     completed: set[str] = set()
     while remaining:
@@ -234,7 +258,7 @@ def check_frame_programme(config: object, sources: dict[str, bytes]) -> dict[str
     intervals_valid = True
     for ident, zone in zone_data.items():
         ids = zone["activities"]
-        missing_roles = [role for role, activity_id in ids.items() if activity_id not in scheduled]
+        missing_roles = [codes[role] for role, activity_id in ids.items() if activity_id not in scheduled]
         raw_temp = temp_zones.get(ident)
         if missing_roles or raw_temp is None:
             zone_reports.append({"zone_lift": ident, "comparison": "inconclusive",

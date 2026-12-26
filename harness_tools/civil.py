@@ -156,6 +156,7 @@ TOOLS = [
         "Review a proposed concrete frame programme against explicitly selected "
         "activity, zone, mix and parameter CSVs and temporary-works JSON. Checks "
         "activity coverage, logic, strike ages and selected daily resource limits. "
+        "Supply activity_codes when the project names its activity types differently. "
         "A missing mix row makes only that zone's age checks and an otherwise-on-time "
         "completion comparison inconclusive; independent resource checks remain available. "
         "Does not approve construction or temporary works. See engineering/civil/README.md.",
@@ -406,20 +407,19 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
       raw = await self.session.read_file(args["input_path"])
       data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
       keys = SOURCE_KEYS | {"evidence", "additional_role_dependencies", "role_dependencies_evidence"}
-      check_keys(data, keys, keys, "input")
+      check_keys(data, keys, keys | {"activity_codes"}, "input")
       sources = {key: await self.session.read_file(text(data[key], key)) for key in sorted(SOURCE_KEYS)}
       report = generate_frame_schedule(data, sources)
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)
       return f"Wrote {size} bytes to {args['output_path']}\nCandidate is not construction approval."
     if name == "check_frame_temporary":
-      from engineering.civil.construction_planning.frame_temporary import SOURCE_KEYS, check_frame_temporary
+      from engineering.civil.construction_planning.frame_temporary import CONFIG_KEYS, SOURCE_KEYS, check_frame_temporary
       from engineering.common.validation import check_keys, mapping, text
 
       raw = await self.session.read_file(args["input_path"])
       data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
-      check_keys(data, SOURCE_KEYS | {"evidence", "occupation_inventory_complete"},
-                 SOURCE_KEYS | {"evidence", "occupation_inventory_complete"}, "input")
+      check_keys(data, CONFIG_KEYS, CONFIG_KEYS, "input")
       sources = {
           key: await self.session.read_file(text(data[key], key))
           for key in sorted(SOURCE_KEYS)
@@ -434,7 +434,7 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
 
       raw = await self.session.read_file(args["input_path"])
       data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
-      check_keys(data, SOURCE_KEYS | {"evidence"}, SOURCE_KEYS | {"evidence"}, "input")
+      check_keys(data, SOURCE_KEYS | {"evidence"}, SOURCE_KEYS | {"evidence", "activity_codes"}, "input")
       sources = {
           key: await self.session.read_file(text(data[key], key))
           for key in sorted(SOURCE_KEYS)

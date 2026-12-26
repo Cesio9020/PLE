@@ -10,7 +10,7 @@ from typing import Any
 
 from engineering.civil.construction_planning.frame_programme import (
     SOURCE_KEYS as CHECK_SOURCE_KEYS,
-    _csv, _num, _predecessors, _unique, _unique_json_object, check_frame_programme,
+    _csv, _num, _predecessors, _unique, _unique_json_object, activity_codes, check_frame_programme,
 )
 from engineering.common.validation import InputError, check_keys, mapping, sequence, text
 
@@ -50,18 +50,21 @@ def generate_frame_schedule(config: object, sources: dict[str, bytes]) -> dict[s
 def _generate(config: object, sources: dict[str, bytes], attempt: int) -> dict[str, Any]:
     config = mapping(config, "input")
     keys = SOURCE_KEYS | {"evidence", "additional_role_dependencies", "role_dependencies_evidence"}
-    check_keys(config, keys, keys, "input")
+    check_keys(config, keys, keys | {"activity_codes"}, "input")
+    codes = activity_codes(config)
+    role_of = {code: role for role, code in codes.items()}
     evidence = text(config["evidence"], "evidence")
     dependency_evidence = text(config["role_dependencies_evidence"], "role_dependencies_evidence")
     raw_dependencies = mapping(config["additional_role_dependencies"], "additional_role_dependencies")
-    check_keys(raw_dependencies, set(ROLES), set(ROLES), "additional_role_dependencies")
+    check_keys(raw_dependencies, set(role_of), set(role_of), "additional_role_dependencies")
     role_dependencies: dict[str, list[str]] = {}
     for role in ROLES:
-        dependencies = [text(value, f"dependencies for {role}")
-                        for value in sequence(raw_dependencies[role], f"dependencies for {role}")]
+        code = codes[role]
+        dependencies = [role_of.get(text(value, f"dependencies for {code}"), "")
+                        for value in sequence(raw_dependencies[code], f"dependencies for {code}")]
         if (len(dependencies) != len(set(dependencies))
                 or any(dependency not in ROLES[:ROLES.index(role)] for dependency in dependencies)):
-            raise InputError(f"dependencies for {role} must be unique and earlier in the supported role order")
+            raise InputError(f"dependencies for {code} must be unique and earlier in the supported role order")
         role_dependencies[role] = dependencies
     for key in SOURCE_KEYS:
         text(config[key], key)
@@ -69,7 +72,7 @@ def _generate(config: object, sources: dict[str, bytes], attempt: int) -> dict[s
             raise InputError(f"{key} source bytes were not supplied")
 
     check_config = {**{key: config[key] for key in SOURCE_KEYS}, "evidence": evidence,
-                    "programme_path": "<generated candidate>"}
+                    "programme_path": "<generated candidate>", "activity_codes": config.get("activity_codes")}
     check_sources = {**sources, "programme_path": _csv_bytes(FIELDS, [])}
     check_frame_programme(check_config, check_sources)
     activities = _unique(_csv(sources["activity_list_path"],
@@ -104,7 +107,7 @@ def _generate(config: object, sources: dict[str, bytes], attempt: int) -> dict[s
         raise InputError("programme deadline exceeds supported 10000-day horizon")
     grouped: dict[str, dict[str, dict[str, str]]] = {ident: {} for ident in zones}
     for row in activities.values():
-        grouped[row["zone_lift"]][row["activity_type"]] = row
+        grouped[row["zone_lift"]][role_of[row["activity_type"].strip()]] = row
     designs: dict[str, dict[str, Any]] = {}
     for ident, zone in zones.items():
         item = mapping(proposed[ident], f"temporary works.{ident}")
@@ -113,6 +116,9 @@ def _generate(config: object, sources: dict[str, bytes], attempt: int) -> dict[s
         choice = text(reshore.get("required"), f"{ident}.reshore.required").casefold()
         if choice not in ("yes", "no"):
             raise InputError(f"{ident}.reshore.required must be yes or no")
+        # Strength ages set the strike dates, so a schedule cannot be proposed without them.
+        if zone["mix_id"] not in mixes:
+            raise InputError(f"{ident}: mix schedule has no row for mix {zone['mix_id']!r}")
         mix = mixes[zone["mix_id"]]
         designs[ident] = {
             "zone": zone["zone"],
@@ -158,7 +164,7 @@ def _generate(config: object, sources: dict[str, bytes], attempt: int) -> dict[s
                 for dep_role in role_dependencies[role]:
                     earliest = max(earliest, current[dep_role]["finish_day"])
                 for pred in _predecessors(row["predecessors"], row["activity_id"]):
-                    pred_zone, pred_role = activities[pred]["zone_lift"], activities[pred]["activity_type"]
+                    pred_zone, pred_role = activities[pred]["zone_lift"], role_of[activities[pred]["activity_type"].strip()]
                     if pred_zone == ident:
                         if pred_role not in current:
                             raise InputError(f"{row['activity_id']} has a predecessor outside the supported role order")
@@ -172,7 +178,7 @@ def _generate(config: object, sources: dict[str, bytes], attempt: int) -> dict[s
                 volume = z["face"] * z["width"] * z["height"] if role in ("SCAF", "SCST") else z["area"] * z["clear"]
                 current[role] = {
                     "activity_id": row["activity_id"], "zone": row["zone"], "level": row["level"],
-                    "activity_type": role, "predecessors": row["predecessors"], "duration_days": duration,
+                    "activity_type": codes[role], "predecessors": row["predecessors"], "duration_days": duration,
                     "start_day": earliest, "finish_day": earliest + duration,
                     "crew": text(row["crew_type"], f"{row['activity_id']}.crew_type"),
                     "crane_hours": _num(row["crane_hours"], f"{row['activity_id']}.crane_hours"),

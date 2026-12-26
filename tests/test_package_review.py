@@ -95,6 +95,46 @@ class PackageReviewTests(unittest.TestCase):
         self.assertEqual(report["row_coverage"][0]["status"], "not_evaluated")
         self.assertEqual(report["comparison"], "issues_found")
 
+    def test_xlsx_row_coverage_expands_required_combinations(self):
+        coverage = {
+            "sheet": "S", "key_columns": ["case", "station"], "numeric_columns": ["value"],
+            "required_combinations": {"case": ["one", "two"], "station": [0.25, 0.5]},
+            "evidence": "synthetic",
+        }
+        config = {"archive_path": "final.zip", "evidence": "synthetic", "files": [
+            {"name": "result.xlsx", "format": "xlsx", "sheets": {"S": ["case", "station", "value"]},
+             "row_coverage": [coverage]}]}
+
+        def review(rows):
+            workbook = Workbook()
+            workbook.active.title = "S"
+            for row in [["case", "station", "value"], *rows]:
+                workbook.active.append(row)
+            stream = io.BytesIO()
+            workbook.save(stream)
+            archive = io.BytesIO()
+            with zipfile.ZipFile(archive, "w") as target:
+                target.writestr("result.xlsx", stream.getvalue())
+            return review_package(config, archive.getvalue())
+
+        rows = [["one", 0.25, 1], ["one", 0.5, 2], ["two", 0.25, 3], ["two", 0.5, 4]]
+        report = review(rows)
+        self.assertEqual(report["issues"], [])
+        self.assertEqual(report["row_coverage"][0]["required_count"], 4)
+        self.assertEqual(review(rows[:3])["issues"],
+                         ["result.xlsx: S missing required row ('two', 0.5)"])
+        for change in ({"required_rows": [["one", 0.25]]},
+                       {"required_combinations": {"case": ["one"]}},
+                       {"required_combinations": {"case": [], "station": [0.25]}},
+                       {"required_combinations": {"case": ["one", "one"], "station": [0.25]}},
+                       {"required_combinations": {"case": ["one"], "station": list(range(5001))}}):
+            original = dict(coverage)
+            coverage.update(change)
+            with self.subTest(change=list(change)), self.assertRaises(InputError):
+                review(rows)
+            coverage.clear()
+            coverage.update(original)
+
     def test_xlsx_row_coverage_rejects_invalid_contracts(self):
         config = {
             "archive_path": "package.zip", "evidence": "synthetic",

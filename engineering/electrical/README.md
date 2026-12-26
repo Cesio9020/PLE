@@ -466,12 +466,15 @@ explicitly null `routes` records an unknown route inventory.
 
 ### Generator step screen
 
-`check_generator_steps` implements the issued GSB-01 dip and recovery
-equations for explicit inputs. Values, evidence and limits are caller
-supplied; nothing is extracted from a schedule automatically.
+`check_generator_steps` calculates voltage dip as
+`100 * xd2 * S / (kVA + xd2 * (S + prior running kVA))`, where `S` is the
+step's starting kVA, and recovery time as `base_s + seconds_per_pct_dip * dip`.
+Take the recovery coefficients, limits and first-step rule from the project's
+generator basis, and use another method if the project prescribes one. Nothing is
+extracted from a schedule automatically.
 
 ```yaml
-basis_evidence: "GSB-01 revision and clauses"
+basis_evidence: "generator sizing basis, revision and clauses"
 generator_evidence: "generator data sheet and revision"
 limits_evidence: "applicable standard and clause"
 alternator_kva: 100
@@ -480,13 +483,18 @@ rated_power_factor: 0.8
 standby_kw: 80
 max_dip_pct: 5
 max_recovery_s: 1
+recovery_model: {base_s: 0.6, seconds_per_pct_dip: 0.08, evidence: "generator sizing basis, recovery clause"}
+emergency_in_first_step: true
 loads:
   - {tag: E, starting_kva: 20, running_kva: 10, emergency: true, evidence: "load schedule"}
   - {tag: M, starting_kva: 40, running_kva: 20, emergency: false, evidence: "load schedule"}
 steps: [[E], [M]]
 ```
 
-Each listed load must appear once; emergency loads must be in step 1. The
+Each listed load must appear once. Set `emergency_in_first_step` to whether the
+project requires every emergency load in step 1; later ones are always listed, but
+are an issue only when it is true. Without a `recovery_model`, dip is still
+calculated and recovery is unknown. The
 report flags missing loads and exceeded supplied dip, recovery or total-running
 limits. Omitted or null generator model values and numerical limits are listed
 in `missing_inputs`, as are omitted load starting/running kVA or emergency
@@ -543,15 +551,23 @@ ready for submission or compliant.
 
 ### Three-phase short-circuit calculation
 
-`calculate_short_circuit` calculates a radial network using the issued SCB-01
-method: 1.0 per-unit prefault voltage, utility and transformer complex
-impedances, cable R+jX divided by parallel sets, voltage-squared transformer
-referral, and arithmetic addition of four times the FLA of downstream 480 V
-motors. It does not model the generator as a fault source or add 208 V motor
-contribution. The caller must determine whether those exclusions apply.
+`calculate_short_circuit` calculates a radial network from utility and
+transformer complex impedances, cable R+jX divided by parallel sets and
+voltage-squared transformer referral. Take the motor rule from the project's
+study basis or governing standard: `motor_contribution` gives the multiple of
+full-load amperes and the bus voltages at which motors contribute. Motor current
+is added arithmetically at each such bus and at upstream buses of the same
+voltage. Motors at other voltages are neglected and listed in `issues`; use an
+empty `voltages_v` list to neglect them all. Without a rule, any bus with motor
+load has no total fault current. `prefault_voltage_pu` is optional and defaults
+to 1.0. The tool does not carry motor current through transformers, use motor
+impedances or model generators as sources; if the project's method requires
+these, use that method instead.
 
 ```yaml
-basis_evidence: "SCB-01 Rev 1"
+basis_evidence: "study basis document and revision"
+prefault_voltage_pu: 1.0
+motor_contribution: {fla_multiplier: 4, voltages_v: [480], evidence: "study basis, motor clause"}
 source: {voltage_v: 12470, fault_mva: 250, x_r: 12, evidence: "current utility letter"}
 buses:
   - id: MSB
@@ -589,18 +605,32 @@ coordination or arc flash, or approve equipment ratings.
 
 ### Indoor photometrics
 
-`calculate_photometric_room` implements PCB-01 for a rectangular room with one
-fixture type and a common mounting height. LM-63-2002 Type C `TILT=NONE`
-photometry must have the 0–90-degree, 5-degree vertical angles and either a
-single zero-degree horizontal plane or planes spanning 0–90 degrees. Candela
-multiplier is applied, rated lamp lumens are not substituted for integrated
-flux, and non-unit ballast factors are rejected. The supplied axis must match
-the basis: luminaire long axis along model +X.
+`calculate_photometric_project` calculates rectangular rooms with one fixture type
+and a common mounting height. The `method` mapping must come from the project's
+calculation basis or governing standard: work-plane height, grid spacing, offset
+of the first grid point from the wall, and `interreflection`. The
+`average_reflectance` option computes
+`rho / (1 - rho) * (flux * LLF - direct average * floor area) / room surface area`
+with area-weighted reflectance; `none` reports direct illuminance only. If the
+project states a different procedure, use that instead. `luminaire_axis_deg` is
+the photometric zero axis measured from +X and defaults to 0.
+
+LM-63-1995, 2002 and 2019 Type C `TILT=NONE` files are read, with increasing
+vertical angles from 0 to 90 or 180 degrees and either one horizontal plane or
+planes spanning 0 to 90, 180 or 360 degrees. The candela multiplier is applied,
+rated lamp lumens are not substituted for integrated flux, and non-unit ballast
+factors are rejected. The mapping for one room is:
 
 ```yaml
 photometric_path: /filesystem/L1.ies
 photometric_evidence: "E-501 and current luminaire photometric file"
-basis_evidence: "PCB-01 Rev 1"
+basis_evidence: "calculation basis document and revision"
+method:
+  work_plane_height_ft: 2.5
+  grid_spacing_ft: 1
+  grid_offset_ft: 0.5
+  interreflection: average_reflectance
+  evidence: "calculation basis, grid and interreflection clauses"
 room_id: "example"
 room_evidence: "reviewed rectangular IFC space and fixture elevations"
 origin_ft: [0, 0]
@@ -620,8 +650,10 @@ layout:
 
 Positions and origin are absolute XY feet; heights are feet **above the
 finished floor**. To evaluate an explicitly changed quantity, replace `layout`
-with `{mode: revised, quantity: 4, evidence: "reviewed redesign"}`; PCB-01's
-row-by-row uniform re-layout is used. A 1e-9-ft tolerance is used at the grid
+with `{mode: revised, quantity: 4, evidence: "reviewed redesign"}`. Fixtures are
+spaced uniformly, row by row, with the column count that best matches the room
+proportions, or with the optional `columns`. Where the project prescribes another
+layout, supply its positions with `mode: model`. A 1e-9 relative tolerance is used at the grid
 count boundary to avoid losing grid points through IFC unit-conversion
 roundoff. The report includes integrated luminaire flux, direct and
 interreflected illuminance, average/minimum, uniformity and room LPD.
@@ -637,22 +669,25 @@ If watts are supplied without `watts_evidence`, illumination and the numerical
 room LPD remain available, but the photometry-watts comparison is not evaluated.
 
 `calculate_photometric_project` takes a list of these room calculations and
-the relevant target and maximum uniformity for each. It applies PCB-01's 10%
-target margin, and computes whole-building LPD from total fixture watts and
-floor area:
+the relevant target and maximum uniformity for each. A project-level `method`
+applies to rooms without their own. `target_margin` is the tolerance the project
+allows on each target; use zeros when there is none. If it is missing, a room that
+meets the target still passes, but one that misses it is `null`, not a failure.
+Whole-building LPD uses total fixture watts and floor area:
 
 ```yaml
 rooms:
   - calculation: {photometric_path: /filesystem/L1.ies, ...: "other room fields above"}
     minimum_average_fc: 30
     max_uniformity: 3
-    criteria_evidence: "IES-26 application and clause"
+    criteria_evidence: "lighting criteria document and clause"
+target_margin: {average_fraction: 0.1, uniformity_fraction: 0.1, evidence: "calculation basis, margin clause"}
 inventory_complete: false
 inventory_evidence: "IFC space and fixture inventory review"
 additional_loads:
   - {id: "exit signs", quantity: 3, input_watts: 2, evidence: "verified schedule and count"}
 building_lpd_limit_w_ft2: 0.285
-building_limit_evidence: "IES-26 applicable clause"
+building_limit_evidence: "lighting power limit document and clause"
 ```
 
 The abbreviated `calculation` above must be replaced with a complete room
@@ -1339,9 +1374,11 @@ definitive limiting ampacity.
 
 ## Shared roof-tray thermal and width comparison
 
-`check_cable_tray` implements the design-standard solar/convection equation and
-`k_t = 1 + 0.06*(N-3)` for at least three current-carrying conductors. The
-temperature, resistance and termination inputs must be derived from the
+`check_cable_tray` applies a solar/convection equation and the group-heating factor
+`k_t = 1 + increment_per_conductor * (N - base_conductors)`, where `N` is the
+number of current-carrying conductors and must be at least `base_conductors`.
+Take `grouping_factor` from the project's design standard; if that standard uses
+another form of derating, use its method instead. The temperature, resistance and termination inputs must be derived from the
 applicable sources, with the termination cap from the **free-air** table.
 
 ```yaml
@@ -1351,6 +1388,7 @@ conductor_rating_c: 90
 convection_w_m2_k: 14
 solar_absorptivity: 0.6
 solar_irradiance_w_m2: 1030
+grouping_factor: {base_conductors: 3, increment_per_conductor: 0.06, evidence: "design standard, grouping clause"}
 tray_width_m: 0.45
 maximum_fill_fraction: 0.9
 fill_inventory_complete: false

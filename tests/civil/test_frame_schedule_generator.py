@@ -54,6 +54,32 @@ class FrameScheduleGeneratorTests(unittest.TestCase):
         with self.assertRaisesRegex(InputError, "role order"):
             generate_frame_schedule(config, sources)
 
+    def test_missing_mix_row_is_an_explicit_error(self):
+        config, sources = fixture()
+        zones = list(csv.DictReader(StringIO(sources["zone_work_schedule_path"].decode())))
+        zones[0]["mix_id"] = "MISSING"
+        sources["zone_work_schedule_path"] = csv_bytes(zones)
+        with self.assertRaisesRegex(InputError, "no row for mix 'MISSING'"):
+            generate_frame_schedule(config, sources)
+
+    def test_schedule_uses_project_activity_codes(self):
+        config, sources = fixture()
+        baseline = list(csv.DictReader(StringIO(generate_frame_schedule(config, sources)["programme_csv"])))
+        steps = ("columns", "scaffold", "shoring", "reinforcement", "pour", "strike", "scaffold_strike")
+        renamed = {role: f"{role}-X" for role in config["additional_role_dependencies"]}
+        config["activity_codes"] = dict(zip(steps, renamed.values()))
+        config["additional_role_dependencies"] = {
+            renamed[role]: [renamed[item] for item in items]
+            for role, items in config["additional_role_dependencies"].items()}
+        rows = list(csv.DictReader(StringIO(sources["activity_list_path"].decode())))
+        for row in rows:
+            row["activity_type"] = renamed[row["activity_type"]]
+        sources["activity_list_path"] = csv_bytes(rows)
+        result = generate_frame_schedule(config, sources)
+        programme = list(csv.DictReader(StringIO(result["programme_csv"])))
+        self.assertEqual([{**row, "activity_type": renamed[row["activity_type"]]} for row in baseline], programme)
+        self.assertEqual(result["programme_review"]["activity_mismatches"], [])
+
     def test_candidate_covers_activities_and_checks_shared_resources(self):
         config, sources = fixture()
         original = sources["temporary_works_path"]

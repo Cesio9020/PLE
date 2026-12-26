@@ -88,6 +88,25 @@ class FrameProgrammeTests(unittest.TestCase):
         with self.assertRaises(InputError):
             check_frame_programme(config, sources)
 
+    def test_project_activity_codes_give_the_same_review(self):
+        config, sources, _, _ = example()
+        baseline = check_frame_programme(config, sources)
+        names = {"columns": "COL", "scaffold": "SCAF", "shoring": "SHOR", "reinforcement": "RBAR",
+                 "pour": "POUR", "strike": "STRK", "scaffold_strike": "SCST"}
+        codes = {step: f"T{index}" for index, step in enumerate(names)}
+        for key in ("activity_list_path", "programme_path"):
+            rows = list(csv.DictReader(sources[key].decode().splitlines()))
+            for row in rows:
+                row["activity_type"] = next(codes[step] for step, role in names.items() if role == row["activity_type"])
+            sources[key] = csv_bytes(rows)
+        with self.assertRaisesRegex(InputError, "activity_codes"):
+            check_frame_programme(config, sources)
+        config["activity_codes"] = codes
+        report = check_frame_programme(config, sources)
+        self.assertEqual(report["activity_mismatches"], [])
+        for key in ("daily_resources", "zone_lifts", "completion_comparison"):
+            self.assertEqual(report[key], baseline[key])
+
     def test_detects_daily_shared_limits_and_correct_strike_age(self):
         config, sources, _, _ = example()
         result = check_frame_programme(config, sources)
