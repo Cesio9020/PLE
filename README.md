@@ -193,6 +193,25 @@ Each future calculator should document its supported scope, required inputs
 and units, assumptions, and checks it does not perform. The harness must be
 able to complete tasks without calling an engineering calculator.
 
+### Tool guides
+
+The `engineering/<discipline>/README.md` guides are part of the harness, not the
+task container. When the agent opens one with `read_file`, the harness returns an
+index, or one section for `README.md#<tool name or heading>`. A file at the same
+path in the task container takes precedence. Rejected tool inputs name the guide.
+
+### Full and general modes
+
+`HARNESS_MODE` in `submission.yaml` selects how the agent is instructed. `full`,
+the default, sends all guidance and offered tools on every request. `general`
+sends shorter discipline-neutral instructions with only the basic and shared
+review tools; the agent looks up specialist tools with `find_engineering_tools`
+and runs them with `run_engineering_tool`. It is also asked to save a requirements
+checklist at `/tmp/requirements_checklist.md`, is reminded once if it has not, sees
+it again when older context is replaced by notes, and the final reviewer goes
+through it. Neither mode recognizes particular tasks. Which one scores better has
+not been measured.
+
 ## Validate
 
 The submission configuration installs Python 3.12. The civil site review

@@ -679,7 +679,7 @@ without supporting evidence.
 
 ## Fill compaction acceptance
 
-`calculate_fill_compaction_acceptance` compares supplied field density and
+`check_fill_compaction_acceptance` compares supplied field density and
 moisture readings with criteria entered from cited project records. For each
 fill lot, provide its reference material source and Proctor method, maximum dry
 density, minimum relative compaction, explicit absolute moisture limits or the

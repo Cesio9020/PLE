@@ -9,6 +9,8 @@ from unittest.mock import AsyncMock, patch
 
 import harness
 from harness import Agent, Reply, StreamCut, named_deliverables
+from harness_tools import SPECIALIST_TOOLS
+from harness_tools.guides import GROUPS, tool_guide
 from tests.test_completion_checks import LocalSession
 
 
@@ -232,6 +234,101 @@ class TokenLimitTests(unittest.TestCase):
         reply.usage = SimpleNamespace(prompt_tokens=100, completion_tokens=5, total_tokens=130)
         asyncio.run(agent.record(reply))
         self.assertEqual(agent.tokens_used, 130)
+
+
+class GuideTests(unittest.TestCase):
+    def read(self, path, root):
+        return asyncio.run(Agent(LocalSession(root, "test")).run_tool("read_file", {"path": path}))
+
+    def test_guides_are_readable_although_the_container_lacks_them(self):
+        with tempfile.TemporaryDirectory() as root:
+            index = self.read("engineering/electrical/README.md", root)
+            self.assertIn("#<tool name or heading>", index)
+            self.assertIn("check_raceway_circuit", index)
+            section = self.read("engineering/electrical/README.md#check_raceway_circuit", root)
+            self.assertTrue(section.startswith("## Raceway circuit comparison"))
+            self.assertIn("```yaml", section)
+            self.assertIn("No section matches", self.read("engineering/civil/README.md#nothing", root))
+            self.assertIn("no such file", self.read("project/README.md", root))
+            own = Path(root, "engineering", "civil", "README.md")
+            own.parent.mkdir(parents=True)
+            own.write_text("project file")
+            self.assertEqual(self.read("engineering/civil/README.md", root), "project file")
+
+    def test_every_offered_tool_has_reachable_input_instructions(self):
+        for definitions in GROUPS.values():
+            for item in definitions:
+                name, description = item["function"]["name"], item["function"]["description"]
+                with self.subTest(tool=name):
+                    self.assertTrue(tool_guide(name) or "requires" in description or "requiring" in description)
+
+    def test_rejected_input_names_the_guide(self):
+        with tempfile.TemporaryDirectory() as root:
+            Path(root, "in.yaml").write_text("unknown: 1")
+            result = asyncio.run(Agent(LocalSession(root, "test")).run_tool(
+                "check_raceway_circuit", {"input_path": f"{root}/in.yaml", "output_path": f"{root}/out.json"},
+            ))
+        self.assertIn("engineering/electrical/README.md#check_raceway_circuit", result)
+
+
+class GeneralModeTests(unittest.TestCase):
+    def setUp(self):
+        mode = patch("harness.HARNESS_MODE", "general")
+        mode.start()
+        self.addCleanup(mode.stop)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = folder.name
+        self.checklist = Path(self.root, "checklist.md")
+        path = patch("harness.CHECKLIST_PATH", str(self.checklist))
+        path.start()
+        self.addCleanup(path.stop)
+
+    def test_specialist_tools_are_looked_up_instead_of_offered(self):
+        agent = Agent(LocalSession(self.root, "test"))
+        offered = {t["function"]["name"] for t in agent.tools}
+        prompt = agent.instructions("", 3600)
+        for definitions in SPECIALIST_TOOLS.values():
+            for item in definitions:
+                name = item["function"]["name"]
+                self.assertNotIn(name, offered)
+                self.assertIn(name, prompt)
+                self.assertIn("parameters:", agent.find_engineering_tools(name))
+        self.assertIn("check_voltage_drop_circuit", agent.find_engineering_tools("voltage drop"))
+        self.assertIn("no specialist tool", agent.find_engineering_tools("zzz"))
+
+    def test_lookup_runs_the_same_tool_as_a_direct_call(self):
+        Path(self.root, "in.yaml").write_text("unknown: 1")
+        agent = Agent(LocalSession(self.root, "test"))
+        arguments = {"input_path": f"{self.root}/in.yaml", "output_path": f"{self.root}/out.json"}
+        direct = asyncio.run(agent.run_tool("check_raceway_circuit", arguments))
+        looked_up = asyncio.run(agent.run_tool(
+            "run_engineering_tool", {"tool": "check_raceway_circuit", "arguments": arguments},
+        ))
+        self.assertEqual(looked_up, direct)
+        self.assertIn("no specialist tool", asyncio.run(agent.run_tool(
+            "run_engineering_tool", {"tool": "bash", "arguments": {"command": "true"}},
+        )))
+
+    def reminders(self):
+        script = [answer(call=("bash", '{"command": "true"}'))] * 4 + ["done"]
+        agent = ScriptedAgent(TimedSession(self.root, "test", 600), script)
+        with patch("harness.CHECKLIST_TURN", 2):
+            asyncio.run(agent.run())
+        return sum("No checklist" in str(m["content"]) for m in agent.messages)
+
+    def test_missing_checklist_is_mentioned_once(self):
+        self.assertEqual(self.reminders(), 1)
+        self.checklist.write_text("| 1 | schedule |")
+        self.assertEqual(self.reminders(), 0)
+
+    def test_checklist_survives_context_removal(self):
+        self.checklist.write_text("| 1 | exact wall names |")
+        agent = Agent(LocalSession(self.root, "test"))
+        agent.messages = [{"role": "user", "content": "synthetic"} for _ in range(18)]
+        agent.stream = AsyncMock(return_value=answer("notes"))
+        self.assertTrue(asyncio.run(agent.compact()))
+        self.assertIn("exact wall names", agent.messages[2]["content"])
 
 
 if __name__ == "__main__":

@@ -6,3 +6,5 @@ install: >-
 serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
   COMPACT_AT_TOKENS: "90000"
+  # "general" uses shorter instructions, a saved checklist and tool lookup.
+  HARNESS_MODE: "full"

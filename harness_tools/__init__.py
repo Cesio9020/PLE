@@ -223,6 +223,13 @@ HIDDEN_TOOLS = {
 if not HIDDEN_TOOLS <= set(_definitions):
     raise ValueError('hidden tools do not match registered definitions')
 TOOLS = [_definitions[name] for name in TOOL_ORDER if name not in HIDDEN_TOOLS]
+# Looked up on request, rather than offered directly, in the general mode.
+SPECIALIST_TOOLS = {
+    label: [item for item in group.TOOLS if item['function']['name'] not in HIDDEN_TOOLS]
+    for label, group in (
+        ('civil', civil), ('electrical', electrical), ('mechanical', mechanical), ('structural', structural),
+    )
+}
 
 MCP_TOOLS = [
     tool(
