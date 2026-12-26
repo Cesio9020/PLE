@@ -234,10 +234,11 @@ path in the task container takes precedence. Rejected tool inputs name the guide
 
 ### Full and general modes
 
-`HARNESS_MODE` in `submission.yaml` selects how the agent is instructed. `full`,
-the default, sends all guidance and offered tools on every request. `general`
-sends shorter discipline-neutral instructions with only the basic and shared
-review tools; the agent looks up specialist tools with `find_engineering_tools`
+`HARNESS_MODE` in `submission.yaml` selects how the agent is instructed; the
+submission uses `general`. `full`, which applies when the variable is unset, sends
+all guidance and offered tools on every request. `general` sends shorter
+discipline-neutral instructions with only the basic and shared review tools; the
+agent looks up specialist tools with `find_engineering_tools`
 and runs them with `run_engineering_tool`. It is also asked to save a requirements
 checklist at `/tmp/requirements_checklist.md`, is reminded once if it has not, sees
 it again when older context is replaced by notes, and the final reviewer goes
