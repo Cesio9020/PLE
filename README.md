@@ -90,7 +90,7 @@ imports must use the new module paths.
 The former `engineering.common` drawing and IFC module imports remain available
 as compatibility aliases.
 
-`view_image` sends a PNG or JPEG from the task container to the configured
+`view_image` sends a PDF page, PNG or JPEG from the task container to the configured
 multimodal model, either as an overview or a selected source-pixel crop
 `[left, top, right, bottom]`. The model can inspect at most four images per
 tool-call turn. Optional `zoom` 2 to 4 enlarges an explicitly selected crop;
@@ -99,6 +99,12 @@ missing detail. Images are otherwise resized to at most 1800 pixels per side, an
 and prepared-image limits apply. The image is supplied on the next model turn
 and removed from subsequent context; it can be opened again when needed.
 The output includes the source SHA-256, source dimensions and crop bounds.
+PDF crops use page pixels at 200 dpi, are redrawn rather than enlarged when zoomed,
+and come with the page's stored text lines and their positions. Lines that touch the
+crop are returned whole, so a value is not cut at its edge. Stored text can omit
+symbols or be hidden on the sheet, and scanned pages have none. An optional
+`second_reading` question is answered by a fresh call to the same model that sees
+only that view; agreement does not prove a reading is right.
 Visual interpretation and source applicability still need independent
 verification; this is not an OCR or drawing-completeness guarantee. The model
 endpoint must support image input, and image processing may increase usage cost.

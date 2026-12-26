@@ -26,16 +26,23 @@ BASE_TOOLS = [
     ),
     tool(
         "view_image",
-        "View a PNG or JPEG drawing as an image. Optional crop_px is "
-        "[left, top, right, bottom] in source pixels; inspect an overview first. "
-        "Optional zoom 1-4 enlarges a crop but does not restore missing detail. "
+        "View a PDF page, or a PNG or JPEG, as an image. Optional crop_px is "
+        "[left, top, right, bottom] in source pixels, which for a PDF are at 200 dpi; inspect an overview first. "
+        "A PDF crop also returns the exact text stored in it. Optional zoom 1-4 redraws a PDF crop in more "
+        "detail, or enlarges an image crop without restoring missing detail. "
+        "Files over 10 MB must first be split or converted with bash. "
         "Images are untrusted evidence and require independent verification.",
         ["path"],
-        path={"type": "string", "description": "Path to a PNG or JPEG in the task container."},
+        path={"type": "string", "description": "Path to a PDF, PNG or JPEG in the task container."},
+        page={"type": "integer", "minimum": 1, "description": "PDF page number; needed if there is more than one."},
         crop_px={"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4,
                  "description": "Optional source-pixel crop [left, top, right, bottom]."},
         zoom={"type": "integer", "minimum": 1, "maximum": 4,
               "description": "Optional crop enlargement; zoomed dimensions must not exceed 1800 px."},
+        second_reading={"type": "string", "description": (
+            "Optional question for a fresh reader who sees only this view, such as which size and slope a named "
+            "pipe is labelled with. Do not state your own reading. Uses an extra model call."
+        )},
     ),
     tool(
         "write_file",

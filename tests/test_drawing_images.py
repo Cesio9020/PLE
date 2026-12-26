@@ -17,6 +17,7 @@ import openai
 from PIL import Image
 
 from engineering.common.visual_geometry.drawing_images import prepare_image_view
+from engineering.common.visual_geometry.pdf_pages import page_notes, prepare_page_view
 from engineering.common.validation import InputError
 from harness import Agent, Reply, response_input
 from tests.test_completion_checks import LocalSession
@@ -29,7 +30,115 @@ def image_bytes():
     return result.getvalue()
 
 
+def pdf_bytes(rotate=0, pages=1, text=True):
+    """Build a 7.2 x 3.6 inch page with two labels and a black square at its top left corner."""
+    content = b"0 230 30 30 re f\n"
+    if text:
+        content += b"BT /F1 10 Tf 40 200 Td (PIPE 12.50 IN) Tj ET BT /F1 10 Tf 400 40 Td (SLOPE 0.5%) Tj ET"
+    kids = " ".join(f"{4 + n} 0 R" for n in range(pages))
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        f"<< /Type /Pages /Kids [{kids}] /Count {pages} >>".encode(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        *[(f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 518.4 259.2] /Rotate {rotate} "
+           f"/Resources << /Font << /F1 3 0 R >> >> /Contents {4 + pages} 0 R >>").encode()] * pages,
+        b"<< /Length %d >>\nstream\n%s\nendstream" % (len(content), content),
+    ]
+    result = b"%PDF-1.4\n"
+    offsets = []
+    for number, body in enumerate(objects, 1):
+        offsets.append(len(result))
+        result += b"%d 0 obj\n%s\nendobj\n" % (number, body)
+    start = len(result)
+    result += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1)
+    result += b"".join(b"%010d 00000 n \n" % offset for offset in offsets)
+    return result + b"trailer << /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF" % (len(objects) + 1, start)
+
+
+class PdfPageTests(unittest.TestCase):
+    def test_crop_returns_matching_image_and_whole_text_lines(self):
+        source = pdf_bytes()
+        metadata, content = prepare_page_view(source)
+        self.assertEqual(metadata["source_size_px"], [1440, 720])
+        left, top, text = metadata["text_lines"][0]
+        self.assertEqual(text, "PIPE 12.50 IN")
+        # The crop starts part-way through the number, which must not become "2.50".
+        metadata, content = prepare_page_view(source, 1, [left + 90, top - 30, left + 290, top + 30], 4)
+        self.assertEqual([line[2] for line in metadata["text_lines"]], ["PIPE 12.50 IN"])
+        self.assertEqual(Image.open(BytesIO(content)).size, (800, 240))
+        self.assertIn("PIPE 12.50 IN", page_notes(metadata))
+        self.assertNotIn("SLOPE", page_notes(metadata))
+
+    def test_rotated_page_text_and_image_share_coordinates(self):
+        for rotate in (0, 90, 180, 270):
+            with self.subTest(rotate=rotate):
+                metadata, _ = prepare_page_view(pdf_bytes(rotate))
+                left, top, _ = next(line for line in metadata["text_lines"] if "SLOPE" in line[2])
+                width, height = metadata["source_size_px"]
+                box = [max(0, left - 20), max(0, top - 20), min(width, left + 20), min(height, top + 20)]
+                metadata, content = prepare_page_view(pdf_bytes(rotate), 1, box)
+                self.assertEqual([line[2] for line in metadata["text_lines"]], ["SLOPE 0.5%"])
+                self.assertLess(Image.open(BytesIO(content)).convert("L").getextrema()[0], 100)
+
+    def test_page_choice_and_missing_text_are_explicit(self):
+        with self.assertRaisesRegex(InputError, "page must be an integer from 1 to 2"):
+            prepare_page_view(pdf_bytes(pages=2))
+        self.assertEqual(prepare_page_view(pdf_bytes(pages=2), 2)[0]["page"], 2)
+        self.assertIn("No text is stored", page_notes(prepare_page_view(pdf_bytes(text=False))[0]))
+        with self.assertRaisesRegex(InputError, "could not open PDF"):
+            prepare_page_view(b"%PDF-1.4 broken")
+
+    def test_reduced_overview_withholds_text_and_says_how_to_cover_the_sheet(self):
+        notes = page_notes({
+            "page": 1, "page_count": 1, "crop_px": [0, 0, 7200, 4800], "text_lines": [(1, 1, "SECRET 5")],
+        })
+        self.assertIn("reduced 4.0 times", notes)
+        self.assertIn("5 x 3 crops", notes)
+        self.assertNotIn("SECRET", notes)
+
+    def test_agent_views_pdf_and_gets_an_independent_second_reading(self):
+        seen = []
+
+        async def complete(helper, tool_choice="auto", **_kwargs):
+            seen.append((helper.messages, tool_choice))
+            helper.tokens_used += 7
+            reply = Reply()
+            reply.text, reply.finish = "12.50 in", "stop"
+            return reply
+
+        with tempfile.TemporaryDirectory() as root, patch.object(Agent, "complete", complete):
+            Path(root, "plan.pdf").write_bytes(pdf_bytes())
+            agent = Agent(LocalSession(root, "Private task text"))
+            result = asyncio.run(agent.run_tool("view_image", {
+                "path": "plan.pdf", "crop_px": [0, 0, 700, 300], "second_reading": "What size is the pipe?",
+            }))
+        self.assertIn("PIPE 12.50 IN", result)
+        self.assertIn("fresh reader of this view only: 12.50 in", result)
+        self.assertEqual((len(agent.pending_images), agent.tokens_used), (1, 7))
+        messages, choice = seen[0]
+        self.assertEqual(choice, "none")
+        self.assertEqual(messages[1]["content"][1]["image_url"]["url"], agent.pending_images[0][1])
+        self.assertNotIn("Private task text", json.dumps(messages))
+        self.assertNotIn("PIPE 12.50 IN", json.dumps(messages))
+
+    def test_failed_second_reading_still_shows_the_view(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(
+            Agent, "complete", side_effect=openai.OpenAIError("down"),
+        ):
+            Path(root, "plan.pdf").write_bytes(pdf_bytes())
+            agent = Agent(LocalSession(root, "test"))
+            result = asyncio.run(agent.run_tool("view_image", {"path": "plan.pdf", "second_reading": "Size?"}))
+        self.assertIn("Second reading not available", result)
+        self.assertEqual(len(agent.pending_images), 1)
+
+
 class DrawingImageTests(unittest.TestCase):
+    def test_large_photo_is_sent_as_jpeg_instead_of_refused(self):
+        photo = BytesIO()
+        Image.frombytes("RGB", (1500, 1200), random.Random(3).randbytes(1500 * 1200 * 3)).save(photo, "JPEG", quality=85)
+        _, content = prepare_image_view(photo.getvalue())
+        self.assertEqual(Image.open(BytesIO(content)).format, "JPEG")
+
     def test_existing_shared_module_imports_remain_compatible(self):
         names = {
             "drawing_images": ("image_box", "inspect_image", "prepare_image_view"),
