@@ -111,11 +111,14 @@ File writes and edits reject non-boolean `append` and `replace_all` values
 before modifying a file.
 Before accepting a final answer, it also searches for output filenames
 explicitly introduced by an output verb and “named”, “called”, or “as” in a
-simple task instruction. Identified `.docx` files are also checked for a
+simple task instruction, as “saved as”, written to a quoted path, or listed under
+a deliverables heading. A relative path is also accepted below a project folder
+when exactly one file matches it. Identified `.docx` files are also checked for a
 readable Word package and basic required XML parts. When that wording gives an
 explicit `.docx` path, it checks that exact location instead of accepting a
 same-named file elsewhere. If an identified file is
-missing or invalid, the agent has up to two chances to correct it; unresolved
+missing or invalid, the agent has two chances to correct it, and up to six while
+the reported issues keep changing and at least ten minutes remain; unresolved
 checks and time-limit summaries are marked unverified. These bounded checks
 also check that explicitly named non-Word output paths introduced with
 `named`, `called`, or `as` contain a nonempty regular file at that exact
@@ -161,6 +164,24 @@ For a deeper, explicitly configured file-and-format review, the agent can
 invoke `review_submission_package`; see `engineering/common/README.md`.
 It can also be used manually for other tasks; it does not establish engineering
 adequacy.
+
+In tasks of an hour or more, the harness also checks the saved deliverables after
+35% and 70% of the time and shortly before the end, and reminds the agent to save
+a complete version if any is missing or invalid.
+
+Before accepting an answer, the same model reviews the deliverables once in a
+fresh conversation that has the task and the summary but not the agent's working.
+It has only `bash`, `read_file` and `view_image`, at most 40 steps and 25 minutes, and
+is skipped without a deadline or when little time or few tokens remain. It is told
+to work read-only, but its shell does not enforce that. The agent must confirm each
+reported point against the source before changing anything. The review can miss
+errors or be wrong; it is not engineering verification.
+
+Rate limits, server errors and dropped connections are retried with increasing,
+slightly random waits, honouring `Retry-After` up to five minutes. With a deadline,
+retries continue through an outage of up to an hour while time remains. The harness
+counts reported tokens, logs the total, and wraps up at 90 million, below the
+100 million per-task limit.
 
 While a model request is running, the harness logs its start and an elapsed-time
 heartbeat every 60 seconds. A heartbeat confirms only that the request has not
