@@ -1,0 +1,221 @@
+"""Tests for symbol matching, line tracing, DXF pages and scanned text in drawing views."""
+
+import asyncio
+from io import BytesIO, StringIO
+from pathlib import Path
+import re
+import shutil
+import tempfile
+import unittest
+from unittest.mock import AsyncMock, patch
+
+import ezdxf
+from PIL import Image, ImageDraw, ImageFont
+
+from engineering.common.validation import InputError
+from engineering.common.visual_geometry.drawing_view import drawing_view
+from engineering.common.visual_geometry.scan_text import read_scan
+from harness import Agent, TRANSCRIBE
+from tests.test_completion_checks import LocalSession
+from tests.test_drawing_images import pdf_bytes
+
+
+def pdf_with(content):
+    """Return a one-page 7.2 x 3.6 inch PDF (1440 x 720 pixels) with this drawing content."""
+    base = pdf_bytes(text=False)
+    start = base.index(b"5 0 obj")
+    body = b"5 0 obj\n<< /Length %d >>\nstream\n%s\nendstream\nendobj\n" % (len(content), content)
+    # PDFium rebuilds the cross-reference table when it does not match.
+    return base[:start] + body + b"trailer << /Size 6 /Root 1 0 R >>\n%%EOF"
+
+
+def pixels(x, y):
+    return [x * 200 / 72, 720 - y * 200 / 72]
+
+
+def dxf_bytes(build):
+    document = ezdxf.new("R2010", setup=True)
+    document.units = ezdxf.units.M
+    build(document)
+    stream = StringIO()
+    document.write(stream)
+    return stream.getvalue().encode()
+
+
+class SymbolTests(unittest.TestCase):
+    @staticmethod
+    def symbol(x, y, turned=False):
+        lines = ((0, 0, 0, 14), (0, 14, 9, 14)) if not turned else ((0, 0, 14, 0), (14, 0, 14, -9))
+        return b" ".join(b"%g %g m %g %g l S" % (x + a, y + b, x + c, y + d) for a, b, c, d in lines)
+
+    def test_matches_include_turned_symbols_and_set_lookalikes_apart(self):
+        places = [(40, 40), (120, 40), (200, 40), (300, 120)]
+        content = b"2 w " + b" ".join(self.symbol(*place) for place in places)
+        content += b" " + self.symbol(400, 200, turned=True)
+        content += b" 420 60 m 440 60 l S"  # only resembles one stroke
+        left, bottom = pixels(36, 36)
+        right, top = pixels(53, 58)
+        view = drawing_view("plan.pdf", pdf_with(content), find_like_px=[int(left), int(top), int(right), int(bottom)])
+        self.assertIn("5 close matches (red) and 1 possible", view.notes)
+        self.assertIn("; 6? [", view.notes)
+        self.assertNotEqual(view.contents, view.clean)
+
+    def test_symbols_on_neighbouring_crop_edges_are_counted_once(self):
+        source = pdf_with(b"2 w " + b" ".join(self.symbol(x, 40) for x in (40, 120, 200)))
+        left, bottom = pixels(36, 36)
+        right, top = pixels(53, 58)
+        box = [int(left), int(top), int(right), int(bottom)]
+        edge = int((left + right) / 2) + 222  # through the middle symbol
+        counts = [
+            drawing_view("plan.pdf", source, crop_px=crop, find_like_px=box).notes.count(" [") for crop in
+            ([0, 0, edge, 720], [edge, 0, 1440, 720])
+        ]
+        self.assertEqual(sum(counts), 3)
+
+    def test_own_marks_are_numbered_and_checked(self):
+        view = drawing_view("plan.pdf", pdf_bytes(), crop_px=[0, 0, 700, 720], marks_px=[[10, 10], [900, 10]], grid=True)
+        self.assertIn("1 of your 2 marks", view.notes)
+        self.assertNotEqual(view.contents, view.clean)
+        for bad in ([], [[1]], [[1, 9999]], [["a", 1]]):
+            with self.subTest(bad=bad), self.assertRaises(InputError):
+                drawing_view("plan.pdf", pdf_bytes(), marks_px=bad)
+
+
+class TraceTests(unittest.TestCase):
+    content = (
+        b"BT /F1 10 Tf 60 106 Td (LINE A 150) Tj ET BT /F1 10 Tf 210 190 Td (LINE B 100) Tj ET 1 w "
+        b"40 100 m 300 100 l S 300 100 m 300 40 l S "  # line A with a corner
+        b"150 100 m 150 60 l S "  # its branch
+        b"200 20 m 200 200 l S "  # line B only crosses A
+        b"310 40 m 400 40 l S "  # beyond a 10 point break
+        b"3 w 40 100 m 40 200 l S"  # touches A but is a different style
+    )
+
+    def trace(self, **options):
+        return drawing_view("plan.pdf", pdf_with(self.content), trace_from=pixels(100, 100), **options).notes
+
+    def test_joins_touching_lines_but_not_crossings_or_other_styles(self):
+        notes = self.trace()
+        self.assertIn("3 joined segments", notes)
+        length = (260 + 60 + 40) / 72
+        self.assertIn(f"= {length:.2f} in", notes)
+        self.assertEqual(notes.split("Open ends: ")[1].split(".")[0].count("["), 3)
+        self.assertIn("LINE A 150", notes.split("Stored text within")[1])
+
+    def test_gap_is_crossed_only_when_allowed(self):
+        self.assertIn("4 joined segments", self.trace(trace_gap_px=40))
+        with self.assertRaisesRegex(InputError, "trace_gap_px"):
+            self.trace(trace_gap_px=5000)
+
+    def test_label_nearer_another_line_is_flagged(self):
+        content = b"BT /F1 10 Tf 60 122 Td (TAG 7) Tj ET 1 w 40 100 m 300 100 l S 40 118 m 300 118 l S"
+        notes = drawing_view("p.pdf", pdf_with(content), trace_from=pixels(200, 100)).notes
+        self.assertRegex(notes, r"\(another line is closer\): TAG 7")
+
+    def test_start_must_be_on_a_stored_line(self):
+        with self.assertRaisesRegex(InputError, "no stored line within"):
+            drawing_view("plan.pdf", pdf_with(self.content), trace_from=[1300, 60])
+        image = BytesIO()
+        Image.new("RGB", (50, 50), "white").save(image, "PNG")
+        with self.assertRaisesRegex(InputError, "needs a PDF or DXF"):
+            drawing_view("scan.png", image.getvalue(), trace_from=[5, 5])
+
+
+class DxfTests(unittest.TestCase):
+    @staticmethod
+    def build(document):
+        space = document.modelspace()
+        space.add_line((0, 0), (10, 0))
+        space.add_lwpolyline([(10, 0), (10, 5)])
+        space.add_text("BEAM ≥ B-1", height=0.3, dxfattribs={"insert": (2, 0.2), "color": 2})
+        space.add_mtext("two words", dxfattribs={"insert": (2, 4), "char_height": 0.3})
+        block = document.blocks.new("TAG")
+        block.add_text("IN BLOCK", height=0.3)
+        space.add_blockref("TAG", (6, 3))
+
+    def test_layout_shows_exact_text_and_drawing_coordinates(self):
+        view = drawing_view("plan.dxf", dxf_bytes(self.build))
+        texts = {line[2]: line for line in view.metadata["text_lines"]}
+        self.assertEqual(set(texts), {"BEAM ≥ B-1", "two words", "IN BLOCK"})
+        number = r"(-?\d+\.\d+)"
+        scale = re.search(rf"x = {number} \+ px \* {number} and y = {number} - py \* {number}", view.notes)
+        self.assertIsNotNone(scale)
+        x0, k, y0, _ = map(float, scale.groups())
+        left, _, _, _, bottom = texts["IN BLOCK"]
+        self.assertAlmostEqual(x0 + left * k, 6, places=2)
+        self.assertAlmostEqual(y0 - bottom * k, 3, places=2)
+        with Image.open(BytesIO(view.contents)) as image:
+            self.assertLess(image.convert("L").getextrema()[0], 100)
+
+        # The same coordinates let a line be traced around its corner.
+        start = [(5 - x0) / k, y0 / k]
+        self.assertIn("2 joined segments", drawing_view("plan.dxf", dxf_bytes(self.build), trace_from=start).notes)
+
+    def test_works_without_installed_fonts(self):
+        from engineering.common.visual_geometry import dxf_pages
+        from ezdxf.fonts import fonts
+
+        dxf_pages.dxf_to_pdf.cache_clear()
+        with patch.object(fonts, "font_manager", type(fonts.font_manager)()):
+            view = drawing_view("plan.dxf", dxf_bytes(self.build))
+        self.assertIn("IN BLOCK", {line[2] for line in view.metadata["text_lines"]})
+        dxf_pages.dxf_to_pdf.cache_clear()
+
+    def test_broken_or_empty_files_are_reported(self):
+        for source, message in ((b"not a drawing", "could not open DXF"), (dxf_bytes(lambda _: None), "nothing to draw")):
+            with self.subTest(message=message), self.assertRaisesRegex(InputError, message):
+                drawing_view("plan.dxf", source)
+
+
+class ScanTests(unittest.TestCase):
+    header = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
+
+    @staticmethod
+    def scan():
+        image = Image.new("RGB", (700, 200), "white")
+        ImageDraw.Draw(image).text((40, 60), "PIPE SIZE 150", fill="black", font=ImageFont.load_default(48))
+        stream = BytesIO()
+        image.save(stream, "PNG")
+        return stream.getvalue()
+
+    def view(self, result, crop=(0, 0, 700, 200)):
+        with tempfile.TemporaryDirectory() as root:
+            Path(root, "scan.png").write_bytes(self.scan())
+            session = LocalSession(root, "test")
+            agent = Agent(session)
+            agent.read_again = AsyncMock(return_value="SECOND")
+            if result is not None:
+                session.exec = AsyncMock(return_value=result)
+            arguments = {"path": "scan.png", **({"crop_px": list(crop)} if crop else {})}
+            return asyncio.run(agent.run_tool("view_image", arguments)), agent
+
+    def test_recognized_lines_use_source_pixels_and_flag_weak_numbers(self):
+        tsv = self.header + "5\t1\t1\t1\t1\t1\t20\t10\t9\t9\t95\tPIPE\n5\t1\t1\t1\t1\t2\t60\t10\t9\t9\t41\t150\n"
+        scan = read_scan(tsv, [100, 200, 300, 400], 2)
+        self.assertIn("[110,205] PIPE 150 (uncertain)", scan.notes)
+        self.assertTrue(scan.doubtful)
+        self.assertFalse(read_scan(tsv.replace("41", "96"), [0, 0, 9, 9], 1).doubtful)
+        self.assertTrue(read_scan(self.header, [0, 0, 9, 9], 1).doubtful)
+
+    def test_second_reading_is_automatic_only_for_doubtful_crops(self):
+        sure = {"exit_code": 0, "output": self.header + "5\t1\t1\t1\t1\t1\t20\t10\t9\t9\t95\tR150\n"}
+        weak = {"exit_code": 0, "output": sure["output"].replace("95", "30")}
+        missing = {"exit_code": 127, "output": ""}
+        for result, crop, expected in ((sure, True, 0), (weak, True, 1), (missing, True, 1), (weak, False, 0)):
+            with self.subTest(code=result["exit_code"], crop=crop, expected=expected):
+                text, agent = self.view(result, (0, 0, 700, 200) if crop else None)
+                self.assertEqual(agent.read_again.await_count, expected)
+                self.assertEqual("SECOND" in text, bool(expected))
+                if expected:
+                    self.assertEqual(agent.read_again.await_args.args[0], TRANSCRIBE)
+                self.assertEqual(agent.no_text_recognition, result is missing)
+
+    @unittest.skipUnless(shutil.which("tesseract"), "Tesseract is not installed")
+    def test_real_tesseract_reads_a_scan(self):
+        text, _ = self.view(None)
+        self.assertIn("PIPE SIZE 150", text)
+        self.assertEqual(list(Path("/tmp").glob("ple-view-*")), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -60,7 +60,7 @@ class PdfPageTests(unittest.TestCase):
         source = pdf_bytes()
         metadata, content = prepare_page_view(source)
         self.assertEqual(metadata["source_size_px"], [1440, 720])
-        left, top, text = metadata["text_lines"][0]
+        left, top, text, *_ = metadata["text_lines"][0]
         self.assertEqual(text, "PIPE 12.50 IN")
         # The crop starts part-way through the number, which must not become "2.50".
         metadata, content = prepare_page_view(source, 1, [left + 90, top - 30, left + 290, top + 30], 4)
@@ -73,7 +73,7 @@ class PdfPageTests(unittest.TestCase):
         for rotate in (0, 90, 180, 270):
             with self.subTest(rotate=rotate):
                 metadata, _ = prepare_page_view(pdf_bytes(rotate))
-                left, top, _ = next(line for line in metadata["text_lines"] if "SLOPE" in line[2])
+                left, top, *_ = next(line for line in metadata["text_lines"] if "SLOPE" in line[2])
                 width, height = metadata["source_size_px"]
                 box = [max(0, left - 20), max(0, top - 20), min(width, left + 20), min(height, top + 20)]
                 metadata, content = prepare_page_view(pdf_bytes(rotate), 1, box)
@@ -90,7 +90,7 @@ class PdfPageTests(unittest.TestCase):
 
     def test_reduced_overview_withholds_text_and_says_how_to_cover_the_sheet(self):
         notes = page_notes({
-            "page": 1, "page_count": 1, "crop_px": [0, 0, 7200, 4800], "text_lines": [(1, 1, "SECRET 5")],
+            "page": 1, "page_count": 1, "crop_px": [0, 0, 7200, 4800], "text_lines": [(1, 1, "SECRET 5", 9, 9)],
         })
         self.assertIn("reduced 4.0 times", notes)
         self.assertIn("5 x 3 crops", notes)
@@ -133,6 +133,12 @@ class PdfPageTests(unittest.TestCase):
 
 
 class DrawingImageTests(unittest.TestCase):
+    def setUp(self):
+        # These views have no text; without this they would ask the model for a second reading.
+        automatic = patch("harness.MAX_AUTOMATIC_READINGS", 0)
+        automatic.start()
+        self.addCleanup(automatic.stop)
+
     def test_large_photo_is_sent_as_jpeg_instead_of_refused(self):
         photo = BytesIO()
         Image.frombytes("RGB", (1500, 1200), random.Random(3).randbytes(1500 * 1200 * 3)).save(photo, "JPEG", quality=85)

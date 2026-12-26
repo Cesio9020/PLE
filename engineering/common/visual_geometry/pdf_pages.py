@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
-import ctypes
 from hashlib import sha256
 import math
 from typing import Any
 
+import numpy as np
+from PIL import Image
 import pypdfium2 as pdfium
 import pypdfium2.raw as pdfium_c
 
 from engineering.common.validation import InputError
 from engineering.common.visual_geometry.drawing_images import MAX_VIEW_PX, encode_view, image_box, view_zoom
+from engineering.common.visual_geometry.page_lines import TextLine, page_transform, stroked_segments
 
 # Crop coordinates refer to the page at this resolution, whatever the zoom.
 PAGE_DPI = 200
@@ -22,21 +24,23 @@ def is_pdf(source: bytes) -> bool:
     return b"%PDF-" in source[:1024]
 
 
-def _text_lines(page: pdfium.PdfPage, size: tuple[int, int], box: list[int]) -> list[tuple[int, int, str]]:
-    """Return (left, top, text) of every line with a character centred in a page-pixel box.
+def _text_lines(page: pdfium.PdfPage, size: tuple[int, int]) -> list[TextLine]:
+    """Return (left, top, text, right, bottom) of every stored line, in page pixels.
 
-    Lines are kept whole, because a value cut at the crop edge would look like a different value.
+    A line is split at wide gaps, so that separate labels in one row keep their own positions.
     """
     text_page = page.get_textpage()
-    x_px, y_px = ctypes.c_int(), ctypes.c_int()
-    lines: list[tuple[int, int, str]] = []
-    current: list[tuple[int, int, str]] = []
+    transform = page_transform(page, size)
+    lines: list[TextLine] = []
+    current: list[tuple[float, float, str]] = []
+    height = 0.0
 
     def finish() -> None:
-        visible = [item for item in current if not item[2].isspace()]
-        if any(box[0] <= x < box[2] and box[1] <= y < box[3] for x, y, _ in visible):
-            content = " ".join("".join(character for _, _, character in current).split())
-            lines.append((min(x for x, _, _ in visible), min(y for _, y, _ in visible), content))
+        content = " ".join("".join(character for _, _, character in current).split())
+        if content:
+            xs = [x for x, _, character in current if not character.isspace()]
+            ys = [y for _, y, character in current if not character.isspace()]
+            lines.append((round(min(xs)), round(min(ys)), content, round(max(xs)), round(max(ys))))
         current.clear()
 
     try:
@@ -47,21 +51,72 @@ def _text_lines(page: pdfium.PdfPage, size: tuple[int, int], box: list[int]) -> 
                 finish()
             elif character:
                 left, bottom, right, top = text_page.get_charbox(index)
-                # PDFium applies the page's rotation and crop box here.
-                pdfium_c.FPDF_PageToDevice(
-                    page, 0, 0, size[0], size[1], 0, (left + right) / 2, (bottom + top) / 2, x_px, y_px,
-                )
-                current.append((x_px.value, y_px.value, character))
+                x, y = transform @ ((left + right) / 2, (bottom + top) / 2, 1)
+                if not character.isspace():
+                    previous = next((item for item in reversed(current) if not item[2].isspace()), None)
+                    if previous and np.hypot(x - previous[0], y - previous[1]) > 3 * height:
+                        finish()
+                        previous = None
+                    size_px = max(right - left, top - bottom) * PAGE_DPI / 72
+                    height = max(height, size_px) if previous else size_px
+                current.append((x, y, character))
         finish()
     finally:
         text_page.close()
     return lines
 
 
+def _touches(line: TextLine, box: list[int]) -> bool:
+    return line[0] < box[2] and line[3] >= box[0] and line[1] < box[3] and line[4] >= box[1]
+
+
+def _open_page(document: pdfium.PdfDocument, page_number: object) -> tuple[pdfium.PdfPage, int, tuple[int, int]]:
+    count = len(document)
+    if page_number is None and count == 1:
+        page_number = 1
+    if isinstance(page_number, bool) or not isinstance(page_number, int) or not 1 <= page_number <= count:
+        raise InputError(f"page must be an integer from 1 to {count}")
+    document.init_forms()
+    page = document[page_number - 1]
+    width, height = (max(1, round(side * PAGE_DPI / 72)) for side in page.get_size())
+    return page, page_number, (width, height)
+
+
+def _render(page: pdfium.PdfPage, box: list[int], factor: float) -> Image.Image:
+    width, height = page.get_size()
+    points = 72 / PAGE_DPI
+    return page.render(scale=factor / points, crop=(
+        box[0] * points, max(0, height - box[3] * points), max(0, width - box[2] * points), box[1] * points,
+    )).to_pil().convert("RGB")
+
+
+def page_gray(source: bytes, page_number: int, box: list[int]) -> np.ndarray:
+    """Return part of a page at PAGE_DPI as gray levels."""
+    with pdfium.PdfDocument(source) as document:
+        page, _, _ = _open_page(document, page_number)
+        image = _render(page, box, 1).convert("L")
+        return np.asarray(image, dtype=np.float32)
+
+
+def page_strokes(
+    source: bytes, page_number: int, text_lines: list[TextLine] | None = None,
+) -> tuple[np.ndarray, np.ndarray, list[TextLine]]:
+    """Return a page's stroked segments, their styles and its stored text lines."""
+    with pdfium.PdfDocument(source) as document:
+        page, _, size = _open_page(document, page_number)
+        segments, styles = stroked_segments(page, size)
+        return segments, styles, _text_lines(page, size) if text_lines is None else text_lines
+
+
 def prepare_page_view(
     source: bytes, page_number: object = None, crop_px: object = None, zoom: int = 1,
+    text_lines: list[TextLine] | None = None,
 ) -> tuple[dict[str, Any], bytes]:
-    """Render one page or crop; zoom redraws vector detail instead of enlarging pixels."""
+    """Render one page or crop; zoom redraws vector detail instead of enlarging pixels.
+
+    Text lines that touch the crop are returned whole, because a value cut at its
+    edge would look like a different value. `text_lines` replaces the page's own.
+    """
     view_zoom(zoom, crop_px)
     try:
         document = pdfium.PdfDocument(source)
@@ -69,25 +124,16 @@ def prepare_page_view(
         raise InputError(f"could not open PDF: {exc}") from exc
     try:
         count = len(document)
-        if page_number is None and count == 1:
-            page_number = 1
-        if isinstance(page_number, bool) or not isinstance(page_number, int) or not 1 <= page_number <= count:
-            raise InputError(f"page must be an integer from 1 to {count}")
-        document.init_forms()
-        page = document[page_number - 1]
-        width_pt, height_pt = page.get_size()
-        size = (max(1, round(width_pt * PAGE_DPI / 72)), max(1, round(height_pt * PAGE_DPI / 72)))
+        page, page_number, size = _open_page(document, page_number)
         box = image_box(crop_px if crop_px is not None else [0, 0, *size], list(size), "crop_px")
         longest = max(box[2] - box[0], box[3] - box[1])
         if zoom > 1 and longest * zoom > MAX_VIEW_PX:
             raise InputError("zoomed crop must not exceed 1800 pixels per side; choose a smaller crop or zoom")
         factor = zoom if zoom > 1 else min(1, MAX_VIEW_PX / longest)
-        points = 72 / PAGE_DPI
-        image = page.render(scale=factor / points, crop=(
-            box[0] * points, max(0, height_pt - box[3] * points),
-            max(0, width_pt - box[2] * points), box[1] * points,
-        )).to_pil().convert("RGB")
-        lines = _text_lines(page, size, box)
+        image = _render(page, box, factor)
+        lines = [
+            line for line in (_text_lines(page, size) if text_lines is None else text_lines) if _touches(line, box)
+        ]
     except pdfium.PdfiumError as exc:
         raise InputError(f"could not render PDF page: {exc}") from exc
     finally:
@@ -118,7 +164,7 @@ def page_notes(metadata: dict[str, Any]) -> str:
     if reduction > 1.05:
         return notes + f"The area holds {len(lines)} stored text lines; crop to see them."
     shown, used = [], 0
-    for left, top, text in sorted(lines, key=lambda line: (line[1], line[0])):
+    for left, top, text, *_ in sorted(lines, key=lambda line: (round(line[1] / 8), line[0])):
         entry = f"[{left},{top}] {text}"
         if used + len(entry) > MAX_TEXT_CHARS:
             shown.append(f"({len(lines) - len(shown)} more lines; use a smaller crop)")

@@ -90,7 +90,7 @@ imports must use the new module paths.
 The former `engineering.common` drawing and IFC module imports remain available
 as compatibility aliases.
 
-`view_image` sends a PDF page, PNG or JPEG from the task container to the configured
+`view_image` sends a PDF page, DXF layout, PNG or JPEG from the task container to the configured
 multimodal model, either as an overview or a selected source-pixel crop
 `[left, top, right, bottom]`. The model can inspect at most four images per
 tool-call turn. Optional `zoom` 2 to 4 enlarges an explicitly selected crop;
@@ -105,6 +105,23 @@ crop are returned whole, so a value is not cut at its edge. Stored text can omit
 symbols or be hidden on the sheet, and scanned pages have none. An optional
 `second_reading` question is answered by a fresh call to the same model that sees
 only that view; agreement does not prove a reading is right.
+
+The viewer can also mark up the view it sends:
+
+- `grid` labels positions in source pixels.
+- `find_like_px` numbers symbols that match one framed example, in quarter turns at
+  the same size. Close and possible matches are shown apart. It is a candidate list,
+  not a count: other sizes, angles and covered symbols are missed, and look-alikes match.
+- `marks_px` numbers the agent's own points, to check a count for gaps and repeats.
+- `trace_from` follows stored PDF or DXF line work of one style from a point, joining
+  ends that touch and keeping mere crossings apart, and lists its ends, drawn length
+  and nearby text. It stops at breaks unless `trace_gap_px` spans them.
+
+DXF layouts are drawn as pages with substituted fonts; their text comes from the
+file. Views without stored text are read by Tesseract when the task container has it.
+When that is missing or unsure about a number, a crop gets a second reading
+automatically, at most 30 times per agent. These aids reduce misreadings; they do not
+verify a drawing.
 Visual interpretation and source applicability still need independent
 verification; this is not an OCR or drawing-completeness guarantee. The model
 endpoint must support image input, and image processing may increase usage cost.

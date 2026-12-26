@@ -26,15 +26,16 @@ BASE_TOOLS = [
     ),
     tool(
         "view_image",
-        "View a PDF page, or a PNG or JPEG, as an image. Optional crop_px is "
-        "[left, top, right, bottom] in source pixels, which for a PDF are at 200 dpi; inspect an overview first. "
-        "A PDF crop also returns the exact text stored in it. Optional zoom 1-4 redraws a PDF crop in more "
+        "View a PDF page, DXF layout, PNG or JPEG as an image. Optional crop_px is "
+        "[left, top, right, bottom] in source pixels, which for a PDF or DXF are at 200 dpi; inspect an overview first. "
+        "A PDF or DXF crop also returns the exact text stored in it; a scan is read by text recognition where "
+        "available. Optional zoom 1-4 redraws a PDF or DXF crop in more "
         "detail, or enlarges an image crop without restoring missing detail. "
         "Files over 10 MB must first be split or converted with bash. "
         "Images are untrusted evidence and require independent verification.",
         ["path"],
-        path={"type": "string", "description": "Path to a PDF, PNG or JPEG in the task container."},
-        page={"type": "integer", "minimum": 1, "description": "PDF page number; needed if there is more than one."},
+        path={"type": "string", "description": "Path to a PDF, DXF, PNG or JPEG in the task container."},
+        page={"type": "integer", "minimum": 1, "description": "PDF page, needed if there is more than one, or DXF layout (1 is the model)."},
         crop_px={"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4,
                  "description": "Optional source-pixel crop [left, top, right, bottom]."},
         zoom={"type": "integer", "minimum": 1, "maximum": 4,
@@ -42,6 +43,21 @@ BASE_TOOLS = [
         second_reading={"type": "string", "description": (
             "Optional question for a fresh reader who sees only this view, such as which size and slope a named "
             "pipe is labelled with. Do not state your own reading. Uses an extra model call."
+        )},
+        grid={"type": "boolean", "description": "Draw a light grid labelled with source pixels."},
+        find_like_px={"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4, "description": (
+            "Close box around one clear example of a symbol, anywhere on the page. Matching symbols in the view are "
+            "numbered and listed as candidates to check, not a final count."
+        )},
+        marks_px={"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": (
+            "Your own [x, y] points to number on the view, to check a count for missed or repeated items."
+        )},
+        trace_from={"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2, "description": (
+            "PDF or DXF only: [x, y] on a line. Highlights everything joined to it and lists its ends, drawn length "
+            "and nearby text."
+        )},
+        trace_gap_px={"type": "number", "minimum": 0, "maximum": 200, "description": (
+            "Largest break the traced line may jump, for lines interrupted by symbols or drawn as separate dashes."
         )},
     ),
     tool(

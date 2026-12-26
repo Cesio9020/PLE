@@ -10,9 +10,9 @@ from typing import Any
 import numpy as np
 from PIL import Image, UnidentifiedImageError
 from scipy.ndimage import maximum_filter
-from scipy.signal import fftconvolve
 
 from engineering.common.validation import InputError, check_keys, mapping, number, sequence, text
+from engineering.common.visual_geometry.template_match import correlation
 from engineering.electrical.device_takeoff.device_bom import _integer
 
 
@@ -81,23 +81,7 @@ def find_symbol_candidates(data: object, template_bytes: bytes, plan_bytes: byte
 
     template = _crop_png(template_bytes, template_box, "template")
     region = _crop_png(plan_bytes, search_box, "plan")
-    centered = template - template.mean(dtype=np.float64)
-    template_energy = float(np.sum(centered * centered, dtype=np.float64))
-    if template_energy <= 0:
-        raise InputError("template crop must contain contrast")
-    cross = fftconvolve(region, centered[::-1, ::-1], mode="valid")
-
-    def window_sum(pixels: np.ndarray) -> np.ndarray:
-        integral = np.pad(pixels, ((1, 0), (1, 0))).cumsum(axis=0, dtype=np.float64).cumsum(axis=1)
-        return integral[th:, tw:] - integral[:-th, tw:] - integral[th:, :-tw] + integral[:-th, :-tw]
-
-    sums = window_sum(region)
-    squares = window_sum(region * region)
-    variance = np.maximum(0, squares - sums * sums / (tw * th))
-    denominator = np.sqrt(variance * template_energy)
-    scores = np.full(cross.shape, -1.0, dtype=np.float64)
-    np.divide(cross, denominator, out=scores, where=denominator > 1e-8)
-    np.clip(scores, -1.0, 1.0, out=scores)
+    scores = correlation(region, template)
     peaks = (scores >= threshold) & (scores == maximum_filter(scores, size=2 * spacing + 1, mode="constant", cval=-1))
     ys, xs = np.nonzero(peaks)
     order = np.argsort(scores[ys, xs])[::-1]
