@@ -102,6 +102,10 @@ HARNESS_MODE = os.environ.get("HARNESS_MODE") or "full"
 if HARNESS_MODE not in ("full", "general"):
   raise ValueError("HARNESS_MODE must be full or general")
 CHECKLIST_PATH = "/tmp/requirements_checklist.md"
+REQUIRED_ROWS_PATH = "/tmp/required_rows.json"
+SCAN_SEC = 240
+SCAN_FILES = 400
+SCAN_BYTES = 150_000_000
 CHECKLIST_TURN = 15  # remind once if no checklist has been saved by this turn
 REVIEW_TOOLS = frozenset({"bash", "read_file", "view_image"})
 # How endpoints word an error saying the conversation no longer fits (xAI's:
@@ -623,6 +627,10 @@ sources conflict, follow the project's stated order of precedence and record the
 source file and clause or sheet, where the deliverable meets it, and status. Include every required file, format, sheet, \
 column, row set, exact name, unit, limit, load case, requested conclusion and requested action. Expand row sets fully, \
 for example every item at every level in every case, with names copied exactly from the source.
+- When a table must have a definite set of rows, also save {required} so that it can be checked automatically: a JSON \
+list of objects such as {{"file": "schedule.xlsx", "sheet": "Loads", "columns": ["Level", "Wall"], "combinations": \
+[["L1", "L2"], ["W-A", "W-B"]]}}, or with "rows": [["L1", "W-A"]] when not every combination applies. Copy the names \
+from the governing source, never from your own table.
 - Update the checklist as you work, and add requirements when you find them. It is kept when older parts of this \
 conversation are removed.
 
@@ -660,7 +668,8 @@ when there is one, and keep its sheets, headers, fields and order.
 hand. If no library is available, copy the structure of a supplied file that opens. Validate IFC models against the \
 schema with EXPRESS rules, and check their placement, connections and clashes against the source drawings.
 - Keep every number the same wherever it appears: calculations, schedules, drawings, models and reports.
-- Before you finish, reopen every file from its final location, or from inside the final archive. Go through the \
+- Before you finish, call check_deliverables and settle what it raises. Reopen every file from its final location, or \
+from inside the final archive. Go through the \
 checklist row by row against the saved files, recount the required rows, and correct what is missing or different.
 - When the task says how the result is checked (a time limit, a format, a test), check it that way yourself.
 
@@ -689,6 +698,12 @@ FIND_TOOLS = [
         ["tool", "arguments"],
         tool={"type": "string", "description": "The tool's exact name."},
         arguments={"type": "object"},
+    ),
+    tool(
+        "check_deliverables",
+        "Check your finished files automatically: missing or unreadable files, spreadsheet formulas and totals, values that "
+        "differ between files or from source tables, report numbers found in no source, required rows and open checklist items.",
+        [],
     ),
 ]
 
@@ -745,10 +760,14 @@ TRANSCRIBE = (
 SECOND_READING = "Second reading by a fresh reader of this view only"
 MAX_AUTOMATIC_READINGS = 40  # per agent, for scanned crops with numbers or doubtful text
 DRAWING_CHECK = (
-    "Before finishing: you viewed drawing sheets but never counted symbols with find_like_px or marks_px, or followed a"
+    "You viewed drawing sheets but never counted symbols with find_like_px or marks_px, or followed a"
     " line with trace_from. If any result depends on a count, or on which line, pipe, circuit or member a label belongs"
-    " to, check it now with those options and correct the deliverables. If none does, change nothing. Then give your"
-    " full final summary again."
+    " to, check it now with those options and correct the deliverables. If none does, change nothing."
+)
+SELF_CHECK = (
+    "Automatic checks of your finished files raised the points below. They compare text and numbers without understanding"
+    " them, so each is a place to look, not a proven error. Confirm each against the file and its governing source, correct"
+    " what is wrong, and leave what is right."
 )
 
 REVIEW_CHECKLIST = f"""The engineer's checklist may be at {CHECKLIST_PATH}. After making your own list, go through \
@@ -1174,6 +1193,34 @@ except (ValueError, RuntimeError, NotImplementedError, EOFError, zipfile.BadZipF
 except OSError as exc:
     result = {"status": "unverified", "detail": str(exc)}
 print(json.dumps(result))
+"""
+
+FILE_LIST_SCRIPT = """\
+import json, os, sys, time
+skip = {".git", "node_modules", "__pycache__", ".venv", "venv", "site-packages"}
+found, seen, truncated = {}, set(), False
+for root in json.loads(sys.argv[1]):
+    for folder, dirs, files in os.walk(root, followlinks=False):
+        dirs[:] = sorted(name for name in dirs if name not in skip and not name.startswith(".")
+                         and os.path.join(folder, name) != "/app/tools")
+        for name in sorted(files):
+            path = os.path.join(folder, name)
+            if name.startswith((".", "~$")) or os.path.islink(path):
+                continue
+            try:
+                info = os.stat(path)
+            except OSError:
+                continue
+            real = os.path.realpath(path)
+            if real not in seen:
+                seen.add(real)
+                found[path] = [info.st_size, info.st_mtime]
+            if len(found) >= 5000:
+                truncated = True
+                break
+        if truncated:
+            break
+print(json.dumps({"now": time.time(), "files": found, "truncated": truncated}))
 """
 
 TEMPLATE_SEARCH_SCRIPT = """\
@@ -1720,6 +1767,9 @@ class Agent:
     self.progress_checks = 0
     self.no_text_recognition = False
     self.automatic_readings = 0
+    self.sources: list[Any] = []  # project files as read at the start, tables only
+    self.source_numbers: set[str] = set()
+    self.started: float | None = None  # by the task container's clock
     self.sheets_viewed = 0
     self.sheets_checked = 0  # views that counted symbols or followed a line
 
@@ -1745,11 +1795,14 @@ class Agent:
         },
         {"role": "user", "content": self.session.instruction},
     ]
+    scan = await self.scan_sources()
+    if scan:
+      self.messages[1]["content"] += f"\n\n---\n{scan}"
     # head: the text of an answer cut off at the output limit
     nudges, head = 0, ""
     deliverables = named_deliverables(self.session.instruction)
     repairs, last_issues, reviewed, turns = 0, [], False, 0
-    drawings_checked = False
+    self_checked = False
     while True:
       left = self.session.time_left()
       if left is not None and left < self.finish_margin:
@@ -1791,12 +1844,17 @@ class Agent:
           continue
         if visible(reply.text) or nudges >= 2:
           answer = text or self.session.final_message
-          if self.sheets_viewed and not self.sheets_checked and not drawings_checked and (
-              left is None or left > self.finish_margin + REPAIR_MIN_SEC
-          ):
-            drawings_checked, nudges = True, 0
-            self.messages.append({"role": "user", "content": DRAWING_CHECK})
-            continue
+          if not self_checked and (left is None or left > self.finish_margin + REPAIR_MIN_SEC):
+            self_checked = True
+            points = await self.self_check(deliverables)
+            notes = [f"{SELF_CHECK}\n\n{points}"] if points else []
+            if self.sheets_viewed and not self.sheets_checked:
+              notes.append(DRAWING_CHECK)
+            if notes:
+              nudges = 0
+              notes.append("Then give your full final summary again, covering all deliverables and key results.")
+              self.messages.append({"role": "user", "content": "\n\n".join(notes)})
+              continue
           issues = await self.deliverable_issues(deliverables) if deliverables else []
           if issues and self.may_repair(repairs, issues, last_issues):
             repairs, last_issues = repairs + 1, issues
@@ -1815,7 +1873,7 @@ class Agent:
             continue
           if not reviewed:
             reviewed = True
-            findings = await self.review(answer)
+            findings = await self.review(answer, await self.self_check(deliverables))
             if findings:
               self.messages.append({
                   "role": "user",
@@ -1870,7 +1928,7 @@ class Agent:
     if not self.general:
       return SYSTEM.format(**fields)
     return GENERAL_SYSTEM.format(
-        **fields, checklist=CHECKLIST_PATH,
+        **fields, checklist=CHECKLIST_PATH, required=REQUIRED_ROWS_PATH,
         catalog="\n".join(
             f"- {group}: {', '.join(t['function']['name'] for t in tools)}"
             for group, tools in SPECIALIST_TOOLS.items()
@@ -1879,8 +1937,12 @@ class Agent:
 
   async def checklist(self) -> str:
     """Returns the saved requirements checklist, or an empty string."""
+    return await self.task_text(CHECKLIST_PATH)
+
+  async def task_text(self, path: str) -> str:
+    """Returns a text file from the task container, or an empty string."""
     try:
-      return (await self.session.read_file(CHECKLIST_PATH)).decode("utf-8", "replace").strip()
+      return (await self.session.read_file(path)).decode("utf-8", "replace").strip()
     except taskbridge.TaskError:
       return ""
 
@@ -1965,13 +2027,181 @@ class Agent:
         " it now with unfinished parts marked as unfinished, then improve it in place. Do not invent values."
     )
 
-  async def review(self, summary: str) -> str:
+  async def list_files(self) -> dict[str, Any]:
+    """Lists the project's files with their sizes and times, or returns no files."""
+    roots = list(dict.fromkeys(
+        root for root in [self.session.workdir, "/filesystem", "/app/files", "/app/output"] if root and root != "/"
+    ))
+    empty: dict[str, Any] = {"now": None, "files": {}, "truncated": False}
+    try:
+      result = await self.session.exec(
+          f"python3 -c {shlex.quote(FILE_LIST_SCRIPT)} {shlex.quote(json.dumps(roots))}", 60,
+      )
+      listing = json.loads(result.get("output") or "") if result.get("exit_code") == 0 else empty
+      return listing if isinstance(listing, dict) and isinstance(listing.get("files"), dict) else empty
+    except (taskbridge.TaskError, ValueError) as exc:
+      await self.session.log(f"file list unavailable: {taskbridge.error_label(exc)}")
+      return empty
+
+  async def read_documents(self, paths: dict[str, int], seconds: float) -> list[tuple[str, bytes, Any]]:
+    """Reads files and returns (path, contents, parsed document or None), within set limits."""
+    from engineering.common.self_check.documents import READABLE, read_document
+
+    chosen, total = [], 0
+    for path, size in paths.items():
+      if posixpath.splitext(path)[1].lower() in READABLE and 0 < size <= 9_000_000 and total + size <= SCAN_BYTES:
+        chosen.append(path)
+        total += size
+    clock = asyncio.get_running_loop().time
+    deadline, slots = clock() + seconds, asyncio.Semaphore(4)
+
+    async def read(path: str) -> tuple[str, bytes, Any] | None:
+      async with slots:
+        if clock() > deadline:
+          return None
+        try:
+          contents = await self.session.read_file(path)
+        except taskbridge.TaskError:
+          return None
+        try:
+          return path, contents, await asyncio.to_thread(read_document, path, contents)
+        # Damaged files are reported by the format checks; here they are only left out.
+        except Exception:  # pylint: disable=broad-exception-caught
+          return path, contents, None
+
+    results = await asyncio.gather(*(read(path) for path in chosen[:SCAN_FILES]))
+    return [result for result in results if result]
+
+  async def scan_sources(self) -> str:
+    """Reads the project files once and returns notes on documents that may not govern."""
+    from engineering.common.self_check.consistency import number_index
+    from engineering.common.self_check.current_documents import current_document_notes
+
+    listing = await self.list_files()
+    self.started = listing["now"]
+    if not listing["files"]:
+      return ""
+    left = self.session.time_left()
+    seconds = SCAN_SEC if left is None else min(SCAN_SEC, left * 0.05)
+    read = await self.read_documents({path: item[0] for path, item in listing["files"].items()}, seconds)
+    documents = [document for _, _, document in read if document is not None]
+    root = posixpath.commonpath([document.name for document in documents]) if len(documents) > 1 else ""
+    documents = [
+        document._replace(name=posixpath.relpath(document.name, root) if root else document.name) for document in documents
+    ]
+    self.source_numbers = await asyncio.to_thread(number_index, [self.session.instruction, *(d.text for d in documents)])
+    notes = await asyncio.to_thread(current_document_notes, documents)
+    # The text is no longer needed, and a large project would hold a lot of memory.
+    self.sources = [document._replace(text="") for document in documents if document.tables]
+    await self.session.log(f"project scan: {len(documents)} documents read")
+    return f"{notes}\nPaths are below {root}." if notes and root else notes
+
+  async def finished_files(self, deliverables: list[str]) -> list[tuple[str, bytes, Any]]:
+    """Reads the deliverables: the named files, what is beside them, and archive members."""
+    listing = await self.list_files()
+    changed = {
+        path: item[0] for path, item in listing["files"].items() if self.started is not None and item[1] >= self.started - 1
+    }
+    named = [await self.locate_output(name) for name in deliverables]
+    # A listed path can differ from the located one through a symbolic link.
+    listed = {
+        path for path in listing["files"] if path in named or any(path.endswith("/" + name.lstrip("/")) for name in deliverables)
+    }
+    folders = {posixpath.dirname(path) for path in listed}
+    if folders:
+      # Working files elsewhere are not deliverables.
+      changed = {
+          path: size for path, size in changed.items()
+          if path in listed or any(path.startswith(folder + "/") for folder in folders)
+      }
+    read = await self.read_documents(changed, 120)
+    for path in named:
+      if path.lower().endswith(".zip"):
+        try:
+          read += await asyncio.to_thread(self.archive_documents, await self.session.read_file(path))
+        except (taskbridge.TaskError, ValueError, OSError, zipfile.BadZipFile):
+          continue
+    return read
+
+  @staticmethod
+  def archive_documents(contents: bytes) -> list[tuple[str, bytes, Any]]:
+    """Reads the common documents inside a ZIP."""
+    from engineering.common.self_check.documents import READABLE, read_document
+
+    result, total = [], 0
+    with zipfile.ZipFile(io.BytesIO(contents)) as archive:
+      for member in archive.infolist()[:SCAN_FILES]:
+        total += member.file_size
+        if total > SCAN_BYTES:
+          break
+        if member.is_dir() or posixpath.splitext(member.filename)[1].lower() not in READABLE:
+          continue
+        payload = archive.read(member)
+        try:
+          document = read_document(member.filename, payload)
+        # Reported by the format checks.
+        except Exception:  # pylint: disable=broad-exception-caught
+          document = None
+        result.append((member.filename, payload, document))
+    return result
+
+  async def self_check(self, deliverables: list[str]) -> str:
+    """Returns points that automatic comparisons raise about the finished files, or an empty string."""
+    from engineering.common.self_check import consistency
+    from engineering.common.self_check.workbooks import workbook_issues
+
+    def compare(files: list[tuple[str, bytes, Any]], checklist: str, required: str) -> list[str]:
+      issues = []
+      documents = [document for _, _, document in files if document is not None]
+      if required:
+        rows = consistency.parse_required(required)
+        issues += (
+            [f"{REQUIRED_ROWS_PATH} is not valid JSON"] if rows is None else consistency.required_row_issues(rows, documents)
+        )
+      issues += consistency.checklist_issues(checklist)
+      for path, contents, document in files:
+        if document is not None and path.lower().endswith((".xlsx", ".xlsm")):
+          issues += workbook_issues(posixpath.basename(path), contents)
+      issues += consistency.conflicting_values(documents)
+      issues += [
+          f"{issue}. Confirm which one governs" for issue in consistency.conflicting_values(documents, self.sources)
+      ]
+      if self.source_numbers:
+        issues += consistency.untraced_numbers(documents, set(self.source_numbers))
+      return issues
+
+    try:
+      files = await self.finished_files(deliverables)
+      checklist = await self.checklist() if self.general else ""
+      required = await self.task_text(REQUIRED_ROWS_PATH) if self.general else ""
+      issues = await asyncio.to_thread(compare, files, checklist, required)
+    except taskbridge.Cancelled:
+      raise
+    # These checks are an extra; a failure in them must not stop a finished task.
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      await self.session.log(f"automatic checks unavailable: {taskbridge.error_label(exc)}")
+      return ""
+    await self.session.log(f"automatic checks: {len(files)} file(s), {len(issues)} point(s)")
+    return clip("\n".join(f"- {issue}" for issue in issues), 12_000)
+
+  async def check_deliverables(self) -> str:
+    """Runs the file checks and automatic comparisons on request."""
+    names = named_deliverables(self.session.instruction)
+    issues = await self.deliverable_issues(names) if names else []
+    points = await self.self_check(names)
+    listed = "\n".join([*(f"- {issue}" for issue in issues), *([points] if points else [])])
+    if not listed:
+      return "No points raised. This does not show that the work is complete or correct."
+    return f"{SELF_CHECK}\n\n{listed}"
+
+  async def review(self, summary: str, points: str = "") -> str:
     """Has the same model check the deliverables once in a fresh conversation.
 
     Skipped without a deadline or when little time or few tokens remain.
 
     Args:
       summary: The agent's final answer.
+      points: What the automatic checks still raise.
 
     Returns:
       The confirmed problems, or an empty string if there are none or the
@@ -1997,6 +2227,7 @@ class Agent:
             + (f"\n\nThe engineer opened {self.sheets_viewed} drawing views and used symbol counting or line tracing"
                f" in {self.sheets_checked} of them. Check any count or label assignment yourself."
                if self.sheets_viewed else "")
+            + (f"\n\nAutomatic checks still raise these points, which may be harmless:\n{points}" if points else "")
         )},
     ]
     await self.session.log("independent review started")
@@ -2689,7 +2920,7 @@ class Agent:
     """
     known_tools = {
         "bash", "read_file", "view_image", "write_file", "edit_file",
-        "mcp_find", "mcp_call", "find_engineering_tools", "run_engineering_tool",
+        "mcp_find", "mcp_call", "find_engineering_tools", "run_engineering_tool", "check_deliverables",
     }
     label = name if name in known_tools or name in ENGINEERING_DISPATCH else "other"
     await self.session.log(f"tool call: {label}")
@@ -2700,6 +2931,8 @@ class Agent:
         if name not in ENGINEERING_DISPATCH:
           return f"error: no specialist tool named {name!r}; use find_engineering_tools"
         await self.session.log(f"tool call: {name}")
+      if name == "check_deliverables":
+        return clip(await self.check_deliverables())
       if name == "find_engineering_tools":
         return clip(self.find_engineering_tools(str(args.get("query", ""))))
       if name == "mcp_call":

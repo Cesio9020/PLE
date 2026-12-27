@@ -225,6 +225,29 @@ Each future calculator should document its supported scope, required inputs
 and units, assumptions, and checks it does not perform. The harness must be
 able to complete tasks without calling an engineering calculator.
 
+### Automatic self-checks
+
+At the start, the harness reads common project files (up to 400 files, 150 MB and four
+minutes) and gives the agent a short list of apparent document versions, status words
+such as "draft", and statements that one document replaces another. It does not decide
+which document governs.
+
+Before the first answer is accepted, `engineering/common/self_check/` compares the
+finished files with each other and with the project files, and any points are sent back
+once. The final reviewer receives what is still raised. The checks cover:
+
+- values that differ between tables listing the same items, in deliverables or sources;
+- report numbers found in no project file and no other deliverable, which are often the
+  agent's own results and only need rechecking;
+- spreadsheet formulas without saved results, typed numbers among formulas, formulas
+  that break their column's pattern, wrong typed totals, text numbers and mixed units;
+- in the general mode, open checklist items and rows listed in
+  `/tmp/required_rows.json` that are missing, extra, repeated or named differently.
+
+In the general mode the agent can also call `check_deliverables` at any time. These are
+text and number comparisons that can miss errors and raise harmless points; they do not
+verify the engineering.
+
 ### Tool guides
 
 The `engineering/<discipline>/README.md` guides are part of the harness, not the

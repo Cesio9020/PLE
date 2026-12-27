@@ -26,7 +26,7 @@ MAX_MARKS = 500
 MAX_GAP = 200
 LARGE_SHEET_PX = 2400  # 12 inches: smaller pages are usually documents, not drawings
 SCAN_REACH = 2000
-_PDFIUM = Lock()  # PDFium is not thread-safe
+PDFIUM = Lock()  # PDFium is not thread-safe
 
 
 class DrawingView(NamedTuple):
@@ -139,7 +139,7 @@ def drawing_view(
     path: str, source: bytes, page: object = None, crop_px: object = None, zoom: int = 1, grid: bool = False,
     marks_px: object = None, trace_from: object = None, trace_gap_px: float = 0, find_like_px: object = None,
 ) -> DrawingView:
-    with _PDFIUM:
+    with PDFIUM:
         return _drawing_view(path, source, page, crop_px, zoom, grid, marks_px, trace_from, trace_gap_px, find_like_px)
 
 

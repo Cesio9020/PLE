@@ -329,7 +329,7 @@ class DrawingCheckTests(unittest.TestCase):
             agent = ScriptedAgent(LocalSession(root, "Count the valves."), [*script, "first", "second"])
             with patch("engineering.common.visual_geometry.drawing_view.LARGE_SHEET_PX", 1000):
                 response = asyncio.run(agent.run())
-        return response, sum(message["content"] == DRAWING_CHECK for message in agent.messages)
+        return response, sum(DRAWING_CHECK in str(message["content"]) for message in agent.messages)
 
     def test_unchecked_drawings_are_sent_back_once(self):
         self.assertEqual(self.run_agent({}), ("second", 1))
