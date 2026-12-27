@@ -23,9 +23,7 @@ from engineering.electrical.cable_design.shared_thermal_selection import optimiz
 from engineering.electrical.cable_design.voltage_drop import check_voltage_drop_circuit
 from engineering.electrical.cable_design.cable_pulling import check_cable_pull
 from engineering.electrical.cable_design.conveyance_route import check_conveyance_route
-from engineering.electrical.cable_design.conveyance_workbook import create_conveyance_workbook
 from engineering.electrical.cable_design.conveyance_geometry import analyze_conveyance_geometry
-from engineering.electrical.cable_design.conveyance_coverage import review_conveyance_coverage
 from engineering.electrical.cable_design.route_lengths import measure_dxf_routes
 from engineering.electrical.cable_design.route_coverage import check_route_coverage, route_coverage_source_paths
 from engineering.electrical.device_takeoff.device_bom import calculate_device_bom
@@ -283,29 +281,12 @@ TOOLS = [
         output_path={"type": "string", "description": "Path for JSON report."},
     ),
     tool(
-        "create_conveyance_workbook",
-        "Populate the issued conveyance workbook template from supplied records with live roll-up formulas. "
-        "Read engineering/electrical/README.md for inputs and limitations.",
-        ["input_path", "output_path"],
-        input_path={"type": "string", "description": "Path to workbook input YAML."},
-        output_path={"type": "string", "description": "Path for XLSX workbook."},
-    ),
-    tool(
         "analyze_conveyance_geometry",
         "Calculate tangencies and lengths of caller-classified bends on a selected DXF polyline "
         "and supplied terminal riser elbows; missing radii or riser lengths withhold dependent "
         "geometry and totals. Read engineering/electrical/README.md for scope.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to geometry YAML."},
-        output_path={"type": "string", "description": "Path for JSON report."},
-    ),
-    tool(
-        "review_conveyance_coverage",
-        "Check selected item, alternative, route, pull, takeoff and citation coverage in an issued "
-        "conveyance workbook; optionally screen a Markdown report for placeholders and selected content. "
-        "Read engineering/electrical/README.md for limitations.",
-        ["input_path", "output_path"],
-        input_path={"type": "string", "description": "Path to coverage YAML."},
         output_path={"type": "string", "description": "Path for JSON report."},
     ),
     tool(
@@ -691,23 +672,16 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
           f"cumulative voltage drop: {report['cumulative_drop_comparison']}\n"
           f"{contents}"
       )
-    if name in ("analyze_conveyance_geometry", "review_conveyance_coverage"):
+    if name == "analyze_conveyance_geometry":
       from engineering.common.validation import mapping, text
       raw = await self.session.read_file(args["input_path"])
       data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
-      source_key = "source_path" if name == "analyze_conveyance_geometry" else "workbook_path"
-      source_path = text(data.get(source_key), source_key)
-      report_path = (text(data["report_path"], "report_path")
-                     if name == "review_conveyance_coverage" and "report_path" in data else None)
-      protected = [args["input_path"], source_path] + ([report_path] if report_path else [])
+      source_path = text(data.get("source_path"), "source_path")
       if posixpath.normpath(self.path(args["output_path"])) in {
-          posixpath.normpath(self.path(path)) for path in protected
+          posixpath.normpath(self.path(path)) for path in (args["input_path"], source_path)
       }:
-        raise InputError("output_path must differ from input and source paths")
-      source = await self.session.read_file(source_path)
-      report_source = await self.session.read_file(report_path) if report_path else None
-      report = (analyze_conveyance_geometry(data, source) if name == "analyze_conveyance_geometry"
-                else review_conveyance_coverage(data, source, report_source))
+        raise InputError("output_path must differ from input paths")
+      report = analyze_conveyance_geometry(data, await self.session.read_file(source_path))
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)
       return clip(f"Wrote {size} bytes to {args['output_path']}\nChecker status: {report['status']}\n{contents}")
@@ -772,16 +746,6 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)
       return clip(f"Wrote {size} bytes to {args['output_path']}\nChecker status: {report['status']}\n{contents}")
-    if name == "create_conveyance_workbook":
-      from engineering.common.validation import mapping, text
-      raw = await self.session.read_file(args["input_path"])
-      data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
-      template = await self.session.read_file(text(data.get("template_path"), "template_path"))
-      contents = create_conveyance_workbook(data, template)
-      size = await self.session.write_file(args["output_path"], contents)
-      return (f"Wrote {size} bytes to {args['output_path']}\n"
-              "Checker status: partial; supplied records and formulas require independent review, "
-              "not a complete conveyance study.")
     if name == "aggregate_device_observations":
       from engineering.common.validation import mapping, text
       raw = await self.session.read_file(args["input_path"])

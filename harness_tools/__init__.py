@@ -154,9 +154,7 @@ TOOL_ORDER = [
     'check_voltage_drop_circuit',
     'check_cable_pull',
     'check_conveyance_route',
-    'create_conveyance_workbook',
     'analyze_conveyance_geometry',
-    'review_conveyance_coverage',
     'inspect_ufgs',
     'create_ufgs_docx',
     'review_ufgs_decisions',
@@ -221,6 +219,7 @@ TOOL_ORDER.append("review_mep_routes")
 TOOL_ORDER.append("review_cable_full_fault")
 TOOL_ORDER.append("review_roof_deck_zones")
 TOOL_ORDER.append("review_design_workflow")
+TOOL_ORDER.append("calculate_cost_buildup")
 
 _GROUPS = (common, civil, electrical, mechanical, structural)
 _definitions = {item['function']['name']: item for item in BASE_TOOLS}

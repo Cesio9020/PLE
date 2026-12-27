@@ -665,3 +665,36 @@ includes one supporting reference path per affected view. Cycles are handled.
 All endpoints must be listed; both tools use `input_path` and `output_path`.
 The tracer does not read or authenticate drawing evidence, establish graph
 completeness, classify comments, or determine the legal issue requirements.
+
+## Cost build-up
+
+`calculate_cost_buildup` adds a project's own percentages, factors, tiers and fixed
+amounts to direct costs. The order of `steps` and each `applies_to` decide the result,
+so take both from the governing document. This example is synthetic:
+
+```yaml
+currency: USD
+evidence: "Example estimating instructions, section 4"
+round_each_step_to: 2          # omit to keep full precision
+items:
+  - {id: "Pump room", amounts: {labor: 12000, material: 30000}, evidence: "Takeoff A"}
+  - {id: "Yard", amounts: {labor: 5000, equipment: 2500}, evidence: "Takeoff B"}
+steps:
+  - {name: "site overhead", rate: 0.08, applies_to: [labor], evidence: "4.1"}
+  - {name: "office overhead", rate: 0.05, applies_to: [direct, "site overhead"], evidence: "4.2"}
+  - {name: "escalation", factor: 1.03, applies_to: [subtotal], evidence: "4.3"}
+  - name: "bond"
+    applies_to: [subtotal]
+    tier_method: progressive   # or whole_amount
+    tiers: [{up_to: 25000, rate: 0.02}, {up_to: null, rate: 0.01}]
+    evidence: "4.4"
+  - {name: "permit", amount: 750, evidence: "4.5"}
+stated_totals: {project: 58000}
+```
+
+`direct` is an item's amounts together, and `subtotal` everything before the step.
+`rate: 0.08` is 8 percent; `factor: 1.03` adds 3 percent. Tiers and fixed amounts are
+worked out for the whole project and shared in proportion to each item's base.
+`stated_totals` compares figures already written for the project, an item or a step.
+The report gives every step's base, addition and running subtotal. It is arithmetic
+only: it does not check quantities, rates, order or whether a cost is included twice.

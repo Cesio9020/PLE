@@ -108,6 +108,15 @@ TOOLS = [
         output_path={"type": "string", "description": "Path for partial JSON review."},
     ),
     tool(
+        "calculate_cost_buildup",
+        "Apply a project's own additions, such as overhead, profit, escalation, contingency and bond, to direct costs "
+        "in the order and on the bases supplied, for each item and in total, and compare stated totals. "
+        "It has no built-in rates and does not verify them. See engineering/common/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to cost build-up YAML."},
+        output_path={"type": "string", "description": "Path for the JSON report."},
+    ),
+    tool(
         "extract_review_markups",
         "Reconcile a review-log XML with annotations in selected drawing PDFs and identify "
         "sheet-like text candidates. Optional caller-supplied view bounds locate candidates. "
@@ -155,6 +164,16 @@ async def review_register_citations(self: Any, data: Any, args: dict[str, Any], 
 
 
 async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..., str]) -> str:
+    if name == "calculate_cost_buildup":
+      from engineering.common.cost_buildup import calculate_cost_buildup
+
+      if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
+        raise InputError("output_path must differ from the input path")
+      raw = await self.session.read_file(args["input_path"])
+      report = calculate_cost_buildup(yaml.safe_load(raw.decode("utf-8")))
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(f"Wrote {size} bytes to {args['output_path']}\nChecker status: partial; arithmetic only.\n" + contents)
     if name == "review_numeric_records":
       from engineering.common.numeric_record_review import review_numeric_records
       from engineering.common.validation import mapping, text

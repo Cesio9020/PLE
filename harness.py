@@ -436,16 +436,10 @@ still require independent review; this does not establish full compliance.
 check_common_cable_constraints compares supplied grounding and terminal values without requiring a raceway.
 - check_cable_pull screens pulling tension and sidewall pressure for three single cables in \
 both directions, including optional vertical straights and approximate vertical bends; it does not approve the plan.
-- check_conveyance_route screens selected site segments and tree zones. create_conveyance_workbook \
-populates a provided template with supplied records and live cost formulas; neither completes the study.
-- analyze_conveyance_geometry derives tangent and arc lengths for a selected plan polyline. \
-review_conveyance_coverage checks selected workbook coverage and source-reference signals.
-For conveyance studies use the workbook generator and coverage screen when applicable; supply the final \
-Markdown report for placeholder and content signals, then independently \
-verify live formulas and all calculations; reconcile recommended alternative lengths with the selected route \
-and verify that structures and pulls follow it. Review the report itself: replace placeholders and include each \
-item's recommendation and the required alternative labor, rate and cost tables. Do not claim a complete \
-study when routes, pulls, sources or estimates remain provisional or missing.
+- check_conveyance_route screens selected site segments and tree zones, and analyze_conveyance_geometry derives \
+tangent and arc lengths for a selected plan polyline; neither completes a study.
+- calculate_cost_buildup applies overhead, profit, contingency, escalation, bond or similar additions in the order \
+and on the bases that the project prescribes. Supply every rate and base from the governing document; it has no defaults.
 - measure_dxf_routes measures selected straight DXF route polylines, with explicitly supplied vertical \
 lengths and termination allowances; it does not verify route selection or completeness.
 - check_route_coverage compares explicitly selected schedule rows, plan layers and riser callouts and \
