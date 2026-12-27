@@ -1206,7 +1206,7 @@ that zone's supplied allowable superimposed load. The structural margin is the
 minimum per-cell margin, and is `not_evaluated` if any cell has no single
 containing zone or a missing operating weight or zone allowable. Omitted or
 null weights and allowables are listed in `missing_inputs`; support pressure
-is still calculated when the operating weight is supplied. This implements the bounded S-401 zone/average-load check,
+is still calculated when the operating weight is supplied. This implements the bounded framing-zone/average-load check,
 not a beam analysis.
 
 The tool checks the rectangular clearance envelope of each cell against the
