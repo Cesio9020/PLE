@@ -28,6 +28,9 @@ class Table(NamedTuple):
     rows: list[list[Any]]
 
 
+LIST_HEADER = ["Property", "Value"]
+
+
 class Document(NamedTuple):
     name: str
     text: str
@@ -41,6 +44,24 @@ def _table(place: str, rows: list[list[Any]]) -> Table | None:
         if len(filled) >= 2 and all(isinstance(cell, str) for cell in filled) and index + 1 < len(rows):
             header = ["" if cell is None else " ".join(str(cell).split()) for cell in row]
             return Table(place, header, rows[index + 1:])
+    return None
+
+
+def _property_list(place: str, rows: list[list[Any]]) -> Table | None:
+    """Return a sheet of property names beside their values as a table."""
+    pairs = []
+    for row in rows:
+        filled = [cell for cell in row if cell not in (None, "")]
+        if not filled:
+            continue
+        if len(filled) > 4 or not isinstance(filled[0], str):
+            return None
+        if len(filled) >= 2:
+            pairs.append([" ".join(filled[0].split()), filled[1]])
+    names = {name.lower() for name, _ in pairs}
+    numbers = sum(isinstance(value, (int, float)) for _, value in pairs)
+    if len(pairs) >= 3 and len(names) == len(pairs) and numbers >= 0.4 * len(pairs):
+        return Table(place, LIST_HEADER, pairs)
     return None
 
 
@@ -80,7 +101,11 @@ def _workbook(payload: bytes) -> tuple[str, list[Table]]:
             lines += ["\t".join("" if cell is None else str(cell) for cell in row) for row in rows if any(
                 cell is not None for cell in row
             )]
-            tables.append(_table(sheet.title, rows))
+            listed = _property_list(sheet.title, rows)
+            tables.append(listed)
+            # A first row of two texts can be a heading or the first property, so keep both readings.
+            if listed is None or isinstance(listed.rows[0][1], str):
+                tables.append(_table(sheet.title, rows))
     finally:
         workbook.close()
     return "\n".join(lines), [table for table in tables if table]

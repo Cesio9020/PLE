@@ -236,9 +236,15 @@ Before the first answer is accepted, `engineering/common/self_check/` compares t
 finished files with each other and with the project files, and any points are sent back
 once. The final reviewer receives what is still raised. The checks cover:
 
-- values that differ between tables listing the same items, in deliverables or sources;
-- report numbers found in no project file and no other deliverable, which are often the
-  agent's own results and only need rechecking;
+- values that differ between tables listing the same items, in deliverables or sources.
+  Tables are matched by the items they contain, so headings, units and direction may
+  differ, and a file for one item is compared with a table of all items;
+- stated maxima, minima and totals that the related column does not support, and
+  sentences that contradict a table;
+- arithmetic written out in reports, which is recalculated, and report numbers that no
+  project file, other deliverable or shown arithmetic explains;
+- combinations missing from a nearly complete table, gaps in numbering, and items that a
+  source lists but the deliverable does not;
 - spreadsheet formulas without saved results, typed numbers among formulas, formulas
   that break their column's pattern, wrong typed totals, text numbers and mixed units;
 - in the general mode, open checklist items and rows listed in

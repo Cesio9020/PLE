@@ -11,11 +11,16 @@ import zipfile
 
 from openpyxl import Workbook
 
+from engineering.common.self_check.calculations import check_calculations
 from engineering.common.self_check.consistency import (
-    checklist_issues, conflicting_values, number_index, required_row_issues, untraced_numbers,
+    checklist_issues, number_index, report_numbers, required_row_issues,
 )
 from engineering.common.self_check.current_documents import current_document_notes
 from engineering.common.self_check.documents import Document, Table, read_document
+from engineering.common.self_check.quantities import heading, item_key, same_quantity
+from engineering.common.self_check.tables import (
+    conflicting_values, extremes, incomplete_grids, item_marks, items_left_out, listed_conflicts, prose_conflicts,
+)
 from engineering.common.self_check.workbooks import workbook_issues
 from harness import Agent, SELF_CHECK
 from tests.test_agent_loop import ScriptedAgent
@@ -92,8 +97,8 @@ class ConsistencyTests(unittest.TestCase):
         second = table("report.docx", ["PLANT", "Design Load, tons", "Notes"], ("Cup", "820", "z"), ("Lab", "1,070.0", "w"))
         issues = conflicting_values([first, second])
         self.assertEqual(len(issues), 1)
-        self.assertIn("cup, Design load (tons): 830 and 820", issues[0])
-        self.assertNotIn("lab", issues[0])
+        self.assertIn("CUP, Design load (tons) / Design Load, tons: 830 and 820", issues[0])
+        self.assertNotIn("LAB", issues[0])
         self.assertEqual(conflicting_values([first], [second])[0].count("disagree"), 1)
         self.assertEqual(conflicting_values([first]), [])
 
@@ -103,7 +108,7 @@ class ConsistencyTests(unittest.TestCase):
         second = table("b.xlsx", header, ("W1", "L1", 10.3), ("W1", "L2", 6.0), ("W2", "L1", 7))
         issues = conflicting_values([first, second])
         self.assertEqual(len(issues), 1)
-        self.assertIn("w1 / l2, Shear: 5.0 and 6.0", issues[0])
+        self.assertIn("W1 / L2, Shear: 5.0 and 6.0", issues[0])
         self.assertNotIn("10.3", issues[0])
 
     def test_report_numbers_are_traced_to_sources_and_other_files(self):
@@ -111,10 +116,131 @@ class ConsistencyTests(unittest.TestCase):
             Document("memo.docx", "Load 1,250 kN, factor 1.35, see 3.2.1, dated 2026-05-01. Result 47.31 and 888.", []),
             Document("calc.xlsx", "Result\t47.3099", []),
         ]
-        issues = untraced_numbers(documents, number_index(["The load is 1250 kN with 1.35."]))
+        issues = report_numbers(documents, number_index(["The load is 1250 kN with 1.35."]))
         self.assertEqual(len(issues), 1)
         self.assertIn("1 numbers", issues[0])
         self.assertIn("888", issues[0])
+
+    def test_tables_match_by_content_when_headings_differ(self):
+        made = table("report.xlsx", ["Mark", "Tonnage"], ("CT-1", 410), ("CT-2", 520), ("CT-3", 630), ("CT-4", 700), ("CT-5", 810))
+        source = table("criteria.csv", ["Equipment tag", "Design capacity"],
+                       ("CT-01", 410), ("CT-02", 520), ("CT-03", 640), ("CT-04", 700), ("CT-05", 810))
+        issues = conflicting_values([made], [source])
+        self.assertEqual(len(issues), 1)
+        self.assertIn("CT-3, Tonnage / Design capacity: 630 and 640", issues[0])
+        unrelated = table("b.csv", ["Equipment tag", "Year"], ("CT-01", 1), ("CT-02", 2), ("CT-03", 3), ("CT-04", 4), ("CT-05", 5))
+        self.assertEqual(conflicting_values([made], [unrelated]), [])
+
+    def test_units_and_direction_may_differ(self):
+        made = table("a.xlsx", ["Beam", "Shear (kN)", "Span (m)"], ("B-1", 100, 6.0), ("B-2", 200, 8.0))
+        same = table("b.xlsx", ["Beam", "Shear (kips)", "Span (ft)"], ("B-1", 22.5, 19.7), ("B-2", 45.0, 26.2))
+        self.assertEqual(conflicting_values([made, same]), [])
+        wrong = table("b.xlsx", ["Beam", "Shear (kips)"], ("B-1", 22.5), ("B-2", 60.0))
+        self.assertIn("B-2, Shear (kN) / Shear (kips): 200 and 60.0", conflicting_values([made, wrong])[0])
+        turned = table("c.xlsx", ["Property", "B-1", "B-2"], ("Shear (kN)", 100, 250), ("Span (m)", 6.0, 8.0))
+        self.assertIn("B-2, Shear (kN): 200 and 250", conflicting_values([made, turned])[0])
+
+    def test_plain_row_numbers_are_not_names(self):
+        first = table("a.xlsx", ["#", "Area"], ("1", 5), ("2", 6), ("Total", 11))
+        second = table("b.xlsx", ["#", "Area"], ("1", 9), ("2", 8), ("Total", 17))
+        self.assertEqual(conflicting_values([first, second]), [])
+
+    def test_names_units_and_quantities(self):
+        self.assertEqual({item_key(name) for name in ("CT-01", "ct 1", "CT1", "Ct.001")}, {"ct1"})
+        self.assertNotEqual(item_key("CT-10"), item_key("CT-1"))
+        self.assertEqual(heading("Qty. of Pipe (LF)"), heading("Pipe quantity [ft]")[:1] + ("lf",))
+        self.assertEqual(heading("Check in")[1], "")
+        self.assertEqual(heading("DesignLoad_tons"), (frozenset({"design", "load"}), "tons"))
+        self.assertEqual(heading("Shear (kN)"), (frozenset({"shear"}), "kn"))
+        self.assertEqual(heading("max_unit_shear_plf"), (frozenset({"maximum", "unit", "shear"}), "plf"))
+        self.assertTrue(same_quantity("10 ft", "3.05 m"))
+        self.assertFalse(same_quantity("10 ft", "3.5 m"))
+
+    def test_sentence_that_contradicts_a_table(self):
+        loads = table("a.xlsx", ["Plant", "Design load (tons)"], ("CUP", 820), ("LAB", 1070))
+        for text, expected in (
+            ("The CUP design load is 830 tons.", 1), ("The CUP design load is 820 tons.", 0),
+            ("The CUP and LAB design loads are 830 tons.", 0), ("The CUP opened in 1998.", 0),
+        ):
+            with self.subTest(text=text):
+                memo = Document("memo.docx", text, [])
+                self.assertEqual(len(prose_conflicts([loads, memo], {"memo.docx"})), expected)
+
+    def test_missing_rows_are_found_without_a_list(self):
+        rows = [(wall, station, 1.5) for wall in ("W1", "W2", "W3") for station in (0, 10, 20, 30)]
+        made = table("shear.xlsx", ["Wall", "Station", "Shear"], *(row for row in rows if row[:2] != ("W2", 20)))
+        self.assertIn("1 of 12 combinations of Wall and Station have no row, such as W2 / 20", incomplete_grids([made])[0])
+        self.assertEqual(incomplete_grids([table("shear.xlsx", ["Wall", "Station", "Shear"], *rows)]), [])
+        numbered = table("piles.csv", ["Pile", "Load"], *((f"P-{n}", 5) for n in range(1, 9) if n != 6))
+        self.assertIn("P1 to P8 skips P6", incomplete_grids([numbered])[0])
+
+    def test_lists_of_different_lengths_are_not_gaps(self):
+        rows = [("P1", n) for n in range(1, 11)] + [("P2", n) for n in range(1, 9)]
+        self.assertEqual(incomplete_grids([table("a.csv", ["Package", "Order"], *rows)]), [])
+        rows.remove(("P2", 4))
+        self.assertIn("P2 / 4", incomplete_grids([table("a.csv", ["Package", "Order"], *rows)])[0])
+
+    def test_property_list_for_one_item_is_compared_with_the_table_of_all(self):
+        payload = workbook([["DesignWetBulb_F", 74], ["DesignLoad_tons", 830], ["Range_F", 7.5]], "DesignPoint")
+        made = [read_document("CALC_CUP.xlsx", payload), read_document("CALC_LAB.xlsx", payload)]
+        source = table("criteria.docx", ["Plant", "Design block load (tons)"], ("CUP", "820.0"), ("LAB", "830.0"))
+        issues = listed_conflicts(made, [source])
+        self.assertEqual(len(issues), 1)
+        self.assertIn("DesignLoad_tons is 830, Design block load (tons) for CUP is 820.0", issues[0])
+
+    def test_one_form_filled_in_for_different_things_is_not_a_conflict(self):
+        header = ["Method", "Annual"]
+        first = table("CALC_CUP.xlsx", header, ("Evaporation", 6046), ("Drift", 5.6), ("Cycles", 3), ("Index", 1.5))
+        second = table("CALC_LAB.xlsx", header, ("Evaporation", 9161), ("Drift", 6.8), ("Cycles", 3), ("Index", 1.5))
+        self.assertEqual(conflicting_values([first, second]), [])
+        copied = table("report.docx", header, ("Evaporation", 6064), ("Drift", 5.6), ("Cycles", 3), ("Index", 1.5), ("Other", 2))
+        original = table("CUP.xlsx", header, ("Evaporation", 6046), ("Drift", 5.6), ("Cycles", 3), ("Index", 1.5), ("Other", 2))
+        self.assertIn("6046 and 6064", conflicting_values([original, copied])[0])
+
+    def test_stated_maximum_must_match_its_column(self):
+        shears = table("a.xlsx", ["Wall", "unit_shear_plf"], *((f"W{n}", n * 100.0) for n in range(1, 6)))
+        for stated, expected in ((60.4, 1), (500, 0), (505, 0)):
+            with self.subTest(stated=stated):
+                summary = table("a.xlsx", ["Level", "max_unit_shear_plf"], ("L1", 100), ("L2", stated), place="Mesh")
+                self.assertEqual(len(extremes([shears, summary])), expected)
+        water = table("b.xlsx", ["Zone", "Applied water"], ("A", 1.0), ("B", 2.0), ("C", 3.0), ("All", 6.0))
+        total = table("b.xlsx", ["Basis", "Total applied water"], ("Year", 6.0), ("Limit", 6.0), place="Sum")
+        self.assertEqual(extremes([water, total]), [])
+
+    def test_items_listed_only_in_a_source(self):
+        made = table("schedule.xlsx", ["Footing", "Size"], *((f"F-{n}", 2) for n in range(1, 8)))
+        source = table("grid.csv", ["Mark", "Column"], *((f"F-{n}", "C") for n in range(1, 10)))
+        self.assertIn("grid.csv (Loads) lists 7 of these items and also F-8, F-9", items_left_out([made], [source], {})[0])
+        marks = {"plan.pdf": item_marks("Footings F-1 F-2 F-3, F-4; F-5 F-6 F-7 F-8 see S-101")}
+        issue = items_left_out([made], [], marks)[0]
+        self.assertIn("plan.pdf lists 7 of these items and also F-8.", issue)
+        self.assertEqual(items_left_out([made], [], {"plan.pdf": item_marks("Footings F-1 F-2 F-90")}), [])
+        panels = {"walls.pdf": item_marks("Panels F-1 F-2 F-3 F-4 F-5 F-6 F-7 F-8")}
+        self.assertEqual(items_left_out([made], [], panels), [])
+
+    def test_report_arithmetic(self):
+        for text, confirmed, wrong in (
+            ("16/(1 + 0.92) x log10[(1,850 + 900)/1,850] = 1.435 in", {"1.435"}, 0),
+            ("q = 0.5 × 120 × 3 = 180 psf", {"180"}, 0), ("d = π × 0.5²/4 = 0.196 m2", {"0.196"}, 0),
+            ("30/40 = 75%", {"75"}, 0), ("2(3 + 4) = 14", {"14"}, 0), ("208 - 58 = 160", set(), 1),
+            ("12 ft x 3 ft = 40 sf", set(), 1), ("5 ft + 6 in = 5.5 ft", set(), 0), ("200 kN × 1.5 = 0.3 MN", set(), 0),
+            ("see 3.2.1 = 4", set(), 0), ("a = b + c = 5", set(), 0), ("1/0 = 5", set(), 0),
+        ):
+            with self.subTest(text=text):
+                found = check_calculations(text)
+                self.assertEqual((found[0], len(found[1])), (confirmed, wrong), found)
+
+    def test_explained_results_are_not_listed(self):
+        memo = Document("memo.docx", (
+            "Settlement: 12.5 x 0.434 = 5.425 inches.\nThis exceeds the 1.0 inch limit by 4.425 inches (5.425 inches).\n"
+            "The bearing pressure is 7.77 ksf."
+        ), [])
+        issues = report_numbers([memo], {"12.5", "0.434", "1.0"})
+        self.assertEqual(len(issues), 1)
+        self.assertIn("1 numbers", issues[0])
+        self.assertIn("7.77", issues[0])
+        wrong = Document("memo.docx", "Trees: 208 - 58 = 160 needed.", [])
+        self.assertIn("208 - 58 = 160, but it works out to 150", report_numbers([wrong], {"208", "58", "160"})[0])
 
     def test_required_rows_report_missing_and_misspelled_names(self):
         made = table("shear.xlsx", ["Wall", "Level", "V"], ("W A", "L1", 1), ("W-B", "L1", 2), ("W-B", "L2", 2))
@@ -180,7 +306,7 @@ class AgentSelfCheckTests(unittest.TestCase):
         self.assertIn("Spec_Rev1.md | ", agent.messages[1]["content"])
         sent = [str(m["content"]) for m in agent.messages if SELF_CHECK in str(m["content"])]
         self.assertEqual(len(sent), 1)
-        self.assertIn("cup, Load: 830 and 820", sent[0])
+        self.assertIn("CUP, Load: 830 and 820", sent[0])
         self.assertNotIn("scratch", sent[0])
         self.assertNotIn("830", "\n".join(agent.session.logs))
 
@@ -193,7 +319,7 @@ class AgentSelfCheckTests(unittest.TestCase):
                 return "first"
 
             agent, _ = self.run_agent(root, "Save it as pack.zip.", write, "second")
-        self.assertTrue(any("w2, Shear: 6 and 7" in str(m["content"]) for m in agent.messages))
+        self.assertTrue(any("W2, Shear: 6 and 7" in str(m["content"]) for m in agent.messages))
 
     def test_clean_work_costs_no_extra_turn_and_failures_are_tolerated(self):
         for broken in (False, True):

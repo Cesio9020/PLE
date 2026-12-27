@@ -1769,6 +1769,7 @@ class Agent:
     self.automatic_readings = 0
     self.sources: list[Any] = []  # project files as read at the start, tables only
     self.source_numbers: set[str] = set()
+    self.source_marks: dict[str, tuple[set[str], set[str]]] = {}  # item names and words of sources other than spreadsheets
     self.started: float | None = None  # by the task container's clock
     self.sheets_viewed = 0
     self.sheets_checked = 0  # views that counted symbols or followed a line
@@ -2076,6 +2077,7 @@ class Agent:
     """Reads the project files once and returns notes on documents that may not govern."""
     from engineering.common.self_check.consistency import number_index
     from engineering.common.self_check.current_documents import current_document_notes
+    from engineering.common.self_check.tables import item_marks
 
     listing = await self.list_files()
     self.started = listing["now"]
@@ -2091,6 +2093,10 @@ class Agent:
     ]
     self.source_numbers = await asyncio.to_thread(number_index, [self.session.instruction, *(d.text for d in documents)])
     notes = await asyncio.to_thread(current_document_notes, documents)
+    self.source_marks = {
+        document.name: marks for document in documents
+        if not document.name.lower().endswith((".xlsx", ".xlsm", ".csv")) and len((marks := item_marks(document.text))[0]) >= 4
+    }
     # The text is no longer needed, and a large project would hold a lot of memory.
     self.sources = [document._replace(text="") for document in documents if document.tables]
     await self.session.log(f"project scan: {len(documents)} documents read")
@@ -2147,7 +2153,7 @@ class Agent:
 
   async def self_check(self, deliverables: list[str]) -> str:
     """Returns points that automatic comparisons raise about the finished files, or an empty string."""
-    from engineering.common.self_check import consistency
+    from engineering.common.self_check import consistency, tables
     from engineering.common.self_check.workbooks import workbook_issues
 
     def compare(files: list[tuple[str, bytes, Any]], checklist: str, required: str) -> list[str]:
@@ -2162,12 +2168,17 @@ class Agent:
       for path, contents, document in files:
         if document is not None and path.lower().endswith((".xlsx", ".xlsm")):
           issues += workbook_issues(posixpath.basename(path), contents)
-      issues += consistency.conflicting_values(documents)
-      issues += [
-          f"{issue}. Confirm which one governs" for issue in consistency.conflicting_values(documents, self.sources)
-      ]
+      issues += tables.conflicting_values(documents)
+      issues += [f"{issue}. Confirm which one governs" for issue in tables.conflicting_values(documents, self.sources)]
+      issues += tables.listed_conflicts(documents, self.sources)
+      issues += tables.extremes(documents)
+      issues += tables.prose_conflicts(
+          documents, {d.name for d in documents if posixpath.splitext(d.name)[1].lower() in consistency.PROSE},
+      )
+      issues += tables.incomplete_grids(documents)
+      issues += tables.items_left_out(documents, self.sources, self.source_marks)
       if self.source_numbers:
-        issues += consistency.untraced_numbers(documents, set(self.source_numbers))
+        issues += consistency.report_numbers(documents, set(self.source_numbers))
       return issues
 
     try:

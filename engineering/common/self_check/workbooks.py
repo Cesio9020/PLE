@@ -10,20 +10,11 @@ from openpyxl import load_workbook
 from openpyxl.formula.translate import Translator
 from openpyxl.utils import get_column_letter
 
+from engineering.common.self_check.quantities import UNITS, unit_of
+
 MAX_CELLS = 200_000
 SHOWN = 6
 TOTAL = re.compile(r"^\s*(?:grand |sub[- ]?)?total\b|^\s*sum\b", re.I)
-UNITS = {
-    unit: kind for kind, units in {
-        "length": ("mm", "cm", "m", "km", "in", "ft", "lf", "mi"),
-        "area": ("mm2", "m2", "sf", "ft2", "sqft", "ac", "ha", "in2"),
-        "force": ("n", "kn", "mn", "lb", "lbf", "kip", "kips"),
-        "stress": ("pa", "kpa", "mpa", "gpa", "psi", "ksi", "psf", "ksf"),
-        "flow": ("l/s", "m3/h", "m3/s", "gpm", "cfs", "cfm"),
-        "power": ("w", "kw", "mw", "hp"), "voltage": ("v", "kv"), "current": ("a", "ka"),
-        "temperature": ("c", "f", "°c", "°f"),
-    }.items() for unit in units
-}
 MEASURE = re.compile(r"^\s*[-+]?[\d,]*\.?\d+\s*([a-z°][a-z0-9°/]*)\s*$", re.I)
 
 
@@ -74,9 +65,9 @@ def workbook_issues(name: str, payload: bytes) -> list[str]:
             kinds: dict[str, set[str]] = {}
             for value in shown:
                 match = MEASURE.match(value) if isinstance(value, str) else None
-                unit = match.group(1).lower() if match else ""
-                if unit in UNITS:
-                    kinds.setdefault(UNITS[unit], set()).add(unit)
+                unit = unit_of(match.group(1)) if match else ""
+                if unit:
+                    kinds.setdefault(UNITS[unit][0], set()).add(unit)
             filled = sum(value is not None for value in shown[1:])
             measures = sum(isinstance(value, str) and bool(MEASURE.match(value)) for value in shown)
             if measures < 3 or measures < 0.8 * filled:
