@@ -17,6 +17,7 @@ from engineering.common.self_check.consistency import (
 )
 from engineering.common.self_check.current_documents import current_document_notes
 from engineering.common.self_check.documents import Document, Table, read_document
+from engineering.common.self_check.names import name_mismatches, official_names
 from engineering.common.self_check.quantities import heading, item_key, same_quantity
 from engineering.common.self_check.tables import (
     conflicting_values, extremes, incomplete_grids, item_marks, items_left_out, listed_conflicts, prose_conflicts,
@@ -61,6 +62,51 @@ class CurrentDocumentTests(unittest.TestCase):
             Document("contract.pdf", "This Agreement supersedes all prior negotiations.", []),
             Document("guide.pdf", "Supersedes: None", []),
         ]), "")
+
+
+class NameTests(unittest.TestCase):
+    walls = table("panels.xlsx", ["panel_mark", "wall_line"], ("P1", "S"), ("P2", "E"), ("P3", "N1"), ("P4", "N2"), ("P5", "W"))
+
+    def test_names_and_statements_come_from_current_documents(self):
+        notes = official_names([
+            self.walls,
+            table("archive/panels_SUPERSEDED.xlsx", ["wall_line"], ("OLD1",), ("OLD2",), ("OLD3",)),
+            table("log.csv", ["Material", "Result"], ("steel", "ok"), ("steel", "ok"), ("wood", "bad")),
+            Document("criteria.pdf", (
+                "The wall lines are identified S (south), E (east), N1 (north) and\nN2 (notch). Work is identified as good. "
+                "Give one row per wall line and station."
+            ), []),
+            Document("standard.pdf", "Give one row per sheet. " + "x" * 200_000, []),
+        ], {})
+        self.assertIn("- wall_line: S, E, N1, N2, W [panels.xlsx (Loads)]", notes)
+        self.assertIn("The wall lines are identified S (south), E (east), N1 (north) and N2 (notch).", notes)
+        self.assertIn("one row per wall line and station", notes)
+        for absent in ("OLD1", "steel", "good", "per sheet"):
+            self.assertNotIn(absent, notes)
+        self.assertEqual(official_names([Document("a.txt", "Nothing here.", [])], {}), "")
+
+    def test_a_shortened_name_is_found_between_sheets_and_against_the_source(self):
+        header = ["line", "shear"]
+        piers = table("out.xlsx", header, ("S", 1), ("E", 2), ("N1", 3), ("N2", 4), ("W", 5), place="Piers")
+        wrong = table("out.xlsx", header, ("S", 1), ("E", 2), ("N", 3), ("W", 5), place="Shears")
+        issues = "\n".join(name_mismatches([piers, wrong], [self.walls]))
+        self.assertIn("(Shears), column line, uses N, which out.xlsx (Piers) does not have, and leaves out N1, N2", issues)
+        self.assertIn("uses N, not in wall_line of panels.xlsx (Loads), which also has N1, N2", issues)
+        self.assertEqual(name_mismatches([piers], [self.walls]), [])
+
+    def test_shorter_lists_and_names_split_over_sources_are_fine(self):
+        part = table("out.xlsx", ["line", "note"], ("S", 1), ("E", 2))
+        self.assertEqual(name_mismatches([part], [self.walls]), [])
+        halves = [table(f"{n}.csv", ["sheet", "no"], *((name, 1) for name in names))
+                  for n, names in enumerate((("A-1", "A-2", "A-3"), ("B-1", "B-2", "B-3")))]
+        whole = table("index.csv", ["sheet", "no"], ("A-1", 1), ("A-2", 1), ("A-3", 1), ("B-1", 1), ("B-2", 1))
+        self.assertEqual(name_mismatches([whole], halves), [])
+
+    def test_times_quantities_and_paired_columns_are_not_names(self):
+        log = table("log.xlsx", ["Site arrival", "Pipe size (mm)"], ("06:12", "—"), ("06:24", "50-60"), ("07:01", "70-80"))
+        self.assertEqual(official_names([log], {}), "")
+        pipes = table("pipes.xlsx", ["From node", "Node"], ("S-1", "S-2"), ("S-2", "S-3"), ("S-3", "S-4"))
+        self.assertEqual(name_mismatches([pipes], []), [])
 
 
 class WorkbookTests(unittest.TestCase):

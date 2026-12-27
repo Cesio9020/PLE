@@ -2077,6 +2077,7 @@ class Agent:
     """Reads the project files once and returns notes on documents that may not govern."""
     from engineering.common.self_check.consistency import number_index
     from engineering.common.self_check.current_documents import current_document_notes
+    from engineering.common.self_check.names import official_names
     from engineering.common.self_check.tables import item_marks
 
     listing = await self.list_files()
@@ -2097,6 +2098,8 @@ class Agent:
         document.name: marks for document in documents
         if not document.name.lower().endswith((".xlsx", ".xlsm", ".csv")) and len((marks := item_marks(document.text))[0]) >= 4
     }
+    named = await asyncio.to_thread(official_names, documents, self.source_marks)
+    notes = "\n\n".join(filter(None, (notes, named)))
     # The text is no longer needed, and a large project would hold a lot of memory.
     self.sources = [document._replace(text="") for document in documents if document.tables]
     await self.session.log(f"project scan: {len(documents)} documents read")
@@ -2153,7 +2156,7 @@ class Agent:
 
   async def self_check(self, deliverables: list[str]) -> str:
     """Returns points that automatic comparisons raise about the finished files, or an empty string."""
-    from engineering.common.self_check import consistency, tables
+    from engineering.common.self_check import consistency, names, tables
     from engineering.common.self_check.workbooks import workbook_issues
 
     def compare(files: list[tuple[str, bytes, Any]], checklist: str, required: str) -> list[str]:
@@ -2165,6 +2168,7 @@ class Agent:
             [f"{REQUIRED_ROWS_PATH} is not valid JSON"] if rows is None else consistency.required_row_issues(rows, documents)
         )
       issues += consistency.checklist_issues(checklist)
+      issues += names.name_mismatches(documents, self.sources)
       for path, contents, document in files:
         if document is not None and path.lower().endswith((".xlsx", ".xlsm")):
           issues += workbook_issues(posixpath.basename(path), contents)

@@ -229,8 +229,9 @@ able to complete tasks without calling an engineering calculator.
 
 At the start, the harness reads common project files (up to 400 files, 150 MB and four
 minutes) and gives the agent a short list of apparent document versions, status words
-such as "draft", and statements that one document replaces another. It does not decide
-which document governs.
+such as "draft", and statements that one document replaces another. It also lists the names
+that current project tables give to walls, equipment, sheets and similar items, with
+statements about naming and required rows. It does not decide which document governs.
 
 Before the first answer is accepted, `engineering/common/self_check/` compares the
 finished files with each other and with the project files, and any points are sent back
@@ -239,6 +240,8 @@ once. The final reviewer receives what is still raised. The checks cover:
 - values that differ between tables listing the same items, in deliverables or sources.
   Tables are matched by the items they contain, so headings, units and direction may
   differ, and a file for one item is compared with a table of all items;
+- names that differ from the same kind of name in another sheet or in the project's tables,
+  such as `N` where the project has `N1` and `N2`;
 - stated maxima, minima and totals that the related column does not support, and
   sentences that contradict a table;
 - arithmetic written out in reports, which is recalculated, and report numbers that no
