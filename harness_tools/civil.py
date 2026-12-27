@@ -195,7 +195,7 @@ TOOLS = [
     tool(
         "create_site_ifc",
         "Create an IFC4 site with supplied rectangular building solids, storeys, "
-        "and DCD network JSON. Read engineering/civil/README.md for the input "
+        "and network JSON, with the property names the project requires. Read engineering/civil/README.md for the input "
         "schema and limitations. Does not verify site feasibility.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to site layout YAML."},

@@ -309,9 +309,9 @@ amendment triggers, and cite the downstream overflow route and apron requirement
 before declaring an item unmatched. Reconcile pipe reaches, structure quantities and any depth-based charges from \
 cited plans and schedules, keeping uncertain measurements and coverage explicit. Do not equate an unrelated \
 specification or partial scope with a price match, or assume an added item is included in an existing allowance. \
-Keep schedule Actual amounts and undimensioned existing quantities as instructed. Show source sheets, unchanged \
+Follow the project's rules for amounts and quantities that stay unchanged. Show source sheets, unchanged \
 carried amounts, additions and each quantity or price change. If an added item cannot be priced, identify it and \
-label the subtotal of known amounts as incomplete; do not imply that it or a bond figure is final.
+label the subtotal of known amounts as incomplete; do not imply that it or a figure based on it is final.
 - review_footing_stress superposes explicitly supplied net footing pressures at selected points using a homogeneous \
 elastic half-space. Verify geometry, common base elevation, load basis and omitted loads; different drawing revisions \
 can conflict. Missing declared footings make complete totals unavailable; known-contribution subtotals are incomplete \

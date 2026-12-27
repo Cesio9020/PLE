@@ -26,7 +26,7 @@ def check_site_design(data: object) -> dict[str, Any]:
     data = mapping(data, "input")
     check_keys(data, {"layout", "criteria"}, {"layout", "criteria"}, "input")
     layout = mapping(data["layout"], "layout")
-    create_site_ifc(layout)
+    create_site_ifc(layout, layout_only=True)
     criteria = mapping(data["criteria"], "criteria")
     keys = {"evidence", "inventory_complete", "connectivity", "separation", "retention", "cost", "sightlines"}
     check_keys(criteria, keys, keys, "criteria")

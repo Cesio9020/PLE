@@ -61,19 +61,19 @@ class CoolingRoofLayoutTests(unittest.TestCase):
 
     def test_published_zone_boundary_with_illustrative_cell(self):
         data = {
-            "evidence": "S-401 Rev C, M-401 Rev C, VD-01; illustrative placement",
+            "evidence": "Synthetic framing plan, equipment plan and submittal; illustrative placement",
             "equipment_zone_ft": [8, 8, 82, 52],
             "framing_zones": [
-                {"id": "CUP-S1", "rectangle_ft": [0, 0, 46, 60], "allowable_psf": 126, "evidence": "S-401 Rev C"},
-                {"id": "CUP-S2", "rectangle_ft": [46, 0, 110, 60], "allowable_psf": 120, "evidence": "S-401 Rev C"},
+                {"id": "ZONE-S1", "rectangle_ft": [0, 0, 46, 60], "allowable_psf": 126, "evidence": "Synthetic framing plan"},
+                {"id": "ZONE-S2", "rectangle_ft": [46, 0, 110, 60], "allowable_psf": 120, "evidence": "Synthetic framing plan"},
             ],
             "intakes": [
-                {"id": "1", "point_ft": [108, 10], "evidence": "M-401 Rev C"},
-                {"id": "2", "point_ft": [108, 50], "evidence": "M-401 Rev C"},
+                {"id": "1", "point_ft": [108, 10], "evidence": "Synthetic equipment plan"},
+                {"id": "2", "point_ft": [108, 50], "evidence": "Synthetic equipment plan"},
             ],
             "obstructions": [],
             "cells": [{"id": "test", "rectangle_ft": [14, 14, 24, 34], "operating_weight_lb": 23400,
-                       "air_clearance_ft": 6, "evidence": "VD-01 CTX-0600-S; illustrative location"}],
+                       "air_clearance_ft": 6, "evidence": "Synthetic submittal; illustrative location"}],
             "intake_clearance_ft": 25, "basin_clearance_ft": 4, "minimum_basin_clearance_ft": 4,
         }
         result = check_cooling_roof_layout(data)

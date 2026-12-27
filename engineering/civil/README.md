@@ -733,18 +733,28 @@ described below.
 
 `create_site_ifc` writes real IFC4 STEP text from a caller-supplied layout.
 It creates an IfcProject and IfcSite with metre units, rectangular extruded
-IfcBuilding solids, `DCD_Layout` identity properties, and a `DCD_Networks`
-JSON property on the site. Buildings with storeys get IfcBuildingStorey
+IfcBuilding solids, identity properties on each building, and a JSON property
+with the networks on the site. Buildings with storeys get IfcBuildingStorey
 entities and a gross floor area calculated as footprint area times storeys.
-For `height_m: 0`, a 0.3 m solid is extruded below grade with its top at zero.
-This tool follows the DCBim site task's documented IFC convention; it does not
-modify the provided template or consume an approval document automatically.
+`ifc_names` gives the property set and property names, and `surface_depth_m` the
+depth of the solid extruded below grade for buildings with `height_m: 0`. Take
+both from the project's own IFC requirements; there are no defaults. It does not
+modify a provided template or consume an approval document automatically.
 
 Supply a YAML file such as this **synthetic, incomplete layout**:
 
 ```yaml
 project_name: "Synthetic site"
 site_name: "SITE"
+ifc_names:
+  building_set: "Example_Building"
+  id: "Id"
+  type: "Use"
+  phase: "Phase"
+  gross_floor_area: "FloorArea"
+  site_set: "Example_Site"
+  networks: "NetworkData"
+surface_depth_m: 0.5
 buildings:
   - id: "HALL"
     type: "data_hall"
@@ -792,7 +802,7 @@ wetlands, road widths and connectivity, clearances, noise, phase independence,
 floor-to-floor limits, cost caps, or structural adequacy. It does not infer
 storey requirements, load criteria, terrain, roads, utility connections, or
 compliance; provide and independently verify all of them. A generated file is
-not a feasible design or a benchmark result. For independent local checking,
+not a feasible design. For independent local checking,
 parse and tessellate the output with a compatible IFC4 library.
 
 ## Partial phased site review
@@ -1028,7 +1038,7 @@ Invoke with `input_path` and `output_path`; the output is a partial JSON
 report. A passing comparison means only that the selected IFC content
 matches this supplied layout, not that the layout is correct or feasible.
 It does not replace the site's engineering checks or guarantee every external
-IFC/benchmark semantic gate. Rerun it after any model or layout change.
+project's IFC requirements. Rerun it after any model or layout change.
 
 ## Frame-extension programme review
 

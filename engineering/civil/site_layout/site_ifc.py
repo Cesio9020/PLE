@@ -58,11 +58,36 @@ def _guid() -> str:
     return "".join(reversed(chars))
 
 
-def create_site_ifc(data: object) -> str:
-    """Return a partial IFC representation, without certifying a site design."""
+IFC_NAMES = ("building_set", "id", "type", "phase", "gross_floor_area", "site_set", "networks")
+
+
+def ifc_names(data: dict) -> dict[str, str]:
+    """Return the property set and property names that the project's IFC requirements call for."""
+    names = mapping(data["ifc_names"], "ifc_names")
+    check_keys(names, set(IFC_NAMES), set(IFC_NAMES), "ifc_names")
+    return {key: text(names[key], f"ifc_names.{key}") for key in IFC_NAMES}
+
+
+def surface_depth(data: dict) -> float:
+    """Return the depth given to buildings without height, such as basins."""
+    depth = _coordinate(data["surface_depth_m"], "surface_depth_m")
+    if depth <= 0:
+        raise InputError("surface_depth_m must be greater than zero")
+    return depth
+
+
+def create_site_ifc(data: object, layout_only: bool = False) -> str:
+    """Return a partial IFC representation, without certifying a site design.
+
+    Property names and the depth of uses without height come from the project's IFC
+    requirements. With `layout_only`, they may be absent because only the layout is checked.
+    """
     data = mapping(data, "input")
     fields = {"project_name", "site_name", "buildings", "networks", "graph"}
-    check_keys(data, fields, fields, "input")
+    check_keys(data, fields, fields | {"ifc_names", "surface_depth_m"}, "input")
+    if "ifc_names" not in data and not layout_only:
+        raise InputError("ifc_names is required: take the property set and property names from the project's IFC requirements")
+    names = ifc_names(data) if "ifc_names" in data else dict.fromkeys(IFC_NAMES, "unnamed")
     project_name = text(data["project_name"], "project_name")
     site_name = text(data["site_name"], "site_name")
     buildings = sequence(data["buildings"], "buildings")
@@ -205,7 +230,9 @@ def create_site_ifc(data: object) -> str:
         refs = ",".join(f"#{point}" for point in points + points[:1])
         polyline = add(f"IFCPOLYLINE(({refs}))")
         profile = add(f"IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#{polyline})")
-        bottom = -0.3 if height == 0 else 0.0
+        if height == 0 and "surface_depth_m" not in data and not layout_only:
+            raise InputError("surface_depth_m is required for buildings with height_m 0")
+        bottom = -(surface_depth(data) if "surface_depth_m" in data else 1.0) if height == 0 else 0.0
         position = axis
         if bottom:
             base = add(f"IFCCARTESIANPOINT((0.,0.,{_real(bottom)}))")
@@ -217,12 +244,12 @@ def create_site_ifc(data: object) -> str:
         building = add(f"IFCBUILDING('{_guid()}',$,{_step_string(ident)},$,$,#{placement},#{representation},$,$,$,$,$)")
         building_refs.append(building)
         properties = [
-            prop("LayoutId", f"IFCTEXT({_step_string(ident)})"),
-            prop("LayoutType", f"IFCTEXT({_step_string(kind)})"),
-            prop("Phase", f"IFCINTEGER({phase})"),
+            prop(names["id"], f"IFCTEXT({_step_string(ident)})"),
+            prop(names["type"], f"IFCTEXT({_step_string(kind)})"),
+            prop(names["phase"], f"IFCINTEGER({phase})"),
         ]
         if storeys:
-            properties.append(prop("GrossFloorAreaM2", f"IFCREAL({_real(area * storeys)})"))
+            properties.append(prop(names["gross_floor_area"], f"IFCREAL({_real(area * storeys)})"))
             refs = []
             previous_elevation = -1.0
             for floor in range(storeys):
@@ -233,14 +260,14 @@ def create_site_ifc(data: object) -> str:
                 refs.append(add(f"IFCBUILDINGSTOREY('{_guid()}',$,{_step_string(ident + '_S' + str(floor + 1))},$,$,$,$,$,$,{_real(elevation)})"))
             joined = ",".join(f"#{ref}" for ref in refs)
             add(f"IFCRELAGGREGATES('{_guid()}',$,$,$,#{building},({joined}))")
-        property_set(building, "DCD_Layout", properties)
+        property_set(building, names["building_set"], properties)
     refs = ",".join(f"#{ref}" for ref in building_refs)
     add(f"IFCRELAGGREGATES('{_guid()}',$,$,$,#{site},({refs}))")
     payload = json.dumps(
         {"networks": normalized_networks, "graph": {"nodes": nodes, "edges": normalized_edges}},
         ensure_ascii=True, allow_nan=False, separators=(",", ":"),
     )
-    property_set(site, "DCD_Networks", [prop("json", f"IFCTEXT({_step_string(payload)})")])
+    property_set(site, names["site_set"], [prop(names["networks"], f"IFCTEXT({_step_string(payload)})")])
     lines = "\n".join(f"#{i}={entity};" for i, entity in enumerate(entities, 1))
     return ("ISO-10303-21;\nHEADER;\n"
             "FILE_DESCRIPTION(('ViewDefinition[DesignTransferView]'),'2;1');\n"

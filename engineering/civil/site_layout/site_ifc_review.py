@@ -14,7 +14,7 @@ import ifcopenshell.validate
 from shapely.geometry import Polygon, box
 from shapely.ops import unary_union
 
-from engineering.civil.site_layout.site_ifc import create_site_ifc
+from engineering.civil.site_layout.site_ifc import create_site_ifc, ifc_names, surface_depth
 from engineering.common.validation import InputError, mapping, sequence, text
 
 
@@ -56,6 +56,7 @@ def check_site_ifc(layout: object, source: bytes) -> dict[str, Any]:
     """Compare tessellated IFC solids and embedded data to an explicit layout."""
     layout = mapping(layout, "layout")
     expected_text = create_site_ifc(layout)
+    names = ifc_names(mapping(layout, "layout"))
     if len(source) > 25_000_000:
         raise InputError("IFC exceeds the 25 MB local review limit")
     try:
@@ -98,8 +99,8 @@ def check_site_ifc(layout: object, source: bytes) -> dict[str, Any]:
     found = model.by_type("IfcBuilding")
     found_ids: dict[str, Any] = {}
     for building in found:
-        props = _pset(building, "DCD_Layout")
-        ident = props.get("LayoutId") if props else None
+        props = _pset(building, names["building_set"])
+        ident = props.get(names["id"]) if props else None
         if not isinstance(ident, str) or not ident or ident in found_ids:
             issues.append(f"building #{building.id()} has missing or duplicate layout identity")
         else:
@@ -110,13 +111,13 @@ def check_site_ifc(layout: object, source: bytes) -> dict[str, Any]:
         children = _children(sites[0])
         if any(building not in children for building in found):
             issues.append("not every building is aggregated under the site")
-        props = _pset(sites[0], "DCD_Networks")
-        if _property_types(sites[0], "DCD_Networks").get("json") != "IfcText":
+        props = _pset(sites[0], names["site_set"])
+        if _property_types(sites[0], names["site_set"]).get(names["networks"]) != "IfcText":
             issues.append("IFC network JSON property must be IfcText")
-        expected_props = _pset(expected.by_type("IfcSite")[0], "DCD_Networks")
+        expected_props = _pset(expected.by_type("IfcSite")[0], names["site_set"])
         try:
-            actual_network = json.loads(props["json"]) if props and isinstance(props.get("json"), str) else None
-            expected_network = json.loads(expected_props["json"]) if expected_props else None
+            actual_network = json.loads(props[names["networks"]]) if props and isinstance(props.get(names["networks"]), str) else None
+            expected_network = json.loads(expected_props[names["networks"]]) if expected_props else None
         except (json.JSONDecodeError, KeyError) as exc:
             raise InputError(f"IFC network JSON is invalid: {exc}") from exc
         if actual_network is None or actual_network != expected_network:
@@ -129,15 +130,15 @@ def check_site_ifc(layout: object, source: bytes) -> dict[str, Any]:
             continue
         building = found_ids[ident]
         local_issues = []
-        props = _pset(building, "DCD_Layout")
-        types = _property_types(building, "DCD_Layout")
-        expected_types = {"LayoutId": "IfcText", "LayoutType": "IfcText", "Phase": "IfcInteger"}
+        props = _pset(building, names["building_set"])
+        types = _property_types(building, names["building_set"])
+        expected_types = {names["id"]: "IfcText", names["type"]: "IfcText", names["phase"]: "IfcInteger"}
         if expected_item["storeys"]:
-            expected_types["GrossFloorAreaM2"] = "IfcReal"
+            expected_types[names["gross_floor_area"]] = "IfcReal"
         if any(types.get(key) != value for key, value in expected_types.items()):
             local_issues.append("layout property types differ from required types")
-        if (not props or props.get("LayoutType") != text(expected_item["type"], "building.type")
-                or type(props.get("Phase")) is not int or props.get("Phase") != expected_item["phase"]):
+        if (not props or props.get(names["type"]) != text(expected_item["type"], "building.type")
+                or type(props.get(names["phase"])) is not int or props.get(names["phase"]) != expected_item["phase"]):
             local_issues.append("layout identity, type or phase differs")
         if building.Name != ident:
             local_issues.append("building name differs from layout ID")
@@ -163,9 +164,9 @@ def check_site_ifc(layout: object, source: bytes) -> dict[str, Any]:
             local_issues.append("storey elevations differ from layout")
         footprint = mapping(expected_item["footprint"], "footprint")
         desired = box(footprint["x_min"], footprint["y_min"], footprint["x_max"], footprint["y_max"])
-        if count and (not props or isinstance(props.get("GrossFloorAreaM2"), bool)
-                      or not isinstance(props.get("GrossFloorAreaM2"), (int, float))
-                      or not math.isclose(props["GrossFloorAreaM2"], desired.area * count, rel_tol=1e-9, abs_tol=1e-7)):
+        if count and (not props or isinstance(props.get(names["gross_floor_area"]), bool)
+                      or not isinstance(props.get(names["gross_floor_area"]), (int, float))
+                      or not math.isclose(props[names["gross_floor_area"]], desired.area * count, rel_tol=1e-9, abs_tol=1e-7)):
             local_issues.append("gross floor area property differs from layout")
         try:
             shape = ifcopenshell.geom.create_shape(settings, building)
@@ -179,8 +180,8 @@ def check_site_ifc(layout: object, source: bytes) -> dict[str, Any]:
                     triangles.append(triangle)
             projection = unary_union(triangles)
             volume = ifcopenshell.util.shape.get_volume(geometry)
-            bottom = -0.3 if height == 0 else 0
-            expected_volume = desired.area * (height if height else 0.3)
+            bottom = -surface_depth(layout) if height == 0 else 0
+            expected_volume = desired.area * (height if height else -bottom)
             if (not points or projection.geom_type != "Polygon" or len(projection.interiors) != 0
                     or not projection.equals(desired)
                     or not math.isclose(min(p[2] for p in points), bottom, rel_tol=0, abs_tol=1e-7)

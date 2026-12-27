@@ -419,7 +419,7 @@ def items_left_out(
     """Return items that a source lists but the matching deliverable table does not.
 
     `marks` holds the item names and the words of each source that is not a
-    spreadsheet. The heading must fit too, since W13 can be a wall or a wind case.
+    spreadsheet. The heading must fit too, since one code can name two kinds of thing.
     """
     issues, reported = [], set()
     listed = [(grid.name, column) for grid in grids(sources, 250) for column in grid.columns if not column.numeric and not column.free]

@@ -20,7 +20,7 @@ IDENTITY = re.compile(
 NAMING = re.compile(
     r"\b(?:are|is|be) (?:identified|designated|named|numbered|labell?ed|tagged|referred to)\b|naming convention", re.I,
 )
-CODE = re.compile(r"(?<![\w.-])[A-Z]{1,4}-?\d{0,3}(?![\w-])")
+CODE = re.compile(r"(?<![\w.-])[A-Z]{1,4}-?\d{0,3}[A-Z]?(?![\w-])")
 ROWS = re.compile(
     r"\bone row (?:per|for)\b|\bstations? (?:are|is|shall be) report|\b(?:reported|listed|tabulated) (?:at|for) (?:each|every|the following)", re.I,
 )
@@ -95,7 +95,7 @@ def official_names(documents: list[Document], marks: dict[str, tuple[set[str], s
         text = text[:MAX_CHARS].rsplit("\n", 1)[0] + "\n- (more not shown)"
     return (
         "Names found automatically in the current project files. Use the governing document's names exactly and in every file, "
-        "never a shortened form such as N for N1 and N2. The lists can be incomplete or belong to another subject.\n" + text
+        "without shortening, merging or renaming them. The lists can be incomplete or belong to another subject.\n" + text
     )
 
 

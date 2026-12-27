@@ -241,7 +241,7 @@ once. The final reviewer receives what is still raised. The checks cover:
   Tables are matched by the items they contain, so headings, units and direction may
   differ, and a file for one item is compared with a table of all items;
 - names that differ from the same kind of name in another sheet or in the project's tables,
-  such as `N` where the project has `N1` and `N2`;
+  such as `Pump-A` where the project has `P-1A` and `P-1B`;
 - stated maxima, minima and totals that the related column does not support, and
   sentences that contradict a table;
 - arithmetic written out in reports, which is recalculated, and report numbers that no

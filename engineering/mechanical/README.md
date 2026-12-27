@@ -963,8 +963,8 @@ approach and temperatures are null until their inputs are known. Any
 calculable envelope violation is still rejected.
 
 The correlation and wet-bulb convention follow the adopted project sources
-`CondenserLoopTowers.cc` and `PerfCurves.idf`, with the project DC-02 sections
-5.5 and 6.8 governing heat balance and validity. The reference software's
+`CondenserLoopTowers.cc` and `PerfCurves.idf`, with the project's design
+criteria governing heat balance and validity. The reference software's
 copyright and license are retained in `EnergyPlus_LICENSE.txt`. This is not a
 complete tower simulation: it does not calculate chiller performance, fan
 power or controls, free convection, water balance, staging, annual energy,
@@ -978,8 +978,8 @@ with the same YorkCalc model. It stages the maximum number of installed cells
 that can maintain the larger of the equipment minimum flow and model minimum
 water-flow ratio. It checks the per-cell maximum and the point-model envelope.
 Each running chiller uses one constant-speed pump at the design per-chiller
-flow. Pump head follows DC-02 section 6.4; fan shaft power follows the
-cube-of-airflow relation in VD-02. Motor and drive efficiencies are entered
+flow. Pump head follows the supplied project relation; fan shaft power follows
+the cube of airflow. Motor and drive efficiencies are entered
 as fractions and assumed constant at all loads. Annual component energies are
 the sum of bin hours times their coincident powers; peak demand is the largest
 bin total, excluding separate sizing points.
@@ -1119,7 +1119,7 @@ water_balance:
 The method and its source must be explicit; there is no default. The inputs
 above are illustrative. Evaporation is 0.001 times the operating
 flow in gpm times the water temperature drop in deg F, per UFM 3-230-13
-section 5-2.1.3 and DC-02 section 7. Drift is the EnergyPlus water-use
+section 5-2.1.3. Drift is the EnergyPlus water-use
 routine's design flow times active-cell fraction, airflow ratio and the
 specified drift percent divided by 100. Blowdown is the greater of zero and
 evaporation divided by (cycles minus one) less drift. The report shows each
@@ -1148,12 +1148,12 @@ inlet humidity from the bin dry and wet bulbs, air density at that state,
 air mass flow from active cells and airflow ratio, and inlet enthalpy at
 saturated wet bulb. Outlet saturation temperature is solved from inlet
 enthalpy plus water-side heat transfer per unit air mass flow. Evaporation
-uses the change in specific humidity and the DC-02 section 7 water-density
+uses the change in specific humidity and a water-density
 correlation. The report includes the intermediate properties and flags
 EnergyPlus's low-humidity fallback and negative-evaporation clamp when used.
 The saturation temperature is solved directly rather than using EnergyPlus's
 sea-level polynomial approximation. The liquid-water saturation-pressure
-equation follows DC-02's stated over-water basis even below freezing; those
+equation uses an over-water basis even below freezing; those
 bins are flagged because the reference's subfreezing branch uses ice.
 
 Run the calculator separately with each method when different uses require
@@ -1347,7 +1347,7 @@ and controls, that the annual bins or design-day condition are correct, or
 that a cited limit is current. Resolve flagged water-model warnings and check
 water chemistry, capacity and redundancy, equipment flow, structural and
 roof constraints, noise and all other requirements independently. The
-checker does not choose the governing constraint from DC-02's six candidates
+checker does not choose the governing constraint
 and is not a compliance determination or design approval.
 
 # Electric EIR chiller point

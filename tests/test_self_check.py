@@ -65,38 +65,38 @@ class CurrentDocumentTests(unittest.TestCase):
 
 
 class NameTests(unittest.TestCase):
-    walls = table("panels.xlsx", ["panel_mark", "wall_line"], ("P1", "S"), ("P2", "E"), ("P3", "N1"), ("P4", "N2"), ("P5", "W"))
+    frames = table("panels.xlsx", ["panel_mark", "frame_line"], ("P1", "Q1"), ("P2", "Q2"), ("P3", "Q3A"), ("P4", "Q3B"), ("P5", "Q4"))
 
     def test_names_and_statements_come_from_current_documents(self):
         notes = official_names([
-            self.walls,
-            table("archive/panels_SUPERSEDED.xlsx", ["wall_line"], ("OLD1",), ("OLD2",), ("OLD3",)),
+            self.frames,
+            table("archive/panels_SUPERSEDED.xlsx", ["frame_line"], ("OLD1",), ("OLD2",), ("OLD3",)),
             table("log.csv", ["Material", "Result"], ("steel", "ok"), ("steel", "ok"), ("wood", "bad")),
             Document("criteria.pdf", (
-                "The wall lines are identified S (south), E (east), N1 (north) and\nN2 (notch). Work is identified as good. "
-                "Give one row per wall line and station."
+                "The frame lines are identified Q1 (front), Q2 (side), Q3A (back) and\nQ3B (annex). Work is identified as good. "
+                "Give one row per frame line and station."
             ), []),
             Document("standard.pdf", "Give one row per sheet. " + "x" * 200_000, []),
         ], {})
-        self.assertIn("- wall_line: S, E, N1, N2, W [panels.xlsx (Loads)]", notes)
-        self.assertIn("The wall lines are identified S (south), E (east), N1 (north) and N2 (notch).", notes)
-        self.assertIn("one row per wall line and station", notes)
+        self.assertIn("- frame_line: Q1, Q2, Q3A, Q3B, Q4 [panels.xlsx (Loads)]", notes)
+        self.assertIn("The frame lines are identified Q1 (front), Q2 (side), Q3A (back) and Q3B (annex).", notes)
+        self.assertIn("one row per frame line and station", notes)
         for absent in ("OLD1", "steel", "good", "per sheet"):
             self.assertNotIn(absent, notes)
         self.assertEqual(official_names([Document("a.txt", "Nothing here.", [])], {}), "")
 
     def test_a_shortened_name_is_found_between_sheets_and_against_the_source(self):
         header = ["line", "shear"]
-        piers = table("out.xlsx", header, ("S", 1), ("E", 2), ("N1", 3), ("N2", 4), ("W", 5), place="Piers")
-        wrong = table("out.xlsx", header, ("S", 1), ("E", 2), ("N", 3), ("W", 5), place="Shears")
-        issues = "\n".join(name_mismatches([piers, wrong], [self.walls]))
-        self.assertIn("(Shears), column line, uses N, which out.xlsx (Piers) does not have, and leaves out N1, N2", issues)
-        self.assertIn("uses N, not in wall_line of panels.xlsx (Loads), which also has N1, N2", issues)
-        self.assertEqual(name_mismatches([piers], [self.walls]), [])
+        piers = table("out.xlsx", header, ("Q1", 1), ("Q2", 2), ("Q3A", 3), ("Q3B", 4), ("Q4", 5), place="Piers")
+        wrong = table("out.xlsx", header, ("Q1", 1), ("Q2", 2), ("Q3", 3), ("Q4", 5), place="Shears")
+        issues = "\n".join(name_mismatches([piers, wrong], [self.frames]))
+        self.assertIn("(Shears), column line, uses Q3, which out.xlsx (Piers) does not have, and leaves out Q3A, Q3B", issues)
+        self.assertIn("uses Q3, not in frame_line of panels.xlsx (Loads), which also has Q3A, Q3B", issues)
+        self.assertEqual(name_mismatches([piers], [self.frames]), [])
 
     def test_shorter_lists_and_names_split_over_sources_are_fine(self):
-        part = table("out.xlsx", ["line", "note"], ("S", 1), ("E", 2))
-        self.assertEqual(name_mismatches([part], [self.walls]), [])
+        part = table("out.xlsx", ["line", "note"], ("Q1", 1), ("Q2", 2))
+        self.assertEqual(name_mismatches([part], [self.frames]), [])
         halves = [table(f"{n}.csv", ["sheet", "no"], *((name, 1) for name in names))
                   for n, names in enumerate((("A-1", "A-2", "A-3"), ("B-1", "B-2", "B-3")))]
         whole = table("index.csv", ["sheet", "no"], ("A-1", 1), ("A-2", 1), ("A-3", 1), ("B-1", 1), ("B-2", 1))
@@ -139,12 +139,12 @@ class WorkbookTests(unittest.TestCase):
 
 class ConsistencyTests(unittest.TestCase):
     def test_same_item_with_different_values(self):
-        first = table("schedule.xlsx", ["Plant", "Design load (tons)", "Notes"], ("CUP", 830, "x"), ("LAB", 1070, "y"))
-        second = table("report.docx", ["PLANT", "Design Load, tons", "Notes"], ("Cup", "820", "z"), ("Lab", "1,070.0", "w"))
+        first = table("schedule.xlsx", ["Plant", "Peak load (tons)", "Notes"], ("EAST", 612, "x"), ("WEST", 790, "y"))
+        second = table("report.docx", ["PLANT", "Peak Load, tons", "Notes"], ("East", "600", "z"), ("West", "790.0", "w"))
         issues = conflicting_values([first, second])
         self.assertEqual(len(issues), 1)
-        self.assertIn("CUP, Design load (tons) / Design Load, tons: 830 and 820", issues[0])
-        self.assertNotIn("LAB", issues[0])
+        self.assertIn("EAST, Peak load (tons) / Peak Load, tons: 612 and 600", issues[0])
+        self.assertNotIn("WEST", issues[0])
         self.assertEqual(conflicting_values([first], [second])[0].count("disagree"), 1)
         self.assertEqual(conflicting_values([first]), [])
 
@@ -196,17 +196,17 @@ class ConsistencyTests(unittest.TestCase):
         self.assertNotEqual(item_key("CT-10"), item_key("CT-1"))
         self.assertEqual(heading("Qty. of Pipe (LF)"), heading("Pipe quantity [ft]")[:1] + ("lf",))
         self.assertEqual(heading("Check in")[1], "")
-        self.assertEqual(heading("DesignLoad_tons"), (frozenset({"design", "load"}), "tons"))
+        self.assertEqual(heading("PeakLoad_tons"), (frozenset({"peak", "load"}), "tons"))
         self.assertEqual(heading("Shear (kN)"), (frozenset({"shear"}), "kn"))
         self.assertEqual(heading("max_unit_shear_plf"), (frozenset({"maximum", "unit", "shear"}), "plf"))
         self.assertTrue(same_quantity("10 ft", "3.05 m"))
         self.assertFalse(same_quantity("10 ft", "3.5 m"))
 
     def test_sentence_that_contradicts_a_table(self):
-        loads = table("a.xlsx", ["Plant", "Design load (tons)"], ("CUP", 820), ("LAB", 1070))
+        loads = table("a.xlsx", ["Plant", "Peak load (tons)"], ("EAST", 600), ("WEST", 790))
         for text, expected in (
-            ("The CUP design load is 830 tons.", 1), ("The CUP design load is 820 tons.", 0),
-            ("The CUP and LAB design loads are 830 tons.", 0), ("The CUP opened in 1998.", 0),
+            ("The EAST peak load is 612 tons.", 1), ("The EAST peak load is 600 tons.", 0),
+            ("The EAST and WEST peak loads are 612 tons.", 0), ("The EAST opened in 1998.", 0),
         ):
             with self.subTest(text=text):
                 memo = Document("memo.docx", text, [])
@@ -227,20 +227,20 @@ class ConsistencyTests(unittest.TestCase):
         self.assertIn("P2 / 4", incomplete_grids([table("a.csv", ["Package", "Order"], *rows)])[0])
 
     def test_property_list_for_one_item_is_compared_with_the_table_of_all(self):
-        payload = workbook([["DesignWetBulb_F", 74], ["DesignLoad_tons", 830], ["Range_F", 7.5]], "DesignPoint")
-        made = [read_document("CALC_CUP.xlsx", payload), read_document("CALC_LAB.xlsx", payload)]
-        source = table("criteria.docx", ["Plant", "Design block load (tons)"], ("CUP", "820.0"), ("LAB", "830.0"))
+        payload = workbook([["WetBulb_F", 74], ["PeakLoad_tons", 612], ["Range_F", 7.5]], "Basis")
+        made = [read_document("CALC_EAST.xlsx", payload), read_document("CALC_WEST.xlsx", payload)]
+        source = table("criteria.docx", ["Plant", "Peak block load (tons)"], ("EAST", "600.0"), ("WEST", "612.0"))
         issues = listed_conflicts(made, [source])
         self.assertEqual(len(issues), 1)
-        self.assertIn("DesignLoad_tons is 830, Design block load (tons) for CUP is 820.0", issues[0])
+        self.assertIn("PeakLoad_tons is 612, Peak block load (tons) for EAST is 600.0", issues[0])
 
     def test_one_form_filled_in_for_different_things_is_not_a_conflict(self):
         header = ["Method", "Annual"]
-        first = table("CALC_CUP.xlsx", header, ("Evaporation", 6046), ("Drift", 5.6), ("Cycles", 3), ("Index", 1.5))
-        second = table("CALC_LAB.xlsx", header, ("Evaporation", 9161), ("Drift", 6.8), ("Cycles", 3), ("Index", 1.5))
+        first = table("CALC_EAST.xlsx", header, ("Evaporation", 6046), ("Drift", 5.6), ("Cycles", 3), ("Index", 1.5))
+        second = table("CALC_WEST.xlsx", header, ("Evaporation", 9161), ("Drift", 6.8), ("Cycles", 3), ("Index", 1.5))
         self.assertEqual(conflicting_values([first, second]), [])
         copied = table("report.docx", header, ("Evaporation", 6064), ("Drift", 5.6), ("Cycles", 3), ("Index", 1.5), ("Other", 2))
-        original = table("CUP.xlsx", header, ("Evaporation", 6046), ("Drift", 5.6), ("Cycles", 3), ("Index", 1.5), ("Other", 2))
+        original = table("EAST.xlsx", header, ("Evaporation", 6046), ("Drift", 5.6), ("Cycles", 3), ("Index", 1.5), ("Other", 2))
         self.assertIn("6046 and 6064", conflicting_values([original, copied])[0])
 
     def test_stated_maximum_must_match_its_column(self):
@@ -338,13 +338,13 @@ class AgentSelfCheckTests(unittest.TestCase):
     def test_scan_is_given_once_and_findings_are_sent_back_once(self):
         with tempfile.TemporaryDirectory() as root:
             (Path(root) / "specs").mkdir()
-            (Path(root) / "specs" / "Spec_Rev1.md").write_text("Old\n\n| Plant | Load |\n|---|---|\n| CUP | 820 |\n| LAB | 1070 |")
+            (Path(root) / "specs" / "Spec_Rev1.md").write_text("Old\n\n| Plant | Load |\n|---|---|\n| EAST | 600 |\n| WEST | 790 |")
             (Path(root) / "specs" / "Spec_Rev2.md").write_text("Rev 2 supersedes Rev 1.")
 
             def write():
                 (Path(root) / "out").mkdir()
-                (Path(root) / "out" / "pack.xlsx").write_bytes(workbook([["Plant", "Load"], ["CUP", 830], ["LAB", 1070]]))
-                (Path(root) / "scratch.xlsx").write_bytes(workbook([["Plant", "Load"], ["CUP", 1], ["LAB", 2]]))
+                (Path(root) / "out" / "pack.xlsx").write_bytes(workbook([["Plant", "Load"], ["EAST", 612], ["WEST", 790]]))
+                (Path(root) / "scratch.xlsx").write_bytes(workbook([["Plant", "Load"], ["EAST", 1], ["WEST", 2]]))
                 return "first"
 
             agent, response = self.run_agent(root, "Save it as out/pack.xlsx.", write, "second")
@@ -352,9 +352,9 @@ class AgentSelfCheckTests(unittest.TestCase):
         self.assertIn("Spec_Rev1.md | ", agent.messages[1]["content"])
         sent = [str(m["content"]) for m in agent.messages if SELF_CHECK in str(m["content"])]
         self.assertEqual(len(sent), 1)
-        self.assertIn("CUP, Load: 830 and 820", sent[0])
+        self.assertIn("EAST, Load: 612 and 600", sent[0])
         self.assertNotIn("scratch", sent[0])
-        self.assertNotIn("830", "\n".join(agent.session.logs))
+        self.assertNotIn("612", "\n".join(agent.session.logs))
 
     def test_files_inside_an_archive_are_checked(self):
         with tempfile.TemporaryDirectory() as root:

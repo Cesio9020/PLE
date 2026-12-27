@@ -70,7 +70,7 @@ def check_site_layout(data: object) -> dict[str, Any]:
     data = mapping(data, "input")
     check_keys(data, {"layout", "criteria"}, {"layout", "criteria"}, "input")
     layout = mapping(data["layout"], "layout")
-    create_site_ifc(layout)
+    create_site_ifc(layout, layout_only=True)
     criteria = mapping(data["criteria"], "criteria")
     keys = {
         "evidence", "parcel", "setback_m", "setback_exempt_types",

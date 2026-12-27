@@ -35,7 +35,7 @@ def verification_example():
         for i in range(21):
             loads.append({"node": [i, j], "x_kips": 0,
                           "y_kips": pressure * 5 * (0.5 if i in (0, 20) else 1)})
-    return {"evidence": "EOR-NDDC-A2-S01 Rev 2, section 9.8 VE-1",
+    return {"evidence": "Published verification example",
             "mesh_size_ft": 5, "ea_x_kip_per_ft": 2900, "ea_y_kip_per_ft": 13920,
             "cells": cells, "bars": bars, "springs": springs,
             "load_cases": [{"name": "VE-1", "evidence": "section 9.8; strength level",

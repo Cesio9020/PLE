@@ -268,7 +268,7 @@ class YorkTowerAnnualTests(unittest.TestCase):
             calculate_york_tower_annual(data, idf([10] + [0] * 26))
 
     def test_saturated_exit_reference_points(self):
-        # Independently solved from the supplied EnergyPlus relations and DC-02 density.
+        # Independently solved from the supplied EnergyPlus relations and water density.
         cases = (
             (95, 78, 4500000, 117000, 3, 1, 16.161703706360235),
             (60, 50, 1200000, 78000, 2, 0.5, 2.7372723289090324),

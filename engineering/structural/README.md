@@ -823,7 +823,7 @@ rigid-body motion, singular factorization and factorization pivots at or below
 1e-12 of the largest pivot; this pivot screen is not a full condition-number
 assessment. It accepts at most 20,000 cells. No design acceptance is implied.
 
-The tests reproduce the published EOR-NDDC-A2-S01 Rev 2 §9.8 VE-1 example:
+The tests reproduce a published verification example:
 240 elements, 273 nodes, 185.2 plf maximum unit shear, 2.57 kip maximum
 bar force and 0.1669 in maximum Y displacement, within the reported
 precision. This validates that example only. For that example the caller
@@ -834,7 +834,7 @@ The kernel itself does not extract geometry, select nearest nodes, create
 loads, aggregate wall lines, extract required report stations, compare mesh
 results or design deck, walls, connections, chords or collectors. The
 separate helpers below cover selected geometry, wind-load and convergence
-steps; they do not supply a complete five-file wind submission or establish
+steps; they do not supply a complete submission or establish
 code compliance. A suitably qualified engineer must verify the model, load
 path, results and applicability independently.
 

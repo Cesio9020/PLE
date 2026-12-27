@@ -13,7 +13,9 @@ from harness import Agent
 
 def example():
     return {
-        "project_name": "Synthetic site", "site_name": "SITE",
+        "project_name": "Synthetic site", "site_name": "SITE", "surface_depth_m": 0.5,
+        "ifc_names": {"building_set": "Example_Building", "id": "Id", "type": "Use", "phase": "Phase",
+                      "gross_floor_area": "FloorArea", "site_set": "Example_Site", "networks": "NetworkData"},
         "buildings": [
             {"id": "Hall", "type": "data_hall", "phase": 1,
              "footprint": {"x_min": -10, "y_min": 0, "x_max": 50, "y_max": 75},
@@ -35,6 +37,13 @@ def example():
 
 
 class SiteIFCTests(unittest.TestCase):
+    def test_project_specific_names_and_depth_have_no_defaults(self):
+        for key, message in (("ifc_names", "project's IFC requirements"), ("surface_depth_m", "surface_depth_m is required")):
+            data = example()
+            del data[key]
+            with self.subTest(key=key), self.assertRaisesRegex(InputError, message):
+                create_site_ifc(data)
+
     def test_ifc_parser_and_tessellation_when_available(self):
         try:
             import ifcopenshell
@@ -67,10 +76,10 @@ class SiteIFCTests(unittest.TestCase):
             )
         hall = buildings[0]
         self.assertEqual(shapes[hall.Name], (-10, 50, 0, 75, 0, 9))
-        self.assertEqual(shapes["Basin"], (55, 65, 0, 10, -0.3, 0))
+        self.assertEqual(shapes["Basin"], (55, 65, 0, 10, -0.5, 0))
         self.assertEqual(len(ifcopenshell.util.element.get_decomposition(hall)), 2)
-        self.assertEqual(ifcopenshell.util.element.get_psets(hall)["DCD_Layout"]["GrossFloorAreaM2"], 9000)
-        payload = json.loads(ifcopenshell.util.element.get_psets(model.by_type("IfcSite")[0])["DCD_Networks"]["json"])
+        self.assertEqual(ifcopenshell.util.element.get_psets(hall)["Example_Building"]["FloorArea"], 9000)
+        payload = json.loads(ifcopenshell.util.element.get_psets(model.by_type("IfcSite")[0])["Example_Site"]["NetworkData"])
         self.assertEqual(payload["graph"], data["graph"])
 
     def test_buildings_storeys_groundwork_and_networks_serialized(self):
@@ -82,7 +91,7 @@ class SiteIFCTests(unittest.TestCase):
         self.assertIn("FILE_SCHEMA(('IFC4'))", result)
         self.assertIn("IFCTEXT('Hall O''Brien')", result)
         self.assertIn("IFCREAL(9000.)", result)
-        self.assertIn("IFCCARTESIANPOINT((0.,0.,-0.29999999999999999))", result)
+        self.assertIn("IFCCARTESIANPOINT((0.,0.,-0.5))", result)
         self.assertEqual(result.count("=IFCBUILDINGSTOREY("), 2)
 
     def test_rejects_invalid_geometry_and_graph(self):
