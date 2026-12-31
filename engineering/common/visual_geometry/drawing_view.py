@@ -49,7 +49,8 @@ def _point(value: object, label: str, size: list[int]) -> tuple[float, float]:
 def _gray(source: bytes, metadata: dict[str, Any], paged: bool, area: list[int]) -> np.ndarray:
     """Return part of the drawing at source pixels as gray levels."""
     if paged:
-        return page_gray(source, metadata["page"], area)
+        with PDFIUM:
+            return page_gray(source, metadata["page"], area)
     with Image.open(BytesIO(source)) as image:
         view = image.crop(area).convert("RGBA")
         background = Image.new("RGBA", view.size, "white")
@@ -139,8 +140,7 @@ def drawing_view(
     path: str, source: bytes, page: object = None, crop_px: object = None, zoom: int = 1, grid: bool = False,
     marks_px: object = None, trace_from: object = None, trace_gap_px: float = 0, find_like_px: object = None,
 ) -> DrawingView:
-    with PDFIUM:
-        return _drawing_view(path, source, page, crop_px, zoom, grid, marks_px, trace_from, trace_gap_px, find_like_px)
+    return _drawing_view(path, source, page, crop_px, zoom, grid, marks_px, trace_from, trace_gap_px, find_like_px)
 
 
 def _drawing_view(
@@ -157,9 +157,13 @@ def _drawing_view(
             texts = layouts[page - 1].texts
     paged = layouts is not None or is_pdf(source)
     if paged:
-        metadata, clean = prepare_page_view(pdf, page, crop_px, zoom, texts)
+        with PDFIUM:
+            metadata, clean = prepare_page_view(pdf, page, crop_px, zoom, texts)
         notes = (dxf_notes(layouts, metadata["page"], units) if layouts else "") + page_notes(metadata)
-        scan = not metadata["text_lines"]
+        # Also treat hybrid PDFs (scanned raster image with only a sparse title/stamp text layer) as scans.
+        scan = (not metadata["text_lines"]) or (
+            bool(metadata.get("has_raster_scan")) and len(metadata["text_lines"]) <= 12
+        )
     else:
         if page not in (None, 1):
             raise InputError("page applies only to PDF and DXF files")
@@ -169,7 +173,8 @@ def _drawing_view(
     size, box = metadata["source_size_px"], metadata["crop_px"]
     drawing = layouts is not None or max(size) >= LARGE_SHEET_PX
     if paged and drawing:
-        shapes = shape_notes(page_shapes(pdf, metadata["page"], box))
+        with PDFIUM:
+            shapes = shape_notes(page_shapes(pdf, metadata["page"], box))
         notes += f"\n{shapes}" if shapes else ""
     detailed = (box[2] - box[0]) <= metadata["view_size_px"][0] * 1.05
 
@@ -196,7 +201,8 @@ def _drawing_view(
         start = _point(trace_from, "trace_from", size)
         gap = max(float(trace_gap_px), TOUCH)
         if paged:
-            segments, styles, lines = page_strokes(pdf, metadata["page"], texts)
+            with PDFIUM:
+                segments, styles, lines = page_strokes(pdf, metadata["page"], texts)
             try:
                 trace = trace_line(segments, styles, lines, start, gap)
             except InputError as exc:

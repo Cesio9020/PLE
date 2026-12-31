@@ -11,46 +11,17 @@ competition entry layout:
   preserving the ordered tool interface exposed to the model.
 - `taskbridge.py` implements the task-side protocol and tool bridge.
 
-The harness is intended as a general-purpose baseline. Optional engineering
-checks cover limited steel-beam,
-flexible- and semi-rigid diaphragm, pier-spring, wind-load, settlement, fill-compaction, interval-load, equipment-list, Screen D/prior-memo, power/data dependency and operation-specific readiness reviews, and limited cable
-calculations and candidate comparisons, including bounded joint
-interior-raceway and shared-thermal selection, a partial cable-pulling screen,
-and partial device-takeoff
-aggregation and assembly pricing. Their limitations
-are part of their documented scope.
-Civil tools also include a partial confined-water uplift screen for a
-caller-supplied excavation plug; it does not verify groundwater control,
-shoring, or excavation safety.
-Structural tools also provide partial panel-connection batch reports and review
-workbooks using supplied diaphragm reactions, and one-story seismic weight
-and force-term calculations from supplied coefficients. A jointed precast
-wall segment tool provides partial elastic unit responses, and an envelope
-screen compares supplied model results with supplied capacities. These are
-not complete designs.
-An IFC roof-cell review conservatively flags opening contacts and partial
-perimeter cells. A project-specific single-face snow-drift screen is also
-available, together with a rectangular roof-cell drift envelope for supplied
-obstructions and parapets. None performs deck design.
-The NORDECK B-36 candidate screen compares selected uniform-load gravity and
-uplift checks and accepts separately sourced diaphragm shear demands; it does
-not generate a lateral model or establish a complete design.
-A separate rectangular pure-shear panel model supports explicit framing,
-springs and area or edge loading, with an optional opening-geometry conflict
-screen and independent framing nodes inside disabled panels. It requires
-independently reviewed inputs and does not establish a complete design.
-The civil tools also include a rectangular site IFC4 generator, partial
-phased site reviews, an IFC-to-layout comparison, and partial
-source-backed frame programme and temporary-works reviews, plus a candidate
-frame schedule generator. They do not establish overall site feasibility or
-approve construction.
-The mechanical tools include a partial cooling-system life-cycle cost ledger,
-federal present-value factors, an electric EIR chiller point calculator, and
-tower point and coupled annual scenario calculators, with optional loss-factor
-and saturated-exit water-use estimates. A partial federal cost comparison
-combines annual results, supplied tariffs and published factors; a partial
-limit check compares water and electrical results with supplied limits. They do not model all
-plant systems, size equipment, or determine project compliance.
+The harness is a general-purpose engineering agent. Its built-in toolset pairs
+shared inspection and verification tools (cross-format document/comment/hidden-sheet
+search, PDF table/annotation extraction, 2D DXF geometry and spatial checks,
+revision diffing, 3D IFC rendering, schema/placeholder/geometry validation,
+solid clash / 0 mm touching / clearance screening, routing connectivity auditing,
+source-claim and requirements-register lookup, submission-package verification,
+and cost build-ups) with on-demand deterministic engineering calculators across
+four disciplines (`civil`, `electrical`, `mechanical`, and `structural`). All
+tools operate strictly on caller-supplied project evidence and are partial checks
+rather than standalone approvals; their scopes and limitations are documented in
+`engineering/<discipline>/README.md`.
 
 ## Folder map
 
@@ -203,11 +174,16 @@ a complete version if any is missing or invalid.
 
 Before accepting an answer, the same model reviews the deliverables once in a
 fresh conversation that has the task and the summary but not the agent's working.
-It has only `bash`, `read_file` and `view_image`, at most 40 steps and 25 minutes, and
-is skipped without a deadline or when little time or few tokens remain. It is told
-to work read-only, but its shell does not enforce that. The agent must confirm each
-reported point against the source before changing anything. The review can miss
-errors or be wrong; it is not engineering verification.
+It has `bash`, `read_file`, `view_image`, and the serve-side read-only inspection
+tools (`search_project_documents`, `extract_pdf_tables`, `inspect_dxf_geometry`,
+`diff_engineering_files`, `render_ifc_views`, `check_ifc_connectivity`,
+`review_ifc_schema`, `check_ifc_geometry_candidates`, and `review_source_claims`,
+restricting any `output_path` to `/tmp/`), at most 40 steps and 25 minutes, and
+is skipped without a deadline or when little time or few tokens remain. Deliverable
+SHA-256 hashes are snapshotted before and after the review so any unintended file
+modification via `bash` is flagged back to the agent immediately. The agent must
+confirm each reported point against the source before changing anything. The review
+can miss errors or be wrong; it is not engineering verification.
 
 Rate limits, server errors and dropped connections are retried with increasing,
 slightly random waits, honouring `Retry-After` up to five minutes. With a deadline,
@@ -229,9 +205,11 @@ able to complete tasks without calling an engineering calculator.
 
 At the start, the harness reads common project files (up to 400 files, 150 MB and four
 minutes) and gives the agent a short list of apparent document versions, status words
-such as "draft", and statements that one document replaces another. It also lists the names
-that current project tables give to walls, equipment, sheets and similar items, with
-statements about naming and required rows. It does not decide which document governs.
+such as "draft", statements that one document replaces another, files carrying hidden
+DOCX comments/tracked deletions, PDF markup annotations, or hidden Excel sheets, and a
+compact project file inventory. It also lists the names that current project tables give
+to walls, equipment, sheets and similar items, with statements about naming and required
+rows. It does not decide which document governs.
 
 Before the first answer is accepted, `engineering/common/self_check/` compares the
 finished files with each other and with the project files, and any points are sent back
@@ -248,8 +226,18 @@ once. The final reviewer receives what is still raised. The checks cover:
   project file, other deliverable or shown arithmetic explains;
 - combinations missing from a nearly complete table, gaps in numbering, and items that a
   source lists but the deliverable does not;
-- spreadsheet formulas without saved results, typed numbers among formulas, formulas
+- spreadsheet formula errors (`#REF!`, `#DIV/0!`, `#VALUE!`, `#NAME?`, `#NUM!`, `#NULL!`),
+  formulas without saved results, typed numbers among formulas, formulas
   that break their column's pattern, wrong typed totals, text numbers and mixed units;
+- automatic bounded IFC solid-clash, enclosed-bounding-box, and 0 mm touching screening
+  on finished IFC deliverables (≤ 5 MB), plus partial/full null-geometry and placeholder
+  checks across explicit, basename-only, ZIP-bundled, and generated IFCs;
+- unread high-signal or hidden-trap project files when a task finishes without directly
+  opening them;
+- requirements registers that are empty (0 data rows), have duplicate IDs, blank or
+  placeholder citations, cite documents carrying superseded/draft status words, cite
+  unmatched project files or clauses absent from the matched source text, or list
+  very few rows across many project documents;
 - in the general mode, open checklist items and rows listed in
   `/tmp/required_rows.json` that are missing, extra, repeated or named differently.
 

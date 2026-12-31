@@ -16,6 +16,8 @@ MAX_CELLS = 200_000
 SHOWN = 6
 TOTAL = re.compile(r"^\s*(?:grand |sub[- ]?)?total\b|^\s*sum\b", re.I)
 MEASURE = re.compile(r"^\s*[-+]?[\d,]*\.?\d+\s*([a-z°][a-z0-9°/]*)\s*$", re.I)
+# "#N/A" is omitted because engineering schedules use it deliberately.
+WORKBOOK_ERRORS = frozenset({"#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#NUM!", "#NULL!"})
 
 
 def _is_number(value: Any) -> bool:
@@ -37,14 +39,23 @@ def workbook_issues(name: str, payload: bytes) -> list[str]:
     for sheet in formulas.worksheets:
         results = values[sheet.title]
         where = f"{name}, sheet {sheet.title!r}"
-        typed, different, textual, mixed, totals = [], [], [], [], []
+        errors, typed, different, textual, mixed, totals = [], [], [], [], [], []
         for column in range(1, sheet.max_column + 1):
             letter = get_column_letter(column)
             cells = [sheet.cell(row, column).value for row in range(1, sheet.max_row + 1)]
-            shown = [results.cell(row, column).value for row in range(1, sheet.max_row + 1)]
+            result_cells = [results.cell(row, column) for row in range(1, sheet.max_row + 1)]
+            shown = [cell.value for cell in result_cells]
             is_formula = [isinstance(cell, str) and cell.startswith("=") for cell in cells]
-            unsaved += [f"{sheet.title}!{letter}{row}" for row, (made, value) in enumerate(zip(is_formula, shown), 1)
-                        if made and value is None]
+            errors += [
+                f"{letter}{row} ({value})"
+                for row, value in enumerate(shown, 1)
+                if isinstance(value, str) and value.strip() in WORKBOOK_ERRORS
+            ]
+            unsaved += [
+                f"{sheet.title}!{letter}{row}"
+                for row, (made, rcell) in enumerate(zip(is_formula, result_cells), 1)
+                if made and rcell.value is None and rcell.data_type != "str"
+            ]
             for index in range(1, len(cells) - 1):
                 above, here, below = cells[index - 1:index + 2]
                 if not (is_formula[index - 1] and is_formula[index + 1]):
@@ -94,6 +105,7 @@ def workbook_issues(name: str, payload: bytes) -> list[str]:
                        for total in (sum(block), sum(block) / 2)):
                     totals.append(f"{get_column_letter(column)}{row} says {stated:g}, the numbers above add to {sum(block):g}")
         for found, text in (
+            (errors, "spreadsheet formula error values"),
             (typed, "typed numbers inside a column of formulas"),
             (different, "formulas that do not follow the pattern of the rows around them"),
             (textual, "numbers stored as text, which sums and graders skip"),

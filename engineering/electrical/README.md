@@ -5,313 +5,6 @@ checks), `cable_design/` (cable, raceway, thermal and cost checks), and
 `device_takeoff/` (reviewed device observations and priced assemblies).
 `source_rows.py` remains a shared electrical source-data utility.
 
-## Power and data dependency screening
-
-`review_power_data_dependencies` screens one caller-specified scenario. It
-models a directed acyclic graph where every listed dependency is required.
-It does not discover alternative feeds, verify evidence or authorize an
-operation. The YAML input is passed as `input_path` and a JSON report is
-written to `output_path`; the output cannot replace the input.
-
-```yaml
-scenario: "POI open after witness test"
-scenario_evidence: "signed agreement and test record, with time basis"
-horizon_hours: 6
-inventory_complete: false
-inventory_evidence: "source paths reviewed; alternatives not fully verified"
-nodes:
-  - id: poi_supply
-    kind: source
-    state: unavailable
-    evidence: "POI open under the chosen scenario"
-  - id: rtu_power
-    kind: dependent
-    evidence: "station power path"
-    dependencies:
-      - {node: poi_supply, kind: power, evidence: "reviewed one-line"}
-    backup_hours: 5.5
-    backup_evidence: "UPS runtime at load, assumed initially charged"
-  - id: inverter_data
-    kind: dependent
-    evidence: "inverter controller and point source"
-    dependencies:
-      - {node: poi_supply, kind: power, evidence: "controller source"}
-    backup_hours: null
-    backup_evidence: "alternative controller supply not established"
-  - id: live_telemetry
-    kind: dependent
-    evidence: "RTU and inverter point chain"
-    dependencies:
-      - {node: rtu_power, kind: power, evidence: "RTU supply"}
-      - {node: inverter_data, kind: data, evidence: "inverter point source"}
-    backup_hours: 0
-    backup_evidence: "no modeled fresh data alternative"
-required_nodes: [live_telemetry]
-```
-
-All values are scenario inputs, not inferred facts. A source is `available`,
-`unavailable` or `unknown` **from scenario start through the horizon**;
-there is no timed restoration. A dependent node has at least one prerequisite;
-each edge is `power`, `data` or `other` and has its own evidence. The graph
-must be acyclic, with unique node IDs and no repeated prerequisite. The
-`backup_hours` value must be a nonnegative number or `null` for unknown.
-Unknown `state` and `backup_hours` can also be omitted or set to `null`; the
-report lists them by node in `missing_inputs` and uses uncertainty bounds,
-not zero or a presumed available source. A known dependency may still govern
-a calculable modeled loss while another input is unknown.
-It is the time the **entire node** can remain functional after its first
-dependency is lost, with backup initially ready and no recharge. Thus a UPS
-can back up the RTU power node, but must not be assigned to a telemetry
-node as a substitute for missing fresh inverter data.
-
-Loss bounds are hours after scenario start. Unknown inputs use a lower and
-upper bound; `null` with the corresponding `*_loss_unbounded: true` denotes
-an infinite bound, not zero. The first dependency loss governs each node;
-known node backup delays that loss. A loss exactly at the horizon is
-`modeled_loss_by_horizon`, because the node cannot support an observation
-at that instant. An unknown range crossing the horizon is `inconclusive`.
-An incomplete or unknown inventory, or missing inventory evidence, prevents
-an overall modeled-available result; node bounds still run and modeled loss
-still describes the supplied graph, not the actual site. Missing inventory
-fields appear in `missing_inputs` with `node_id: null`.
-
-The checker does not simulate switching, alternative paths, restoration,
-load sharing, recharging, transfer time, battery state, data freshness or
-stale/forced values. Separate scenarios and engineering review are needed
-for those. A node reported modeled available is not proof of valid telemetry,
-code compliance or permission to operate.
-
-## Supplemental Screen D and energization readiness
-
-These two tools produce **partial reviews**, not interconnection approvals.
-Both take `input_path` YAML (JSON is also accepted) and `output_path` JSON.
-Outputs cannot replace the configuration; the solar tool also protects its
-AMI workbook.
-
-### `review_solar_minimum`
-
-This applies caller-supplied criteria, not a universal DER rule. It reuses
-`check_interval_load`'s XLSX parser, cadence, completeness, endpoint and
-evidenced-exclusion checks, and adds complete-calendar-month validation plus
-a prior-memo comparison. This example's values are illustrative:
-
-```yaml
-method: "selected example procedure"
-review_date: "2025-07-14"
-review_criteria:
-  evidence: "reviewed procedure and disposition criteria"
-  months: 12
-  cadence_minutes: 15
-  window_start: "10:00"
-  window_end: "16:00"
-  end_at_review_month: true
-  study_on_failure: [E]
-  study_on_inconclusive: true
-interval_review:
-  xlsx_path: /filesystem/ami.xlsx
-  sheet_name: "AMI Interval Load"
-  timestamp_column: A
-  load_column: B
-  first_data_row: 5
-  last_data_row: 35044
-  source_evidence: "source workbook and verified cells/units"
-  criteria_evidence: "reviewed interval selection criteria"
-  period_start: "2024-07-01T00:00:00"
-  period_end_exclusive: "2025-07-01T00:00:00"
-  cadence_minutes: 15
-  window_start: "10:00"
-  window_end: "16:00"
-  window_end_inclusive: true
-  capacity_kw: 1800
-  capacity_evidence: "filed application or source memo"
-  exclusions: []
-  exclusions_confirmed: false
-  exclusions_review_evidence: "event-record completeness not established"
-prior_memo:
-  id: "earlier memo identifier"
-  minimum_load_kw: 1100
-  cadence_minutes: 60
-  countersigned: true
-  evidence: "earlier memo analysis and review block"
-```
-
-Illustrative configuration only. Confirm the workbook, capacity, complete
-record range, local-clock basis and endpoint interpretation independently.
-The period must begin and end at midnight on the first of a month and match
-the supplied number of months; `end_at_review_month` specifies whether its
-end must coincide with the review month. Longest-continuous-period fallback
-is not implemented and requires separate review. The
-fixed-clock parser does not handle DST.
-
-The output embeds the interval report and workbook SHA-256. If the
-comparison is conclusive and the minimum differs from the supplied prior
-value, `prior_memo_action` is `supersede_prior_screen_d`. Countersignature
-does not suppress that recommendation. Missing intervals or unconfirmed
-exclusions instead yield `recompute_review_required`. The tool does not
-authenticate earlier signatures, flag or cross-reference source documents,
-or file/sign the new memo.
-If the prior memo or its minimum is unavailable, omit it or set it to `null`;
-the interval screen still runs and `missing_inputs` identifies the missing
-comparison basis. `minimum_differs` is `null`, and the prior-memo comparison
-is `not_evaluated_missing_prior_minimum`; inspect the interval report separately.
-
-To compare the memo's disposition with Screen D and caller-reviewed results
-for the other supported screens, optionally add:
-
-```yaml
-supplemental_review:
-  other_screens:
-    - {screen: A, result: inconclusive, evidence: "reviewed feeder DER records"}
-    - {screen: B, result: pass, evidence: "reviewed voltage study"}
-  reported_disposition:
-    value: advance_without_study
-    evidence: "draft memo recommendation"
-```
-
-Other screen results are `pass`, `fail`, `inconclusive` or `not_applicable`;
-each needs evidence. Omitted screens are `not_reviewed`, not passes. Screen D
-comes from the interval calculation, not caller transcription. The supplied
-criteria determine which failed screens and whether inconclusive screens
-indicate a study; other failures are study candidates. An inconclusive screen
-never counts as passed. A claimed
-`advance_without_study` is flagged if any screen fails, is inconclusive, or
-was not reviewed. Other supported reported values are `advance_to_study`,
-`return_for_deficiency` and `undetermined`. Other screen outcomes,
-applicability, the memo, and evidence are not independently verified. Even
-when all applicable screens pass, other requirements and overall
-interconnection approval remain unchecked.
-
-### `review_interconnection_readiness`
-
-Use an **operation-specific** inventory for `supplemental_review`, `pto`
-or `backfeed`; there are no automatically inferred PTO/backfeed conditions.
-Required input:
-
-```yaml
-project_id: "application identifier"
-operation: backfeed
-review_date: "2025-07-14"
-target_date: "2025-07-29"
-inventory_complete: false
-inventory_evidence: "partial source review; remaining conditions unresolved"
-requirements:
-  - id: customer-inspection
-    topic: "Customer inspection acceptance"
-    scope: in_scope
-    scope_evidence: "operation-specific requirement or unresolved applicability"
-    state: unresolved
-    criterion_evidence: "applicable clause and acceptance criterion"
-    record_date: "2025-07-14"
-    record_evidence: "source record and locator"
-    owner: "responsible organization or 'assignment required'"
-    action: "Resolve applicability and obtain required acceptance"
-    forecast_date: null
-    forecast_evidence: null
-```
-
-Each row requires the displayed fields except that `owner`, `action` and
-forecast fields may
-be omitted or null when unknown. A missing owner, or a missing action for a
-pending item, is reported in `missing_inputs` and retained as null in the
-handoff. IDs must be unique ignoring case. Scope is `in_scope` or
-`separate_review`; state is `satisfied`, `blocked`, `unresolved` or
-`not_applicable`. Cite the authority for any separate review or
-nonapplicability; the tool does not validate that choice. It requires at
-least one in-scope row and rejects record dates after the review cutoff.
-Owners are caller-transcribed assignments or explicitly proposed owners,
-not inferred from source authorship.
-
-For pending in-scope rows, `forecast_date` and `forecast_evidence` are
-independently retained when available; missing fields are listed and the
-deadline comparison stays unknown until both are supplied. These mean a recorded
-**completion forecast**, not an inspection booking or supplier lead time
-alone. Forecasts never clear a blocker or establish actual completion.
-Unknown forecasts remain unknown; dates equal to the target are included.
-The tool does not compute dependencies, business-day leads or contingencies.
-
-For a satisfied in-scope requirement whose verification is time-sensitive,
-optionally add:
-
-```yaml
-    verification:
-      basis: at_operation
-      verified_through: "2025-07-08"
-      evidence: "Historical observation; criterion requires confirmation at issuance"
-    action: "Obtain required confirmation at issuance"
-```
-
-`at_operation` always requires reconfirmation: the tool has dates, not the
-actual operation time or its evidence. For `date_bound`, the selected
-`verified_through` date must cover the target date; `null` means coverage is
-unknown. The supplied date describes evidence coverage, not an inferred expiry
-or proof the condition failed. Reconfirmation keeps the result inconclusive,
-requires an owner and action to be identified, and may have a separately evidenced forecast.
-Omitting `verification` leaves timing unassessed; date-bound coverage is not
-proof that a condition remains true or is valid at a particular time of day.
-
-Known blockers return `blocked_on_record`. An omitted or null inventory
-completeness determination or inventory evidence is recorded in
-`missing_inputs`; it is not treated as a complete inventory. Unresolved
-requirements, missing in-scope owner/action details, or an incomplete or
-unsupported inventory return `inconclusive` when no blocker is recorded.
-Only a complete, caller-confirmed inventory with evidence and no pending or
-missing in-scope details
-returns `documented_requirements_satisfied`, still with `status: partial`.
-An incomplete or unsupported inventory always prevents a positive overall
-deadline assessment; individual row forecasts remain visible, even if an
-owner or action has yet to be identified.
-
-To compare an explicitly transcribed memo conclusion with the ledger, add:
-
-```yaml
-reported_determination:
-  decision: ready
-  no_outstanding_items: true
-  evidence: "memo recommendation and outstanding-matters section"
-  addressed_requirements:
-    - {id: customer-inspection, evidence: "memo inspection paragraph"}
-```
-
-`decision` is `ready`, `conditional`, `hold` or `uncertain`; `no_outstanding_items` is a
-boolean or null when the memo makes no such assertion. A ready claim is
-flagged when the selected ledger is blocked or inconclusive. A no-outstanding
-claim is flagged when selected in-scope items remain pending, including
-operation-time reconfirmation. Optionally list the ledger IDs explicitly
-addressed in the memo, with document locators; the report lists selected
-pending in-scope IDs not included. Omit `addressed_requirements` to skip this
-comparison, or supply an empty list if no requirements are addressed.
-This does not predict whether a future operation will fail. It does not read
-the memo, judge whether its discussion is adequate, or verify the caller's
-transcription; no flags do not prove the memo or readiness determination is correct.
-
-For a letter and work-package handoff, set `prepare_handoff: true`. The report
-then includes each selected pending in-scope item, its stated basis, owner,
-action, verification and deadline information. Use this list to draft both
-deliverables, preserving uncertainty and separating proposed from confirmed
-owners. To compare each deliverable independently, transcribe its reviewed
-coverage:
-
-```yaml
-deliverable_reviews:
-  - id: letter
-    evidence: "letter draft and reviewed paragraphs"
-    addressed_requirements:
-      - {id: customer-inspection, evidence: "letter inspection paragraph"}
-  - id: work-package
-    evidence: "work-package description as retrieved from service"
-    addressed_requirements: []
-```
-
-An empty list means no selected items were transcribed as addressed. These
-checks do not read either deliverable, assess the discussion, confirm creation,
-or create an external work package. Check the actual service response and
-identifier independently; a local draft is not a created work package.
-
-This is a review ledger, not a source parser, engineering-compliance engine,
-authorization, signature or OpenProject client. Retain the configuration
-and original sources with the report. Do not report a work package as
-created without executing and verifying the task's actual service.
-
 ## Division 26 specification support
 
 These are partial preparation and review tools, not an automatic design,
@@ -520,35 +213,6 @@ the transfer delay, starter controls and settings. The screen does not establish
 emergency classification, generator, limit or calculation method applies,
 optimize step count, or check restoration timing.
 
-### Package review
-
-`review_spec_package` checks an explicitly listed nested package against a
-caller-supplied workbook contract and selected DOCX structure:
-
-```yaml
-archive_path: /filesystem/submission.zip
-source_evidence: "reviewed package and task scope"
-sections:
-  - {path: "specs/26 20 00.docx", number: "26 20 00"}
-known_sections: ["26 20 00", "26 08 00"]
-workbook_contract:
-  path: design_basis.xlsx
-  sheets:
-    Summary: [id, value]
-    Notes: [item, comment]
-  require_rows: [Summary]
-```
-
-List **all** required delivered section paths and all known project section
-numbers, including legitimate sections delivered separately. The tool reports
-missing and unexpected files, missing sheets/headers, empty core sheets,
-literal part/article/end headings, brackets/blanks, `NOTE:` heuristics and section
-references not in the supplied known list. Extra workbook columns are allowed.
-It counts rows but does not check their required contents, formulas, retained
-guide text, completeness or calculation correctness. `structure_matches`
-means only that these limited checks found no issue, not that the package is
-ready for submission or compliant.
-
 ### Three-phase short-circuit calculation
 
 `calculate_short_circuit` calculates a radial network from utility and
@@ -707,141 +371,6 @@ Neither tool extracts IFC geometry or criteria automatically,
 checks obstructions, selects a minimum fixture count, establishes whether a
 re-layout is buildable, or approves the lighting design.
 
-## Feeder queue and capacity screening
-
-`review_feeder_capacity` records caller-reviewed queue observations and
-subtracts explicitly selected post-baseline projects from a cited capacity
-baseline. It does not select authoritative sources or apply a withdrawal
-policy. Use `extract_source_rows` where appropriate to copy workbook cells;
-independently examine the actual study, queue, case records and other evidence.
-
-Pass YAML as `input_path` and a JSON destination as `output_path`. This is a
-generic example, not a finding about any real feeder:
-
-```yaml
-feeder: "F-1"
-review_date: "2025-07-14"
-baseline:
-  capacity_kw: 1800
-  as_of: "2024-10-15"
-  evidence: "planning study, section 4"
-  scope_evidence: "planning study, section 3"
-adjustment_cutoff:
-  excluded_through: "2024-05-15"
-  evidence: "applicable adjustment method and publication date"
-queue:
-  as_of: "2025-07-14"
-  evidence: "active queue export, date and sheet"
-  inventory_complete: false
-  inventory_evidence: "on-hold and case records not yet reviewed"
-requested_kw: 3000
-request_evidence: "pre-application request, page 2"
-projects:
-  - id: "older"
-    treatment: exclude_by_date
-    treatment_evidence: "queue date is outside the adjustment period"
-    selected_observation: queue
-    differences_review_evidence: null
-    observations:
-      - id: queue
-        as_of: "2025-07-14"
-        queue_date: "2024-04-03"
-        feeder: "F-1"
-        capacity_kw: 690
-        status: "construction"
-        evidence: "active queue export, sheet and row"
-  - id: "A"
-    treatment: already_in_baseline
-    treatment_evidence: "planning study, section 3"
-    selected_observation: queue
-    differences_review_evidence: null
-    observations:
-      - id: queue
-        as_of: "2025-07-14"
-        queue_date: "2024-09-18"
-        feeder: "F-1"
-        capacity_kw: 1200
-        status: "system impact study"
-        evidence: "active queue export, sheet and row"
-  - id: "B"
-    treatment: deduct
-    treatment_evidence: "post-baseline queue entry; baseline scope reviewed"
-    selected_observation: queue
-    differences_review_evidence: null
-    observations:
-      - id: queue
-        as_of: "2025-07-14"
-        queue_date: "2025-02-06"
-        feeder: "F-1"
-        capacity_kw: 1000
-        status: "technical screening"
-        evidence: "active queue export, sheet and row"
-```
-
-Use kW throughout, and quote ISO dates. `as_of` is the record's effective or
-snapshot date, not the date it was read; `queue_date` may be `null` if unknown.
-Provide every relevant project once, with separate observations for conflicting
-or changing records. Select an observation by its exact ID and cite the basis
-for each treatment: `already_in_baseline`, `deduct`, `exclude`,
-`exclude_by_date`, or `unresolved`. `exclude_by_date` requires a cited
-`adjustment_cutoff` and a selected queue date on or before its
-`excluded_through` date. This is a date-based exclusion from the selected
-adjustment method, **not** a finding that the project is physically included
-in the baseline. Omit the cutoff when not using this treatment. Set its
-inclusive date only when supported by the applicable rule; day-level dates
-cannot establish the order of events occurring on the same day. The tool does
-not infer a treatment from a date or status. Do not
-deduct a project already reflected in the baseline. If a baseline project has
-changed, been withdrawn or moved and its effect on the baseline is uncertain,
-use `unresolved` or obtain a revised authoritative baseline; this tool cannot
-add capacity back. If a selected deduction's capacity is omitted or null, the report lists
-the missing value and known deductions but leaves the total deduction, candidate
-capacity and claim comparison unevaluated. It does not substitute zero.
-
-The report includes all observations, differences in feeder, capacity, status
-or queue date, treatment evidence and the arithmetic candidate. Different
-observations may represent legitimate changes, but require a cited
-`differences_review_evidence` before comparison. Mark inventory complete only
-after reviewing all relevant sources, including held and withdrawn projects
-and case records. An incomplete inventory, queue snapshot older than the review
-date, unresolved treatment or unreviewed difference makes the comparison
-`inconclusive`. Even otherwise, `within_candidate` or `above_candidate` is
-only a comparison with **caller-supplied screening arithmetic**. The candidate
-may be negative and is not clipped to zero.
-
-Optionally add a manually transcribed `reported_claim` to compare a response
-against the selected scenario:
-
-```yaml
-reported_claim:
-  value_kw: 800
-  kind: upper_bound # conditional_candidate, current_available, or upper_bound
-  tolerance_kw: 0 # caller-chosen absolute tolerance, in kW
-  evidence: "response, page 1"
-  baseline_kw: 1800
-  baseline_scope_evidence: "response and selected baseline use the same study and scope"
-  deductions: # complete list of deductions explicitly reported in the response
-    - id: "B"
-      evidence: "response, page 1"
-```
-
-`baseline_kw`, `baseline_scope_evidence`, and `deductions` are optional.
-Omit `deductions` when the response's deductions have not been fully reviewed;
-an empty list asserts that none were reported. The tool compares deduction
-treatments only if baseline values match within the chosen tolerance and the
-caller cites evidence that their scopes match. Different baselines may yield
-the same candidate through valid different deductions, so those treatments
-are not compared. A match in numbers alone does not establish current capacity
-or an upper bound; such claims are flagged as unverified by this screen. The
-checker does not read or authenticate the response, sources, or scope evidence.
-
-The tool cannot verify source evidence, completeness, dates, source precedence
-or baseline scope; it cannot resolve policy, changes within the baseline,
-network thermal, voltage or protection limitations, or capacity reservations.
-It does not establish current hosting capacity, perform a feeder study, or
-approve an interconnection. Candidate values remain provisional even when a
-comparison is produced.
-
 ## Interval load comparison
 
 `check_interval_load` compares requested capacity in kW with the lowest
@@ -926,297 +455,6 @@ Malformed, duplicate, nonfinite, off-grid
 or out-of-period readings are errors. An excluded reading need not be present.
 The tool does not check whether the project data, exclusions or assumptions
 are correct; its status remains partial even when the comparison passes.
-
-## Installed equipment-list comparison
-
-`check_equipment_list` compares caller-documented installed manufacturer/model
-identities with explicitly selected body rows of an `.xlsx` equipment list.
-It flags a change from an optional previously documented model and reports
-matching worksheet cells. It does not discover substitutions, inspect the
-source evidence, infer which list is current, check firmware or certification
-conditions, determine whether the inventory covers every protective device,
-or grant a waiver or permission to operate.
-
-Pass YAML as `input_path` and a JSON destination as `output_path`:
-
-```yaml
-xlsx_path: "/filesystem/equipment-list.xlsx"
-edition: "2025-Q2"
-edition_effective_date: "2025-04-30"
-review_date: "2025-07-14"
-current_edition_confirmed: false
-edition_evidence: "edition cover; later editions not yet checked"
-catalog_complete: false
-catalog_evidence: "selected inverter rows; other categories not yet checked"
-ranges:
-  - sheet_name: "Inverters"
-    manufacturer_column: "A"
-    model_column: "B"
-    first_data_row: 2
-    last_data_row: 20
-components:
-  - site: "Site A"
-    component: "inverter"
-    manufacturer: "Example Manufacturer"
-    model: "INV-200"
-    evidence: "as-built equipment inventory, page 2"
-    previous:
-      manufacturer: "Example Manufacturer"
-      model: "INV-100"
-      evidence: "original checklist, page 1"
-```
-
-Select every applicable body range from the correct edition; include separate
-ranges for relevant equipment categories. Every selected manufacturer/model
-cell must contain literal nonempty text, not a formula. Matches ignore leading
-and trailing whitespace and case only; punctuation and internal spacing must
-match exactly. The report lists all matching cells, including duplicates.
-
-Set `current_edition_confirmed` true only after checking for a later edition
-effective on the review date. Set `catalog_complete` true only after verifying
-that the selected ranges include all relevant listings for an absence check.
-Omitted or null confirmation flags are listed in `missing_inputs`; the report
-still records matching rows, without treating unknown confirmation as true.
-An unconfirmed current edition makes every comparison inconclusive; an
-incomplete catalog makes an unmatched model inconclusive. A model found in a
-confirmed current edition is only a model match, even if other rows are missing:
-it is never a finding of device or facility eligibility. Provide each installed
-component separately and verify firmware, certification scope, all required
-devices, signed dispositions and other project-specific conditions separately.
-
-## Device observations and priced assemblies
-
-`find_symbol_candidates` searches one PNG plan region for a caller-selected
-symbol crop from a PNG legend. For example:
-
-```yaml
-template_path: "/filesystem/project/drawings/legend.png"
-plan_path: "/filesystem/project/drawings/plan.png"
-template_evidence: "reviewed legend, symbol R1"
-plan_evidence: "issued device plan"
-symbol_label: R1
-template_box_px: [476, 456, 514, 487]
-search_box_px: [1000, 550, 2000, 1100]
-minimum_score: 0.8
-minimum_spacing_px: 20
-max_candidates: 100
-```
-
-Coordinates are `[left, top, right, bottom]` in original image pixels, with
-right and bottom exclusive. Choose and verify both rectangles against the
-actual images; the values above are only an example. Templates must be
-4–200 pixels per dimension; search regions are limited to 4 million pixels.
-The tool returns candidate boxes, normalized grayscale correlation scores,
-source hashes and whether results were truncated. The minimum spacing is a
-Chebyshev distance between match origins; nearby matches may be suppressed.
-`suppressed_nearby_peaks` exposes threshold-passing local peaks near returned
-candidates, up to `max_candidates`; its separate truncation flag reports when
-more such peaks exist. These peaks can represent distinct nearby devices or
-duplicate responses, and do not enumerate all missed symbols. Review them
-individually; reducing spacing can help expose close symbols but also increases
-duplicate responses. Never deduplicate different sheets by raw pixel distance:
-use the issued match-line ownership and verified drawing registration.
-It searches at **one scale and orientation**. Scores are not probabilities,
-and results are **not counts**: backgrounds or similar symbols can match, and
-small, rotated, obscured or low-scoring symbols can be missed. Review every
-candidate and inspect the whole relevant drawing independently, including
-match lines, addenda, keyed notes and enlarged plans.
-Omitted or null symbol labels and template or plan evidence are listed in
-`missing_inputs`; the returned boxes remain unverified image matches, not
-identified device counts.
-
-`aggregate_device_observations` aggregates explicitly reviewed observations
-into takeoff, location and condition totals. The following is synthetic:
-
-```yaml
-evidence: "reviewed legend, plans and addendum"
-legend:
-  - type_mark: R1
-    description: "duplex receptacle"
-    evidence: "legend entry"
-observations:
-  - id: plan-A1
-    sheet: E-201
-    grid_bay: A1
-    type_mark: R1
-    condition: DRY-STUD
-    count: 2
-    disposition: counted
-    evidence: "reviewed plan symbols"
-  - id: unknown-A1
-    sheet: E-201
-    grid_bay: A1
-    type_mark: null
-    condition: null
-    count: 1
-    disposition: unresolved
-    symbol_description: "unrecognized symbol"
-    evidence: "reviewed plan"
-```
-
-Each observation has a unique ID and a `counted`, `reference`, `deleted` or
-`unresolved` disposition. The caller must determine those dispositions,
-including match lines, addenda and keyed notes. Non-counted observations
-are reported separately; unresolved symbols have no type mark and are never
-counted. Legend marks without counted observations appear with zero quantity.
-`takeoff_rows` and `location_rows` have the requested column names;
-`condition_totals` can be used to prepare assembly inputs. The tool does
-**not** read drawings, identify symbols, verify conditions or establish that
-the observations are complete.
-An omitted or null observation count is listed in `missing_inputs`. Affected
-totals are null, with `known_quantity` or `known_count` retaining the sum of
-known counted observations; unrelated marks and groups remain calculable.
-Missing counts on excluded observations do not affect counted totals.
-
-After producing the final ZIP, optionally compare selected marks with its
-root-level `takeoff.csv` by adding:
-
-```yaml
-takeoff_reconciliation:
-  archive_path: "/filesystem/project/output/submission.zip"
-  checks:
-    - {type_mark: R1, mode: minimum}
-  location_checks:
-    - {type_mark: R1, sheet: E-201, mode: minimum}
-    - {type_mark: R1, condition: DRY-STUD, mode: exact}
-```
-
-`minimum` flags a reported quantity below the caller-reviewed counted
-observations; use it only when those observations are distinct devices.
-`exact` requires a complete review of the selected type or group. If an
-unresolved symbol could belong to that scope, an exact check is inconclusive,
-unless the reported count is already below the known reviewed count. The
-same rule applies to missing counted quantities for both minimum and exact
-checks; `known_reviewed_count` records the lower bound. A missing unresolved
-count also makes an exact check inconclusive within its scope, but does not
-block a minimum check based on complete counted observations. The report gives
-`unresolved_count_in_scope`: all unresolved symbols for type and
-condition checks, or those on the selected sheet for sheet checks, and counts
-inconclusive checks separately from issues. Location checks compare `locations.csv`
-totals for the selected (sheet, type mark), across bays and conditions, or
-(type mark, condition), across sheets and bays. Specify exactly one of `sheet`
-and `condition` per check; `checks` may be empty when location checks are
-present. Sheet, mark and condition values must match after surrounding
-whitespace is stripped; filenames and sheet IDs are not treated as aliases.
-An absent group is compared as zero and separately reported as absent. The
-report hashes the ZIP and each CSV read, and rejects duplicate type marks,
-duplicate full location keys or malformed quantities. A matching result does
-not verify the observations, bay distribution, other device types, BOM, or
-overall package completeness.
-
-`calculate_device_bom` prices supplied assemblies by each item's combined
-required quantity, then calculates the whole-carton purchase including the
-specified spare fraction. For example, with synthetic counts:
-
-```yaml
-evidence: "reviewed counts and assemblies"
-spare_fraction: 0.05
-spare_evidence: "owner stock requirement"
-items:
-  - line_item: ACC-IG-CONDUCTOR
-    description: "insulated grounding conductor"
-    unit: EA
-    carton: 10
-    price_evidence: "project price list, item ACC-IG-CONDUCTOR"
-    bands:
-      - {minimum: 1, maximum: 2, unit_price: 3.75}
-      - {minimum: 3, maximum: 23, unit_price: 3.36}
-      - {minimum: 24, maximum: null, unit_price: 3.10}
-assemblies:
-  - type_mark: R4
-    condition: IG
-    device_count: 3
-    evidence: "reviewed count and assembly"
-    items:
-      - {line_item: ACC-IG-CONDUCTOR, per_device: 1}
-```
-
-Price bands must cover all positive quantities consecutively, beginning at 1
-and ending with a null maximum. Prices must be in whole cents. Each
-type-mark/condition pair appears once and names its selected items and
-integer per-device multiplicities. `bom_rows` contains attribution rows and
-one `(PURCHASE)`/`(STOCK)` row per used item. The basket total sums only
-attribution rows; the separate purchase total is informational. Price
-selection uses the combined **required** quantity, not the purchased
-quantity. The supplied spare fraction applies to every item, including labour:
-independently determine whether that rule is appropriate to the task.
-Omitted or null spare fractions, spare evidence, carton sizes and band prices
-are listed in `missing_inputs`. Missing spares, their evidence or an item's
-carton size leaves affected purchase quantities unknown without blocking
-installed attribution. Missing prices leave affected extended prices unknown.
-Complete totals are withheld when a row is unknown; `known_basket_total_usd`
-and `known_purchase_total_usd` sum only calculable rows.
-
-For an optional assembly screen, add `capabilities` and `capability_evidence`
-to every item in the assembly, and add `review` to the assembly. It uses the
-same requirement and forbidden-token format as `review_device_assembly`:
-
-```yaml
-review:
-  requirements:
-    - id: damp-box
-      all_of: [BOX, DAMP]
-      minimum_per_device: 1
-      evidence: "reviewed box requirement"
-  forbidden: []
-```
-
-The report includes each selected review and a summary of reviewed pairs and
-missing or forbidden capabilities. Unreviewed pairs stay unreviewed, and a
-match only reflects caller-supplied tags and requirements. Missing tags mean
-not demonstrated, not proof of failure; verify product listings and the
-applicable requirements. Pricing is unchanged, even if an assembly has issues.
-If selected review inputs or product capability evidence are missing, pricing
-can still proceed, but the assembly review summary records the missing inputs
-and cannot claim that all selected requirements matched.
-For example, a dry-only box must not be assumed suitable for a damp location,
-and an unavailable required hood must be identified rather than invented.
-
-The tool accepts supplied bands and does not resolve source conflicts.
-It does not choose compliant assemblies,
-verify counts, determine whether the catalogue contains required accessories,
-or prove completeness, safety or cost optimality. Exporting the returned
-rows and writing the full submission remain separate work.
-
-`review_device_assembly` compares caller-supplied product capabilities and
-requirements for one type-mark/condition pair:
-
-```yaml
-type_mark: R5
-condition: DAMP
-evidence: "reviewed assembly for damp receptacle"
-items:
-  - line_item: DEV-GFCI-20
-    per_device: 1
-    capabilities: [WET, GFCI, WEATHER-RESISTANT]
-    evidence: "project catalogue, DEV-GFCI-20"
-requirements:
-  - id: wet-receptacle
-    all_of: [WET, GFCI]
-    minimum_per_device: 1
-    evidence: "project wiring-device specification"
-  - id: extra-duty-hood
-    all_of: [WHILE-IN-USE, EXTRA-DUTY]
-    minimum_per_device: 1
-    evidence: "project wiring-device specification"
-forbidden: []
-```
-
-Each requirement's tags and minimum must be satisfied by the **same item**.
-`forbidden` can list objects with `token` and `evidence` to flag selected
-items with a documented prohibited property. Missing tags are
-`not_demonstrated`, not proof of failure; an evidenced item with a forbidden
-tag and known quantity is reported as present. All requirements, item
-properties and quantities are caller-supplied and require independent
-verification. This comparison does not
-establish catalogue completeness, suitability or code compliance. Document
-unavailable required items rather than inventing a priced item.
-Omitted or null inventories, item quantities, capability tags, product
-evidence, review evidence or requirement fields are listed in `missing_inputs`.
-Unevidenced item capabilities cannot establish forbidden presence or absence.
-Known matches remain visible; checks that could change with missing data
-are inconclusive or not evaluated. An explicitly empty forbidden list remains
-different from an unknown list.
 
 ## Raceway circuit comparison
 
@@ -1496,11 +734,6 @@ conductor list remains invalid.
 The tool does not verify lug material compatibility, reduced termination tails,
 protective-device coordination, source evidence or overall compliance.
 
-`check_common_cable_constraints` accepts the same inputs except `raceway`,
-for installations where a raceway geometry comparison is not applicable.
-It performs the same grounding, parallel-set and terminal comparisons and
-has the same source-data and compliance limitations.
-
 ## Drawing route lengths
 
 `measure_dxf_routes` measures one explicitly selected route layer per circuit
@@ -1533,56 +766,6 @@ Omitted or null termination allowances, vertical lengths or their evidence are
 listed in `missing_inputs`. Measured horizontal segments and available
 allowances remain visible, while the affected complete and rounded route
 lengths are null. Missing inputs for one route do not block other routes.
-
-`check_route_coverage` reads riser callouts and checks the selected schedule
-rows against selected plans before measuring supported routes:
-
-```yaml
-schedule:
-  source_path: "/filesystem/project/schedules/loads.xlsx"
-  source_evidence: "issued connected load schedule"
-  sheet_name: "Connected loads"
-  header_row: 1
-  first_data_row: 2
-  last_data_row: 33
-  circuit_column: "A"
-  sheet_column: "L"
-riser:
-  source_path: "/filesystem/project/drawings/E-618.dxf"
-  source_evidence: "issued E-618 vertical run schedule"
-  text_layer: "E-TEXT"
-plans:
-  - sheet: "E-611"
-    source_path: "/filesystem/project/drawings/E-611.dxf"
-    source_evidence: "issued E-611 plan"
-  # Include every other plan referenced by the selected schedule rows.
-route_layer_prefix: "E-RTE-"
-termination_allowance_each_ft: 8
-allowance_evidence: "applicable owner standard, section 4.2.4"
-```
-
-The selected schedule headers must be exactly `circuit` and `routed on
-sheet`, and the selected cells must be literal, nonblank text. The riser
-parser supports modelspace TEXT in the form `B-01 RISE 12'` on the selected
-layer, including decimal feet. It reports unrecognized RISE text and
-unsupported text-bearing block entities; it does not interpret other riser
-formats. A horizontal route is measured when the schedule entry and plan layer
-are unique, the layer is on the scheduled supplied sheet, and the geometry
-meets the `measure_dxf_routes` requirements. A missing or ambiguous riser
-callout leaves the full route length unknown without blocking that horizontal
-measurement. Missing termination allowances or their evidence likewise leave
-full lengths unknown but do not change the source-coverage comparison.
-Duplicates, missing
-or unexpected items and unsupported route geometry are reported rather than
-guessed. The result includes schedule cell coordinates, riser and route
-entity handles, source hashes and each measured segment.
-
-`complete_within_selected_sources` applies **only** to the chosen row range,
-plans, layer prefix and riser layer. It does not prove that the selected
-sources cover the whole project, the drawing scale or route is correct, the
-callout is applicable, or that the resulting design is safe or compliant.
-Review the actual drawing notes and governing standard before using the
-lengths. The eight-foot allowance above is an example, not a universal rule.
 
 ## Cable-pulling screen
 
@@ -1677,123 +860,6 @@ the section interior and both ends, and sidewall must include all bends within
 the section. The overall maximum includes these values even if tension falls
 later. The tool does not verify the external calculation or its bend radii.
 
-## MV conveyance route screen
-
-`check_conveyance_route` checks lengths and endpoint continuity of caller-selected
-site segments and screens selected retained-tree zones using explicitly
-supplied criteria. These inputs are illustrative, not design criteria:
-
-```yaml
-evidence: "reviewed plan and tree survey"
-route_criteria:
-  evidence: "reviewed tree protection criteria"
-  tree_radius_ft_per_dbh_in: 1
-  excavation_tree_zone: prohibited
-  methods:
-    CE:
-      location: underground
-      excavation_width_required: true
-      tree_zone: prohibited
-      evidence: "reviewed trench requirement"
-    HDD:
-      location: underground
-      excavation_width_required: false
-      tree_zone: minimum_cover
-      minimum_cover_in: 48
-      evidence: "reviewed bore requirement"
-segments:
-  - id: S1
-    method: CE
-    points_ft: [[0, 0], [100, 0]]
-    excavation_width_ft: 4
-    cover_in: 36
-    evidence: "route plan"
-trees:
-  - {id: T1, point_ft: [40, 10], dbh_in: 12, status: retained, evidence: "arborist survey"}
-excavations:
-  - {id: MH1, point_ft: [100, 0], radius_ft: 5, evidence: "excavation limits"}
-utility_checks:
-  - id: U1-crossing
-    segment_id: S1
-    relation: crossing
-    points_ft: [[50, -20], [50, 20]]
-    route_width_in: 36
-    route_height_in: 24
-    route_top_depth_in: 36
-    utility_diameter_in: 12
-    utility_top_depth_in: 72
-    minimum_clearance_in: 12
-    criteria_evidence: "reviewed crossing requirement"
-    evidence: "reviewed utility trace and crossing profile"
-```
-
-Coordinates are site feet. Each segment supplies its full polyline, a method
-declared in `route_criteria.methods`, symmetric excavation width and minimum
-cover in inches; use null cover for overhead. Method names are caller-defined.
-The protection radius is supplied as feet per inch of tree diameter. A method
-declares whether it is overhead or underground, whether positive excavation
-width is required, and its tree-zone rule: `prohibited`, `minimum_cover`,
-`inconclusive`, or `not_evaluated`. Only `minimum_cover` takes a positive
-`minimum_cover_in`; it compares the supplied minimum cover through the zone.
-Overhead interactions must be `not_evaluated`. Unchecked interactions do not
-become passes. `excavation_tree_zone` is `prohibited` or `inconclusive`.
-Only `retained` and `removed` are accepted tree statuses. Include bore pits, manholes and pole
-excavations separately as conservative circular footprints. These examples do
-not represent an actual route. Inventory completeness, utility crossings,
-other clearances, construction limits, cover profiles, route feasibility and
-approvals remain unchecked.
-
-Optionally supply explicitly selected `utility_checks`, with a reviewed utility
-polyline, relation (`parallel` or `crossing`), outside dimensions and top
-depths in inches from the same grade datum. Supply `minimum_clearance_ft`
-for a parallel check or `minimum_clearance_in` for a crossing, plus
-`criteria_evidence`. Each minimum must be positive. Parallel checks compare
-plan centerline distance minus half the two widths with the supplied minimum.
-Crossing checks require point intersections and compare the vertical edges at
-the crossing with the supplied minimum. Depths and dimensions must apply at the relevant location; the
-tool does not infer a utility alignment from isolated survey points, classify
-the relationship, verify changing grades or check unlisted utilities.
-Omitted or null underground cover or a `minimum_cover` criterion is listed
-in `missing_inputs`; the affected tree comparison is inconclusive while route
-lengths and independent interactions remain available. For utility checks,
-only dimensions needed for the selected relation are required to calculate
-clearance. Missing dimensions, minimum clearance or criteria evidence withhold
-the affected comparison; calculable clearance remains visible.
-
-## Selected DXF bend geometry
-
-`analyze_conveyance_geometry` reads one caller-selected open, unbulged DXF
-LWPOLYLINE in site feet. Every interior vertex must be classified in order:
-
-```yaml
-source_path: "/filesystem/project/selected-routes.dxf"
-source_evidence: "reviewed plan and coordinate system"
-layer: "C01-ROUTE"
-vertices:
-  - {kind: bend, radius_ft: 25, evidence: "field bend and installation standard"}
-  - {kind: structure, evidence: "manhole location"}
-  - {kind: straight, evidence: "collinear intermediate vertex"}
-riser_elbows:
-  - {end: start, radius_ft: 3, vertical_straight_ft: 4, evidence: "reviewed terminal section"}
-  - {end: end, radius_ft: 3, vertical_straight_ft: 4, evidence: "reviewed terminal section"}
-```
-
-For bends, it calculates deflection, tangent points, straight lengths and arc
-length, rejecting adjacent bends whose tangencies do not fit. Structures are
-sharp breaks, not bends; straight vertices must actually be collinear. Each
-optional terminal elbow is 90 degrees: its horizontal tangent is removed
-from the adjacent plan straight, its arc is added, and its separately supplied
-vertical straight length must be measured **beyond** the vertical tangent.
-The output includes the total centerline length, not termination allowances.
-Omitted or null bend radii and riser vertical straight lengths appear in
-`missing_inputs`. Independent angles, elbows and unaffected straights remain
-available, but affected tangencies and the total length are null. A known
-tangency that already exceeds an adjacent segment is still rejected.
-Plan vertices must be theoretical intersections, not already drawn tangent
-points. The tool does not verify the selected route, actual arc clearances,
-risers, structures, criteria or constructability. In particular, the separate
-tree and utility screen uses the supplied polyline, not these rounded arcs.
-
 ## Segmented voltage-drop cases
 
 `check_voltage_drop_circuit` calculates balanced single- or three-phase AC
@@ -1850,665 +916,242 @@ comparisons; one case's missing evidence does not block other cases.
 The shared-thermal optimizer
 requires complete voltage-drop inputs and explicitly rejects incomplete ones.
 
-## Cost ledger and candidate screening
+## Arc-flash incident energy and NFPA 70E PPE (IEEE 1584)
 
-`calculate_cable_cost` totals explicitly supplied quantities and prices:
-
-```yaml
-evidence: "price book, cable price list, and complete circuit takeoff"
-inventory_complete: false
-quantity_break_ft: 38000
-conductor_discount_fraction: 0.06
-lines:
-  - id: "F1 phase"
-    category: "conductor"
-    quantity: 600
-    material_usd_per_unit: 1.258
-    labor_usd_per_unit: 0.377
-    evidence: "schedule and price list"
-  - id: "F1 termination sets"
-    category: "termination"
-    quantity: 4
-    material_usd_per_unit: 27.11
-    labor_usd_per_unit: 27.83
-    evidence: "two sets, two ends, price per set per end"
-  - id: "F1 conduit"
-    category: "raceway"
-    quantity: 200
-    material_usd_per_unit: 4
-    labor_usd_per_unit: 3
-    evidence: "two 100-ft runs and price book"
-```
-
-Conductor and raceway quantities are feet; terminations use the source's
-pricing unit. Include all phase, neutral and EGC conductor feet. The configured
-discount applies to both material and labor for conductor lines only; it does
-not discount termination or raceway lines. A complete inventory is required
-for a project total. If the inventory is incomplete and below the break, the
-break is inconclusive and the listed subtotal is provisional and undiscounted.
-Existing duct banks and trays should only be costed where the scope requires it.
-Dollar amounts are decimal strings, without rounding.
-Omitted or null inventory status, break, discount, quantities or prices are
-listed in `missing_inputs`. Independent line costs remain available; incomplete
-listed totals are null. Available subtotals exclude uncalculated amounts and
-may be provisional; `listed_cost_status` distinguishes incomplete and
-provisional totals. The selectors require complete cost inputs before ranking.
-
-`screen_raceway_candidates` accepts the following wrapper. Each
-`raceway_check` uses `check_raceway_circuit` inputs, and `constraints` uses
-`check_cable_constraints` inputs. Supply complete inputs for a final ranking:
+`calculate_arc_flash_ieee1584` evaluates bus-by-bus arcing current (100% and
+85% reduced), incident energy ($\text{cal/cm}^2$ and $\text{J/cm}^2$),
+arc-flash boundary ($1.2\text{ cal/cm}^2$), and NFPA 70E PPE categories using
+IEEE 1584-2002 (0.208–15 kV) and Ralph Lee (>15 kV).
 
 ```yaml
-evidence: "documented candidate list and costs"
-candidates:
-  - id: "option-A"
-    raceway_check: { ... }
-    constraints: { ... }
-    installed_cost_usd: 1000
-    cost_evidence: "documented, comparable candidate cost"
+study_id: AF-HALL-1
+evidence: "synthetic short-circuit and clearing-time inputs"
+buses:
+  - id: LV-SWBD-1
+    voltage_kv: 0.48
+    equipment_type: switchgear  # switchgear, mcc_panel, open_air, cable
+    grounding: solidly_grounded # solidly_grounded, ungrounded, hrg
+    bolted_fault_ka: 20.0
+    clearing_time_s: 0.20
+    clearing_time_85pct_s: 0.25
+    working_distance_in: 24.0
+    max_incident_energy_cal_cm2: 8.0
 ```
 
-Replace the placeholder mappings with the full inputs above. Circuit and set
-count must match within each option, and circuit, load, path and voltage-drop
-criteria must match across options. Candidates with a failed **or
-inconclusive** implemented check are not ranked. Missing cost or cost evidence
-is listed in `missing_inputs` without blocking the engineering checks. If any
-candidate has inconclusive checks, or a passing candidate lacks cost or cost
-evidence, the ranking is inconclusive and `lowest_cost_passing_candidate` is
-null. `lowest_priced_confirmed_passing_candidate` remains available as a
-provisional result among the known passing and priced options. The cheapest
-passing option is only the cheapest among the supplied options under supplied
-costs; it is not a finding of compliance or a whole-project cost minimum. Manually account for
-shared duct/tray heating, project-wide size standardization, voltage-drop path
-budgets, quantity-break coupling, protective coordination and all other
-requirements not included in this screen.
+## Harmonics (IEEE 519), relay TCC / 87T coordination & SPD cascades
 
-## Project size count and voltage-drop paths
-
-Before using the cable tools, verify code editions and the adopting document
-against the issued project records and reconcile superseded criteria. Cite
-actual source filenames and revisions. For duct banks, independently identify
-the specified materials for native soil, surrounding backfill and encasement;
-their thermal resistivities are not interchangeable. `review_source_claims`
-can compare selected values from the final workbook (including one in a ZIP)
-against caller-transcribed source criteria. It does not read or authenticate
-the criteria, resolve their authority, or prove that the calculation used the
-values. Reconcile the schedule, basis and register independently.
-
-`check_cable_project` compares a supplied circuit inventory with a supplied
-size-count threshold and set limit, and accumulates explicit ordered paths:
+`check_harmonics_and_protection` provides `ieee519_harmonics` (PCC voltage &
+current THD/TDD vs. IEEE 519-2022 Tables 1–2, transformer K-factor, passive
+filter sizing & parallel resonance), `relay_coordination` (IEEE C37.112 / IEC
+60255 50/51 TCC CTI sweep + 87T CT mismatch & inrush restraint), and
+`spd_cascade` (UL 1449 MCOV, VPR, $I_n$ and SCCR verification).
 
 ```yaml
-evidence: "project standard, full circuit inventory, and riser"
-inventory_complete: true
-count_above_cmil: 83692
-maximum_distinct_sizes: 5
-maximum_sets: 6
-circuits:
-  - id: "F1"
-    phase_size: "1/0 AWG"
-    phase_area_cmil: 105534
-    sets: 1
-    evidence: "wire schedule"
-  - id: "F2"
-    phase_size: "1/0 AWG"
-    phase_area_cmil: 105534
-    sets: 1
-    evidence: "wire schedule"
-paths:
-  - id: "load running"
-    evidence: "riser and running-current voltage-drop calculations"
-    initial_voltage_v: 480
-    initial_upstream_pct: 0.4
-    segments:
-      - circuit: "F1"
-        voltage_v: 480
-        drop_pct: 1
-        circuit_limit_pct: 3
-        cumulative_limit_pct: 5
-        reset_before: false
-        evidence: "feeder calculation"
-      - circuit: "F2"
-        voltage_v: 208
-        drop_pct: 2
-        circuit_limit_pct: 3
-        cumulative_limit_pct: 5
-        reset_before: true
-        evidence: "branch calculation and documented permitted reset"
+study_id: PQ-PROT-1
+evidence: "synthetic harmonic spectrum, relay settings and SPD schedule"
+ieee519_harmonics:
+  voltage_ll_kv: 13.8
+  I_sc_amps: 15000.0
+  I_L_demand_amps: 600.0
+  harmonics: [{order: 5, pct_of_IL: 5.5}, {order: 7, pct_of_IL: 3.5}]
+  filter_kvar: 1200.0
+  filter_tuning_order: 4.7
+relay_coordination:
+  pairs:
+    - id: MAIN-FDR
+      min_cti_s: 0.30
+      downstream: {curve: ieee_very_inverse, pickup_amps: 600, tds: 1.0, inst_pickup_amps: 6000, inst_time_s: 0.05}
+      upstream: {curve: ieee_very_inverse, pickup_amps: 1200, tds: 2.5}
+      fault_currents_amps: [2000, 4000, 8000]
+  transformer_87t: {mva_rating: 40, v_hv_kv: 115, v_lv_kv: 13.8, ct_hv_ratio: 60, ct_lv_ratio: 400, slope1_pct: 30}
+spd_cascade:
+  stages:
+    - {id: MSB-SPD, location_type: type1, nominal_v_ln: 277, mcov_v: 320, vpr_v: 1200, max_vpr_v: 1500, in_ka: 20, sccr_ka: 200, available_fault_ka: 65}
 ```
 
-Only sizes **strictly larger** than `count_above_cmil` count; use one canonical
-size label per area, independent of material. Incomplete inventories cannot
-pass the size limit, although an already excessive count fails. Each path is
-an ordered, independently verified source-to-load chain. Each percent must
-refer to the segment's nominal voltage, with the initial upstream percent
-already on `initial_voltage_v`. A change of voltage base requires an explicit
-`reset_before: true`; only use a reset where the governing rules and source
-justify it. The tool cannot convert a voltage drop across a transformer
-without a reset. Supply separate paths and relevant loads/limits for different
-operating conditions, such as fire-pump running and locked-rotor cases. Path
-connectivity, complete inventory, source evidence, conductor sizing and the
-appropriateness of each reset are not verified.
+## UPS battery string, DC feeder sizing & UPS/DRUPS TCO
 
-Missing inventory confirmation, size or set limits, per-circuit sets, paths,
-initial upstream drop, segment drops and comparison limits are listed in
-`missing_inputs`. Independent checks still run. A missing drop makes the
-cumulative drop unknown until a documented reset; the reported
-`cumulative_drop_lower_bound_pct` sums only known nonnegative contributions
-and is not a complete drop. A lower bound above a known limit fails; otherwise
-an incomplete cumulative comparison is inconclusive. An explicitly empty
-path list remains invalid.
-
-## Joint interior-raceway selection
-
-`optimize_raceway_project` exhaustively evaluates combinations of supplied
-interior-raceway options. For each combination it applies the individual
-raceway and geometry checks, the supplied project size and set limits, the
-listed voltage-drop paths, and the project-wide conductor quantity break.
-It returns the least-cost passing combination **among the supplied options**,
-with the selected individual reports, path review and cost ledger.
-
-Supply YAML using this structure. The two placeholder mappings must be
-replaced with the complete inputs from the Raceway circuit comparison and
-Candidate geometry sections above:
+`size_ups_battery_and_dc_feeder` provides `battery_dc_sizing` (IEEE 485/1184
+VRLA/Li-ion string count with aging/temp margins, EOD current, and 2-way DC
+feeder voltage drop to inverter cutoff) and `ups_tco_comparison` (part-load
+efficiency curve, heat rejection, battery replacement schedule, and NPV TCO).
 
 ```yaml
-evidence: "reviewed circuit inventory, paths, prices, and candidate data"
-circuit_inventory_complete: true
-cost_inventory_complete: true
-paths_complete: true
-count_above_cmil: 83692
-maximum_distinct_sizes: 5
-maximum_sets: 6
-quantity_break_ft: 38000
-conductor_discount_fraction: 0.06
-fixed_cost_lines: []
-circuits:
-  - id: "F1"
-    options:
-      - id: "option-A"
-        phase_size: "250 kcmil"
-        raceway_check: { ... }
-        constraints: { ... }
-        cost_lines:
-          - id: "phase and ground conductor"
-            category: "conductor"
-            quantity: 800
-            material_usd_per_unit: 1
-            labor_usd_per_unit: 0.5
-            evidence: "verified lengths and unit prices"
-paths:
-  - id: "load running"
-    evidence: "source-to-load path and applicable limits"
-    initial_voltage_v: 480
-    initial_upstream_pct: 0
-    segments:
-      - circuit: "F1"
-        cumulative_limit_pct: 5
-        reset_before: false
-        evidence: "feeder path and limit"
+system_id: UPS-A1
+evidence: "synthetic UPS battery and TCO inputs"
+battery_dc_sizing:
+  chemistry: vrla  # or li_ion
+  it_load_kw: 1000.0
+  inverter_efficiency: 0.96
+  runtime_min: 10.0
+  v_eod_string_v: 400.8
+  cells_per_string: 240
+  watts_per_cell: 1850.0
+  redundant_strings: 1
+  v_inv_min_v: 392.0
+  dc_feeder: {one_way_length_ft: 100, resistance_ohm_per_kft: 0.0258, parallel_sets: 4, conductor_ampacity_amps: 750}
+ups_tco_comparison:
+  it_load_kw: 10000
+  study_years: 15
+  discount_rate: 0.06
+  electricity_usd_per_kwh: 0.10
+  options:
+    - {id: VRLA, capex_usd: 6000000, annual_om_usd: 180000, operating_efficiency: 0.965, replacements: [{year: 5, cost_usd: 1200000}]}
+    - {id: LiIon, capex_usd: 7200000, annual_om_usd: 130000, operating_efficiency: 0.968}
 ```
 
-List every circuit and its options; every circuit must occur on at least one
-listed path. Use the same canonical size label and area throughout, independent
-of material. Each option's circuit and set count must match in its two checks;
-its phase size area is read from `constraints.phase_area_cmil`. All options
-for one circuit must describe the same load, voltage, route, ambient and
-individual voltage-drop limit. Include separate cost lines for each distinct
-conductor price, terminations and raceways; the abbreviated line above is
-illustrative, not a complete cost takeoff. `fixed_cost_lines` uses the same
-schema and includes only costs common to all options, without double counting.
-Include all phase, neutral and grounding conductor feet so the quantity break
-is computed correctly. The tool cannot verify cost quantities against a
-candidate's physical configuration.
+## 3-phase busway/RPP balancing, ISO 30134-2 PUE & loss NPV
 
-The three completeness fields must be explicitly true: confirm that the
-circuits and costs cover the scope being compared and that the listed paths
-cover the modeled load condition. The tool cannot independently verify those
-assertions. Each segment's drop is taken from its selected option's calculated
-circuit drop. The `upstream_drop_pct` and `cumulative_vd_limit_pct` in the
-individual `raceway_check` inputs are **not used** for the joint path
-comparison; instead, the path's initial upstream drop, cumulative limits and
-explicitly documented resets govern. The selected individual report still
-shows its original individual cumulative comparison, which may therefore
-differ from the joint path result. A voltage-base change without an explicit
-reset is rejected; the tool cannot determine whether a reset is permitted.
-
-Options with failed or inconclusive individual checks are excluded, and the
-report identifies excluded inconclusive options. If any exist, even a found
-candidate does not prove a minimum among all supplied options. If no candidate
-passes while options are inconclusive, the outcome is inconclusive rather than
-a finding of infeasibility. The search stops with an explicit error if the
-remaining Cartesian product exceeds 10,000 combinations; it never silently
-truncates the search.
-
-This tool covers only interior raceways and one voltage-drop load condition per
-circuit. It does not evaluate shared duct-bank or tray heating, protection
-coordination, different fire-pump load cases, full equipment compatibility,
-unlisted candidates or other missing requirements. A passing result is not
-an approved or fully compliant design, nor proof of a global project minimum.
-
-## Joint duct-bank and tray selection
-
-`optimize_shared_thermal_project` enumerates supplied alternatives and
-recalculates the shared duct-bank and tray models for each combination. It
-also checks duct occupancy, tray diameter-sum fill, the supplied project size
-and set limits, supplied voltage-drop paths, and the project cost ledger. The
-following **synthetic** example illustrates the complete structure; its
-values and review statement are not project evidence:
+`check_phase_balance_and_pue` provides `phase_balancing` (normal 50/50 and N-1
+failover A/B/C phase unbalance, fundamental neutral current, and optional
+greedy rebalancing) and `pue_energy_audit` (ISO/IEC 30134-2 PUE/DCiE meter
+closure and Al-vs-Cu feeder / transformer $I^2 R$ loss NPV comparison).
 
 ```yaml
-evidence: "synthetic example only"
-circuit_inventory_complete: true
-cost_inventory_complete: true
-paths_complete: true
-thermal_inventory_complete: true
-require_calculated_checks: true
-conductor_rating_c: 90
-count_above_cmil: 83692
-maximum_distinct_sizes: 5
-maximum_sets: 6
-quantity_break_ft: 38000
-conductor_discount_fraction: 0.06
-fixed_cost_lines: []
-duct_banks:
-  - id: "DB"
-    config:
-      evidence: "synthetic bank"
-      earth_ambient_c: 25
-      conductor_rating_c: 90
-      earth_resistivity_k_m_w: 0.60
-      encasement_resistivity_k_m_w: 0.55
-      insulation_resistivity_k_m_w: 3.5
-      duct_resistivity_k_m_w: 6.0
-      air_resistance_k_m_w: 0.40
-      load_factor: 1.0
-      bank_center_depth_m: 1.0
-      envelope_width_m: 0.6
-      envelope_height_m: 0.4
-      ducts:
-        - id: "D1"
-          x_m: -0.1
-          depth_m: 1.0
-          inside_diameter_m: 0.08
-          outside_diameter_m: 0.09
-          occupied: false
-          reserved: false
-trays:
-  - id: "T"
-    config:
-      evidence: "synthetic tray"
-      ambient_c: 46
-      conductor_rating_c: 90
-      convection_w_m2_k: 14
-      solar_absorptivity: 0.6
-      solar_irradiance_w_m2: 1030
-      tray_width_m: 0.45
-      maximum_fill_fraction: 0.9
-      fill_inventory_complete: true
-      fill_evidence: "synthetic inventory"
-      circuits: []
-      additional_cables: []
-circuits:
-  - id: "F1"
-    evidence: "synthetic load"
-    operating_current_a: 100
-    design_current_a: 120
-    voltage_v: 480
-    phases: 3
-    voltage_drop_cases:
-      - id: "running"
-        vd_load_a: 100
-        power_factor: 0.9
-        circuit_limit_pct: 5
-        evidence: "synthetic running case"
-      - id: "locked"
-        vd_load_a: 600
-        power_factor: 0.5
-        circuit_limit_pct: 15
-        evidence: "synthetic locked-rotor case"
-    options:
-      - id: "option-A"
-        evidence: "synthetic conductor data and drop calculation"
-        phase_size: "250 kcmil"
-        phase_area_cmil: 250000
-        sets: 1
-        current_carrying_conductors_per_set: 3
-        bare_diameter_m: 0.015
-        insulated_diameter_m: 0.025
-        rac_ohm_per_m: 0.0003
-        voltage_segments:
-          - id: "route"
-            one_way_length_ft: 100
-            r_ohm_per_kft: 0.1
-            x_ohm_per_kft: 0.08
-            evidence: "synthetic route and impedance"
-        common_constraints:
-          circuit: "F1"
-          evidence: "synthetic grounding and terminal data"
-          sets: 1
-          maximum_sets: 6
-          phase_area_cmil: 250000
-          minimum_parallel_phase_area_cmil: 105534
-          ampacity_only_phase_area_cmil: 125000
-          base_egc_area_cmil: 10000
-          selected_egc_area_cmil: 20000
-          egc_material: "copper"
-          terminals:
-            - name: "source"
-              maximum_conductor_area_cmil: 300000
-              terminals_per_phase: 1
-              evidence: "synthetic source"
-            - name: "load"
-              maximum_conductor_area_cmil: 300000
-              terminals_per_phase: 1
-              evidence: "synthetic load"
-        independent_review:
-          comparison: "pass"
-          evidence: "synthetic review; not a real engineering check"
-        duct_assignments:
-          - bank_id: "DB"
-            duct_ids: ["D1"]
-            termination_limit_a_per_set: 200
-        tray_assignments:
-          - tray_id: "T"
-            termination_limit_a_per_set: 200
-            additional_cables:
-              - description: "ground"
-                count: 1
-                diameter_m: 0.01
-                evidence: "synthetic ground"
-        cost_lines:
-          - id: "phase conductor"
-            category: "conductor"
-            quantity: 300
-            material_usd_per_unit: 1
-            labor_usd_per_unit: 0.5
-            evidence: "synthetic pricing"
-          - id: "ground conductor"
-            category: "conductor"
-            quantity: 100
-            material_usd_per_unit: 0.2
-            labor_usd_per_unit: 0.1
-            evidence: "synthetic pricing"
-          - id: "terminations"
-            category: "termination"
-            quantity: 2
-            material_usd_per_unit: 10
-            labor_usd_per_unit: 5
-            evidence: "synthetic pricing"
-paths:
-  - id: "load running"
-    evidence: "synthetic path"
-    initial_voltage_v: 480
-    initial_upstream_pct: 0
-    segments:
-      - circuit: "F1"
-        case_id: "running"
-        cumulative_limit_pct: 5
-        reset_before: false
-        evidence: "synthetic limit"
-  - id: "load locked"
-    evidence: "synthetic locked-rotor path"
-    initial_voltage_v: 480
-    initial_upstream_pct: 0
-    segments:
-      - circuit: "F1"
-        case_id: "locked"
-        cumulative_limit_pct: 15
-        reset_before: false
-        evidence: "synthetic limit"
+facility_id: HALL-A
+evidence: "synthetic rack allocations, meters and feeder costs"
+phase_balancing:
+  voltage_ll_v: 415.0
+  max_unbalance_pct: 5.0
+  optimize_rebalance: true
+  loads:
+    - {id: R1, kw: 20.0, bus_a_phase: A, bus_b_phase: A}
+    - {id: R2, kw: 20.0, bus_a_phase: B, bus_b_phase: C}
+pue_energy_audit:
+  pue_meters: {total_facility_energy_kwh: 13500000, it_equipment_energy_kwh: 10000000, cooling_energy_kwh: 2400000, power_loss_energy_kwh: 850000, misc_energy_kwh: 200000, target_pue: 1.4}
+  loss_comparison:
+    study_years: 10
+    discount_rate: 0.06
+    electricity_usd_per_kwh: 0.10
+    alternatives:
+      - {id: Cu, initial_cost_usd: 180000, current_amps: 1200, resistance_ohm_per_kft: 0.029, length_ft: 300, parallel_sets: 4}
+      - {id: Al, initial_cost_usd: 125000, current_amps: 1200, resistance_ohm_per_kft: 0.032, length_ft: 300, parallel_sets: 4}
 ```
 
-Provide every relevant bank and tray, including existing fixed loads and
-reserved ducts, in the same format as `check_duct_bank` and `check_cable_tray`.
-An empty tray can use `circuits: []`. Fixed loads are thermal neighbours, not
-candidate circuits; do not list a selectable circuit as a fixed load. Include
-their costs or sizes only if they belong in the project scope, and do not
-double count them. Every tray's fill inventory and all four project
-completeness confirmations must be explicitly true; these are caller
-assertions and are not independently verified.
+## Backup diesel fuel-tank geometry & autonomous runtime
 
-Each option must name one distinct duct per parallel set for each bank it uses.
-The selector divides the circuit's total operating and design currents by its
-set count for the duct model. Conflicting, occupied, or reserved duct
-assignments are excluded, and the report counts those conflicts. A conductor
-larger than its selected duct's inside diameter is excluded; this individual
-fit check is **not** a duct-fill check. Each tray assignment lists
-non-current-carrying cables for that option, with the actual total count across
-its sets; the selected current-carrying conductors are added automatically.
-All options for a circuit must use the same banks and trays, though the duct
-assignments may differ. All installations use the same conductor rating, AC
-resistance at that rating, insulated diameter and current-carrying conductor
-count per set for the selected cable. The supplied termination limit may
-differ between bank and tray; use the applicable raceway and free-air table
-values respectively. Group geometry, thermal properties and limitations are
-the same as the individual shared-thermal tools described above. Missing group
-evidence is listed in `missing_inputs`; unevidenced duct fit or thermal
-comparisons keep the search inconclusive instead of proving infeasibility.
-The report counts `thermal_inconclusive_combinations`.
-
-With `require_calculated_checks: true`, supply each circuit's `phases` and
-`voltage_drop_cases`, each option's `voltage_segments`, and its complete
-`common_constraints` input. The selector calculates every option's
-voltage-drop cases with `check_voltage_drop_circuit`, and screens its
-grounding, parallel-set and terminal inputs with
-`check_common_cable_constraints`. Circuit, sets and phase area must match the
-option, and voltage segments must describe the same route across options.
-Incomplete common constraints are rejected before selection; any failed
-common comparison excludes that option. Each path segment must
-name its circuit's `case_id`, and every supplied case must occur in a path.
-Different circuits can use different case IDs in the same path, but the
-currents must represent the **same simultaneous operating condition**.
-Supply separate upstream load cases for locked rotor when that condition
-changes upstream currents; the selector does not infer them.
-
-The grounding baseline and code-table values remain caller-supplied unless
-the optional baseline audit described below is provided. Confirm the baseline
-and selected EGC for each evaluated design. Terminal temperature ampacity, conductor material
-compatibility, duct fill and other requirements also need independent checks.
-`independent_review` remains a caller-supplied `pass`, `fail`, or
-`inconclusive` for those remaining requirements; the selector does not verify
-that review. Inconclusive options are excluded and explicitly reported.
-The output is not an engineering approval. Cost quantities and prices must be
-checked against each option, including all phase, neutral, grounding and
-termination costs.
-
-For compatibility, the previous `drop_pct` plus circuit-level
-`circuit_limit_pct` input still works when `require_calculated_checks` is
-false or omitted, and `common_constraints` can be omitted. In that mode the
-tool labels the drop as supplied and common comparisons as not calculated;
-it cannot verify the supplied drop or prove an omitted grounding/terminal
-check. Do not mix `drop_pct` with calculated voltage cases for a circuit.
-
-Every listed circuit must appear in an explicit path; voltage-base changes
-require an explicitly justified reset. More than 10,000 eligible combinations produces
-an error rather than a truncated search. This selector does not jointly
-optimize alternatives that use only interior raceways; use
-`optimize_raceway_project` separately and review any shared project constraints
-across both scopes. Neither tool proves a global minimum or code compliance.
-
-## Extracting selected source rows
-
-`extract_source_rows` reads explicitly selected literal values from a CSV or
-XLSX file, with a SHA-256 digest and cell coordinates. The input specifies the
-source, exact headers, selected rows and columns; it does not search for
-engineering values or determine their applicability. For example:
+`check_backup_fuel_runtime` calculates exact horizontal/vertical cylindrical
+(with flat, hemispherical, or 2:1 ellipsoidal heads) and rectangular bulk/day
+tank usable gallons—deducting bottom heel, pump-cutout height, and top
+ullage—and checks autonomous runtime hours against generator fuel consumption
+curves.
 
 ```yaml
-source_path: "/filesystem/project/schedule.xlsx"
-source_format: xlsx
-source_evidence: "reviewed schedule revision and location"
-sheet_name: "Connected loads"
-header_row: 1
-first_data_row: 2
-last_data_row: 3
-columns:
-  - name: circuit
-    column: A
-    expected_header: circuit
-    unit: identifier
-    allow_blank: false
-  - name: load
-    column: I
-    expected_header: "connected load (A)"
-    unit: A
-    allow_blank: false
+plant_id: GEN-FUEL-1
+evidence: "synthetic tank dimensions and generator fuel curves"
+required_runtime_hr: 48.0
+fuel_margin_factor: 1.05
+tanks:
+  - {id: BULK-1, shape: horizontal_cylinder, count: 3, diameter_ft: 10.0, length_ft: 35.0, max_fill_pct: 90.0, pump_cutout_height_in: 10.0}
+generators:
+  running_count: 4
+  load_pct: 90.0
+  consumption_curve: [{load_pct: 50, gph: 105}, {load_pct: 75, gph: 145}, {load_pct: 100, gph: 195}]
 ```
 
-For CSV use `source_format: csv` and omit `sheet_name`. CSV values remain
-text, and row numbers are CSV record indices, not necessarily physical line
-numbers. XLSX formulas are rejected rather than relying on cached results.
-Unit labels are supplied by the caller and do not convert or validate units.
-Omitted or null source evidence or column unit labels are listed in
-`missing_inputs`; literal values and source coordinates remain available,
-with an unknown unit shown as null.
-Review the source, selected rows and meaning of each value before use.
+## Substation earth-grid step & touch voltages (IEEE 80-2013)
 
-## Device-rating ampacity floor
-
-`check_ampacity_floor` compares a supplied corrected ampacity to design
-current and, only when `device_floor_applies` is true, the supplied device
-rating. Both `design_current_a` and `corrected_ampacity_a` are **circuit
-totals**, not per-set values. Multiply an independently checked per-set
-ampacity by the number of equal sets before supplying it. For example:
+`calculate_substation_ground_grid_ieee80` computes IEEE 80-2013 surface-layer
+derating $C_s$, Sverak grid resistance $R_g$, GPR, mesh voltage $E_m$, step
+voltage $E_s$, 50/70 kg tolerable touch/step limits, and Onderdonk minimum
+conductor area.
 
 ```yaml
-circuit: F1
-design_current_a: 125
-corrected_ampacity_a: 140
-device_rating_a: 200
-device_floor_applies: true
-load_evidence: "synthetic load"
-device_evidence: "synthetic device"
-applicability_evidence: "synthetic rule"
-reported_design_current:
-  value_a: 62.5
-  sets: 2
-  tolerance_a: 0.01
-  evidence: "synthetic schedule"
+substation_id: SUB-NORTH
+evidence: "synthetic soil resistivity, fault and grid geometry"
+soil_resistivity_ohm_m: 400.0
+surface_resistivity_ohm_m: 2500.0
+surface_thickness_m: 0.102
+grid_Lx_m: 70.0
+grid_Ly_m: 70.0
+conductor_spacing_D_m: 7.0
+burial_depth_h_m: 0.5
+conductor_diameter_m: 0.010
+fault_current_amps: 1908.0
+fault_duration_s: 0.5
+body_weight_kg: 70
+rod_count: 20
+rod_length_Lr_m: 7.5
+rods_on_perimeter: true
+conductor_area_mm2: 53.5
 ```
 
-These are synthetic values, not project evidence. The caller must determine
-and cite whether the device floor applies; a device rating is not automatically
-the correct floor for every load. The optional reported-current review compares
-the reported value separately with the supplied load-based design current and
-the applicable combined floor; it also notes whether it matches the load-based
-current per set. A match does not establish why a value was reported or which
-basis the deliverable requires. Omit the mapping to preserve the original
-ampacity-only review. This is not a protective coordination,
-interrupting-rating, fault-duty or overall code-compliance check. A service
-bus requirement, if applicable, must be separately established.
-Omitted or null current, ampacity, device rating, applicability, supporting
-evidence, or optional reported-current fields are flagged in `missing_inputs`.
-The numerical required floor remains conditional on the supplied values;
-comparisons depending on missing evidence are not evaluated. Independent
-comparisons remain available. The overall result is `not_evaluated` unless
-all applicable checks pass, or a known applicable check already fails. If the
-device floor is explicitly inapplicable, its rating is not needed for the
-load comparison.
+## External lightning protection (IEC 62305-3)
 
-The shared-thermal selector can check this floor by adding a `protection_basis`
-mapping to each circuit, with `device_rating_a`, `device_floor_applies`,
-`device_evidence`, and `applicability_evidence`. The circuit's design current
-and evidence and each selected group's calculated ampacity are used. Missing
-bases are reported in `device_floor_not_checked_circuits`; they are not
-silently treated as verified. An explicitly supplied but incomplete
-`protection_basis` is rejected rather than used to select an option.
-
-## Full-fault cable review
-
-`review_cable_full_fault` compares a draft's stated design current with a
-caller-supplied required current, then compares total corrected ampacity and
-the selected cable's full fault withstand per set. Use only where the
-documented criteria require the full fault on each set and the equal-or-next-
-longer tabulated duration. For example:
+`check_lightning_protection_iec62305` checks LPL I–IV rolling-sphere protection
+between terminals or around masts, separation distance $s = (k_i k_c / k_m)\ell$,
+roof mesh size, and down-conductor perimeter spacing.
 
 ```yaml
-circuit: "synthetic feeder"
-sets: 3
-reported_design_current_a: 560
-reported_evidence: "synthetic draft"
-required_current_a: 640
-protection_evidence: "synthetic current schedule"
-corrected_ampacity_per_set_a: 198.645
-ampacity_evidence: "synthetic corrected table"
-fault_current_ka: 16.5
-clearing_time_s: 0.5
-fault_evidence: "synthetic fault and clearing time"
-full_fault_per_set_evidence: "synthetic full-duty and duration criteria"
-withstand_ratings:
-  - {duration_s: 0.25, withstand_ka: 19.9, evidence: "synthetic table"}
-  - {duration_s: 0.5, withstand_ka: 14.1, evidence: "synthetic table"}
+structure_id: DATA-HALL-ROOF
+evidence: "synthetic LPL class and rooftop equipment geometry"
+lpl_class: II
+perimeter_m: 240.0
+down_conductor_count: 24
+mesh_size_m: 10.0
+rolling_sphere_checks:
+  - {id: CT-BAY, mode: between_terminals, terminal_height_m: 4.0, terminal_spacing_m: 16.0, object_height_m: 2.5}
+separation_checks:
+  - {id: CHILLER-PIPE, length_l_m: 18.0, kc: 0.44, material: air, provided_separation_m: 0.60}
 ```
 
-An empty list or a table with no duration at least as long as the clearing
-time makes the fault result inconclusive. The tool does not verify source
-revision, table completeness or applicability, cable identity, thermal
-corrections, termination ratings, fault assumptions or coordination. It
-does not select or approve a cable. Extract and check current source rows
-before supplying them; don't rely on an older draft's setting.
-Omitted or null current, set count, clearing-time, rating-list, rating-row or
-supporting evidence inputs are listed in `missing_inputs`. Numerical total
-ampacity and rating selection remain conditional on supplied values; the
-fault comparison requires evidence for every listed rating used in selection.
-Independent current and ampacity
-comparisons remain available. A missing rating duration prevents selection;
-a selected rating without a withstand value cannot establish a fault pass.
+## High-density AC/DC rack architectures & BBU ride-through
 
-## Shared-thermal grounding baseline audit
-
-`check_grounding_baseline` tests a proposed ampacity-only baseline against
-explicitly supplied alternatives for one circuit in one thermal configuration.
-Its input has `circuit`, `material`, `sets`, `selected_phase_area_cmil`,
-`proposed_baseline_area_cmil`, boolean `candidate_inventory_complete`,
-`evidence`, `duct_banks`, `trays`, and `candidates`. Each bank or tray entry
-has an `id` and the complete `config` used by its corresponding thermal
-checker; the selected circuit and all its thermal neighbours must be present.
-Each candidate has this structure:
+`analyze_dc_rack_power_and_bbu` provides `dc_architecture_compare` (54 VDC,
+±400 V bipolar, 800 VDC, 415 VAC line current, conversion & $I^2 R$ loss, and
+copper mass) and `rack_shelf_and_bbu` (power-shelf $N+M$ redundancy, rack DC
+busbar ampacity, and BBU EOL hold-up duration vs. generator transfer time).
 
 ```yaml
-id: synthetic-small
-phase_area_cmil: 150000
-bare_diameter_m: 0.015
-insulated_diameter_m: 0.025
-rac_ohm_per_m: 0.0003
-admissibility: pass
-evidence: "synthetic nonthermal review"
-termination_limits:
-  - kind: bank
-    group_id: DB
-    limit_a_per_set: 1000
+system_id: AI-POD-1
+evidence: "synthetic rack power and BBU specs"
+dc_architecture_compare:
+  rack_power_kw: 1000.0
+  run_length_m: 15.0
+  architectures:
+    - {id: 54VDC, system_type: dc_2wire, voltage_v: 54.0}
+    - {id: 800VDC, system_type: dc_2wire, voltage_v: 800.0}
+rack_shelf_and_bbu:
+  rack_load_kw: 132.0
+  bus_voltage_v: 50.0
+  shelf_rated_kw: 33.0
+  installed_shelves: 5
+  redundant_shelves: 1
+  busbar_ampacity_amps: 1400.0
+  busbar_count: 2
+  bbu_module_usable_wh: 2500.0
+  bbu_module_max_kw: 30.0
+  bbu_installed_modules: 6
+  bbu_redundant_modules: 1
+  generator_transfer_time_s: 180.0
 ```
 
-Supply one termination limit for every listed bank and tray (`kind: tray` for
-trays). The tool recalculates the target circuit's shared thermal ampacity
-with each candidate, and combines it with the caller's `pass`, `fail`, or
-`inconclusive` nonthermal admissibility. A smaller passing candidate or
-failed proposed baseline gives `fail`; incomplete inventory or a potentially
-smaller inconclusive candidate gives `inconclusive`. A proposed baseline
-with only failed candidates gives `fail` only if the inventory is complete.
-Otherwise an explicitly passing proposed baseline gives `pass` only when the
-inventory is complete. Missing thermal evidence is listed in `missing_inputs`;
-dependent candidate checks remain inconclusive, rather than being treated as
-failures. This only searches the supplied
-candidates of the stated material, set count and route. Other materials, set
-counts, routes, termination and material admissibility, and completeness
-remain independent review responsibilities.
+## Triplen neutral / K-factor derating, Biot-Savart EMI & NETA IR
 
-For `optimize_shared_thermal_project`, each option can contain
-`baseline_audit` with `material`, `candidate_inventory_complete`, `evidence`
-and the same `candidates` structure. It also needs `common_constraints`,
-whose `ampacity_only_phase_area_cmil` is the proposed baseline. Set
-`require_baseline_audit: true` to require this for every option. For each
-otherwise viable combination, the selector uses its actual neighbouring loads
-and recomputes project size-count admissibility for each alternate, then
-checks the selected EGC against the supplied baseline. Failed baselines are
-excluded; unresolved baselines prevent a minimum from being claimed. The
-selector reports the audits, failures, inconclusive combinations and circuits
-without audits. The audit is capped at 100,000 candidate evaluations.
+`check_neutral_emi_and_insulation` provides `triplen_neutral_and_kfactor`
+(3rd/9th/15th harmonic neutral current & IEEE C57.110 transformer derating),
+`magnetic_field_emi` (2-D phasor Biot-Savart $\mu\text{T}$/mG flux density &
+minimum clearance solver), and `neta_insulation_resistance` (ANSI/NETA ATS-2025
+temperature- and run-length-corrected busway/cable Megger IR, PI and DAR).
 
-The audit does not verify candidate completeness or nonthermal
-admissibility, determine the code-table EGC, check other circuits after an
-alternate substitution, or establish engineering approval. Review source
-tables and all other installation and protection constraints independently.
+```yaml
+study_id: AISLE-EMI-NETA
+evidence: "synthetic harmonic, conductor geometry and Megger test logs"
+triplen_neutral_and_kfactor:
+  phase_fundamental_amps: 400.0
+  P_ec_r_pu: 0.15
+  neutral_ampacity_amps: 600.0
+  harmonics: [{order: 3, pct_of_I1: 40.0}, {order: 9, pct_of_I1: 10.0}]
+magnetic_field_emi:
+  max_flux_uT: 10.0
+  conductors:
+    - {x_m: -0.05, y_m: 0.0, current_amps: 1000, phase_deg: 0}
+    - {x_m: 0.00, y_m: 0.0, current_amps: 1000, phase_deg: -120}
+    - {x_m: 0.05, y_m: 0.0, current_amps: 1000, phase_deg: 120}
+  targets: [{id: TRAY-1, x_m: 0.40, y_m: 0.0}]
+neta_insulation_resistance:
+  tests: [{id: BUS-LV1, measured_mohm: 45.0, temp_C: 30.0, run_length_ft: 250.0, min_mohm_per_100ft: 100.0, measured_10min_mohm: 110.0}]
+```
+
+
+

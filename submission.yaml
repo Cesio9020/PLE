@@ -5,7 +5,7 @@ install: >-
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
 serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
-  COMPACT_AT_TOKENS: "90000"
+  COMPACT_AT_TOKENS: "150000"
   # "general" uses shorter instructions, a saved checklist and tool lookup;
   # "full" sends every tool and all guidance on each request.
   HARNESS_MODE: "general"

@@ -5,792 +5,6 @@ point calculator is in `hvac/`. Federal present-value factor utilities are
 shared in `../common/economics/`. The retained EnergyPlus license covers the
 relevant reference-based modules in both mechanical subfolders.
 
-# MEP route screening
-
-`review_mep_routes` screens caller-transcribed, axis-aligned route centerlines
-in millimetres. It takes `input_path` (YAML) and `output_path` (JSON); the
-paths must differ. This is a synthetic example, not a coordinated design:
-
-```yaml
-evidence: reviewed plan, section and chosen route geometry
-connection_tolerance_mm: 0
-overlap_tolerance_mm: 2
-row_reach_mm: 2500
-minimum_row_fraction: 0.8
-finished_floor_mm: 0
-clear_height_mm: 2600
-rows:
-  - id: row-a
-    start_mm: [0, 0]
-    end_mm: [10000, 0]
-    evidence: equipment plan and schedule
-obstacles:
-  - id: column
-    min_mm: [5000, 1000, 0]
-    max_mm: [5400, 1400, 3050]
-    evidence: structural plan and section
-services:
-  - id: tray
-    entry_mm: [0, 1000, 2900]
-    evidence: entry and route plan
-    drawing_entry:
-      point_mm: [0, 1000]
-      tolerance_mm: 100
-      evidence: drawing sheet, revision, marked entry and coordinate basis
-    segments:
-      - id: main
-        start_mm: [0, 1000, 2900]
-        end_mm: [10000, 1000, 2900]
-        half_extents_mm: [0, 150, 50]
-```
-
-Provide every service, route segment, row and obstacle needed for the
-intended review; the tool cannot infer omitted geometry. Each row is a
-nonzero horizontal or vertical plan line. Each segment is a nonzero 3D
-axis-aligned line. `half_extents_mm` supplies the positive transverse
-half-widths of its bounding box, and must be zero along its length. Include
-pipe insulation, real cross-sectional sizes and all relevant clearances in
-the supplied geometry. Straight segments terminate at the supplied endpoints;
-end-cap shapes and fitting geometry are not modeled.
-
-The tool connects same-service segments whose 3D **centerlines** are within
-the supplied Euclidean connection tolerance, starting at the service entry.
-It lists connected and disconnected segments. A tolerance can bridge a
-physical gap, so this is not proof of an actual fitting or joint. Row
-coverage uses the union of plan locations within `row_reach_mm` Euclidean
-distance of the centerline projections, including around their ends. It
-reports coverage from all segments and separately from the entry-connected
-network; the supplied fraction is checked against the latter. This is a
-geometric screen, not proof of the task's service-coverage rule: elevation,
-obstacles, drops and actual service are not considered.
-
-Candidate overlaps are found by comparing segment bounding boxes with
-supplied obstacle boxes and boxes of other services. An overlap is reported
-only when it exceeds `overlap_tolerance_mm` on **all three axes**. Boxes may
-overlap when actual solids do not; empty results do not prove a clash-free
-model. Same-service overlaps are intentionally excluded. Candidate counts
-cover all pairs, but each returned list is capped at 10,000 and
-`candidates_truncated` flags truncation.
-
-The band lengths split each segment **centerline** below finished floor,
-between floor and the supplied clear height, and at or above that height;
-vertical segments are divided at the boundaries. They are sums of supplied
-segment lengths, so duplicate routes count twice. They do not measure actual
-occupied volume or establish headroom.
-
-An optional `drawing_entry` compares a separately transcribed source point
-against the supplied `entry_mm` and route centerlines. Supply a 2D plan point
-when elevation is not established, or a 3D point when it is, plus a tolerance
-and evidence. The report gives distances to the supplied entry, nearest
-centerline and nearest endpoint. A 2D match ignores elevation; a centerline
-can pass a point without terminating there. Transcribe the route from the
-final model separately, and verify drawing interpretation, coordinate
-transforms, actual entry geometry and source applicability. The tool does not
-read the drawing or IFC, and an omitted source point is reported as null.
-
-### IFC route candidates and drawing registration
-
-The same `review_mep_routes` tool also accepts an IFC-mode YAML input:
-
-```yaml
-ifc_path: /filesystem/output/model.ifc
-ifc_class: IfcCableCarrierSegment
-evidence: selected cable-tray model and service identification
-connection_tolerance_mm: 1
-drawing_entry:
-  point: [5, 5]
-  evidence: M-101 revision A, entry callout and coordinate basis
-  tolerance_mm: 10
-  max_control_residual_mm: 1
-  controls:
-    - {drawing_point: [0, 0], model_point_mm: [-5, 55], evidence: grid A1}
-    - {drawing_point: [1000, 0], model_point_mm: [-5, -945], evidence: grid A2}
-    - {drawing_point: [0, 1000], model_point_mm: [995, 55], evidence: grid B1}
-```
-
-This example is synthetic; tolerances and control-point correspondences must
-come from the actual review. Instead of `ifc_class`, provide `product_ids` to
-select specific IFC GlobalIds. `object_type` optionally filters a class; select
-one service, because the tool does not verify system assignments. The IFC
-must declare its length unit. The tool reads up to 300 selected
-`IfcFlowSegment` products and 500 resulting line segments. It transforms
-explicit 3D `IfcPolyline` Axis representations through local placements, or
-infers a candidate axis from the longest dimension of a single rectangular
-extrusion or along a single solid or hollow circular extrusion longer than its diameter.
-Hollow profiles require a positive wall thickness smaller than the outer radius;
-their bounds use the outer radius and do not include separate insulation.
-These are heuristics, not modeled flow axes. Unsupported extrusion directions remain unverified. Ambiguous
-dimensions, unsupported representations and unsupported placements are listed
-instead of guessed.
-
-The report contains separate 3D proximity graphs for axes and for
-world-aligned bounding boxes of supported rectangular and circular bodies. Bounding boxes
-can flag touching bodies whose centerlines do not meet, but can include empty
-space, particularly after rotation. Neither graph proves a physical joint or
-system connectivity; absent candidates do not prove disconnection. Bounding
-boxes are unavailable for Axis-only polylines. Unsupported products, fittings,
-ports, terminals and omitted elements are not traced. Candidate pair lists
-are limited to 2,000, with total counts and truncation flags. Run
-`review_ifc_schema` separately; this route screen does not validate IFC schema.
-
-For a caller-established vertical interval, optionally add:
-
-```yaml
-vertical_envelope:
-  lower_z_mm: -600
-  upper_z_mm: -55
-  tolerance_mm: 0
-  evidence: reviewed section and model elevation datum
-```
-
-The report compares each selected product's available world-aligned body
-bounds with that interval. Products with explicit Axis representations
-(even if they also have a Body) and unsupported products are inconclusive.
-The interval, datum, selection, insulation and
-other constraints require independent verification; this is not a general
-plenum, clash or compliance check.
-
-Optionally add the following to IFC-mode input to check the **whole** supplied
-row line against the union of selected route-axis projections:
-
-```yaml
-row_coverage:
-  reach_mm: 2500
-  minimum_fraction: 0.8
-  rows:
-    - {id: A, start_mm: [0, 0], end_mm: [10000, 0], evidence: reviewed plan and schedule}
-```
-
-Rows must be nonzero axis-aligned plan lines in model-world millimetres. The
-analytical 2D screen reports the covered fraction of each full line, not point
-samples. Non-orthogonal plan axes and unsupported products are listed and
-make the threshold result inconclusive. The `extracted_axes` result includes
-all selected supported axes, including disconnected axes. If `port_topology`
-supplies an entry and gap limit, `gap_screened_axes` includes only products
-whose ports are all reachable under the supplied internal-path assertions.
-This is not proof of physical connections or actual service. These checks do
-not verify row extents, source interpretation, elevations, obstructions, IFC
-completeness or code compliance.
-
-The optional entry uses at least three non-collinear caller-transcribed
-control-point pairs to fit a 2D affine drawing-to-model transform. Drawing
-points must share one coordinate basis; model points are in IFC world
-millimetres. Control residuals must meet the caller's supplied limit.
-Three points can fit exactly without independently validating the
-registration. For a known elevation, supply both `model_elevation_mm` and
-`elevation_evidence`; otherwise entry matching is explicitly 2D and ignores
-height. The report separately lists entry proximity to axes and body bounds
-and their candidate reachable segments. A route passing near an entry is not
-proof that it terminates or connects there. Drawing interpretation, source
-revision, controls, tolerances, coordinate basis and service identity remain
-unverified; inspect the drawing and final model independently. Use the
-existing drawing-observation tool to record image hashes and observations.
-The output path must not normalize to the YAML or IFC path; aliases are not
-detected. IFC transfer is subject to the task bridge's 10 MB read limit.
-
-### Source-linked drawing entry workflow
-
-The vision-capable agent can use `view_image` to inspect the full image and
-detailed crops, then record observations in the YAML format in
-[Drawing observation review](../common/README.md#drawing-observation-review).
-Use the returned source SHA-256, original-image pixel boxes and sheet/revision
-identities. Record relevant dimensions, grid markers, entry symbols, notes and
-conflicting views; use `missing` or `unreadable` instead of guessing. For
-observations that should be compared, use the same entity, property and
-location identifiers. The agent's readings are unverified.
-
-For IFC mode, replace `drawing_entry` with `drawing_observations` to link a
-draft entry and control points to those records. The following **synthetic**
-excerpt assumes `observations.yaml` contains observations named `entry`,
-`grid-a`, `grid-b`, and `grid-c` on the same image:
-
-```yaml
-ifc_path: /filesystem/output/model.ifc
-ifc_class: IfcCableCarrierSegment
-evidence: selected cable-tray model and service identification
-connection_tolerance_mm: 1
-drawing_observations:
-  path: /filesystem/observations.yaml
-  tolerance_mm: 10
-  max_control_residual_mm: 1
-  allow_reflection: false
-  entry:
-    observation_id: entry
-    point_px: [10, 10]
-    drawing_point_mm: [0, 50]
-    coordinate_evidence: dimension chain to entry on plan
-  controls:
-    - observation_id: grid-a
-      point_px: [20, 20]
-      drawing_point_mm: [0, 0]
-      coordinate_evidence: dimensioned drawing grid A
-      model_point_mm: [0, 0]
-      model_evidence: IFC grid A coordinate
-    - observation_id: grid-b
-      point_px: [100, 20]
-      drawing_point_mm: [1000, 0]
-      coordinate_evidence: dimensioned drawing grid B
-      model_point_mm: [1000, 0]
-      model_evidence: IFC grid B coordinate
-    - observation_id: grid-c
-      point_px: [20, 100]
-      drawing_point_mm: [0, 1000]
-      coordinate_evidence: dimensioned drawing grid C
-      model_point_mm: [0, 1000]
-      model_evidence: IFC grid C coordinate
-```
-
-`point_px` identifies the observed marker and must lie within its original
-image box; it is **not** used to measure drawing distances. Derive
-`drawing_point_mm` independently from cited dimensions and a stated coordinate
-basis, not from pixel scaling; respect drawing instructions such as “do not
-scale.” Supply model control coordinates and evidence separately, and choose
-tolerances from the review basis rather than treating this example's values as
-requirements. Entry and controls must use the same image, with at least three
-non-collinear dimensioned controls. Registration is a rigid 2D fit in
-millimetres; it does not silently scale or shear coordinates. Set
-`allow_reflection` only if a reflected coordinate basis is justified.
-
-Optionally add `elevation: {observation_id, model_elevation_mm,
-model_evidence}` referring to an observed elevation and a documented
-conversion to the model datum. Otherwise the report flags missing elevation
-and uses only 2D. Unreadable observations, missing points, conflicting
-matched observations and failed registration are reported; when plan
-evidence is incomplete or conflicting, no entry comparison is made. Use
-`null` for unknown points or evidence, and resolve the flagged issues
-instead of filling them by assumption. The tool reads and hashes the
-observation YAML and checks image hashes and marker bounds; these checks do
-not verify what the drawing says, the dimension chain, the model datum or
-the chosen tolerances. Up to 10 source images and 30 MB combined are accepted.
-Output-path protection includes the observation YAML and source images, but
-does not detect filesystem aliases.
-
-Instead of supplying a `model_point_mm` in a drawing control, the control can
-reference an intersection in the IFC:
-
-```yaml
-    - observation_id: grid-a
-      point_px: [20, 20]
-      drawing_point_mm: [0, 0]
-      coordinate_evidence: dimensioned drawing grid A-1
-      ifc_grid: {grid_id: IFC_GRID_GLOBAL_ID, u_axis: A, v_axis: "1"}
-      model_evidence: drawing grid A-1 corresponds to the selected IFC grid
-```
-
-The grid ID and tags are exact, caller-selected identifiers. The tool resolves
-the intersection only when both axes are uniquely named two-point 2D
-`IfcPolyline` curves on a horizontal `IfcLocalPlacement`, and intersect
-within their represented extents. It uses IFC length units and placement
-coordinates. Missing, duplicate, curved, parallel or unsupported axes block
-the entry comparison; they are not extrapolated. A grid intersection in the
-IFC does not establish that the agent matched it to the correct drawing grid,
-that the drawing point was derived correctly, or that the IFC itself is
-correct.
-
-### Explicit IFC port topology
-
-Add `port_topology: {}` to IFC-mode input to inventory ports on the selected
-route segments. To include selected fittings, terminals or other distribution
-elements and trace a particular model path, supply their IFC GlobalIds and
-explicit internal-path evidence:
-
-```yaml
-port_topology:
-  additional_product_ids: [IFC_FITTING_GLOBAL_ID, IFC_TERMINAL_GLOBAL_ID]
-  entry_port_id: IFC_ENTRY_PORT_GLOBAL_ID
-  target_port_ids: [IFC_TERMINAL_PORT_GLOBAL_ID]
-  max_port_gap_mm: 2
-  internal_connections:
-    - port_ids: [IFC_PORT_A_GLOBAL_ID, IFC_PORT_B_GLOBAL_ID]
-      evidence: reviewed connection inside the selected component
-```
-
-Each internal pair must belong to one unambiguously owned selected element.
-The tool **never assumes** that every port on an element connects internally;
-include only pairs supported by reviewed evidence, including pairs on ordinary
-segments when needed for a path. Explicit `IfcRelConnectsPorts` relationships
-are read in either direction and reciprocal records are grouped. Ports and
-relationships at the selection boundary are reported. Missing ports,
-ambiguous ownership, multiple peers, inconsistent realizing elements and
-unselected realizing elements are flagged; ambiguous edges are not traversed.
-Port coordinates use IFC local placements and units. When
-`max_port_gap_mm` is supplied, a separate path screen requires every
-**external** traversed port pair to have positions within that tolerance;
-internal pairs remain caller assertions. Without a threshold or positions,
-external gaps are unverified. A path is limited to selected products and
-does not check flow direction or trace other IFC connection relationship
-types. Failure to find a path is not proof of a real
-disconnection, and an IFC relationship or small gap is not proof of a real
-joint, engineering adequacy or drawing compliance. Validate IFC schema
-separately. The screen accepts at most 300 selected and additional elements,
-2,000 selected ports, 2,000 internal assertions, 10,000 relevant port pairs
-and 50,000 total port/nesting relationships.
-
-For selected modeled port pairs, an optional `contact_review` can additionally
-measure local projected overlap of tessellated faces:
-
-```yaml
-port_topology:
-  additional_product_ids: [IFC_FITTING_GLOBAL_ID]
-  contact_review:
-    plane_tolerance_mm: 0.1
-    max_port_gap_mm: 0.1
-    joints:
-      - port_ids: [IFC_PIPE_PORT_GLOBAL_ID, IFC_FITTING_PORT_GLOBAL_ID]
-        plane_axis: x
-        window_radius_mm: 100
-        minimum_area_mm2: 10000
-        evidence: reviewed joint axis and assumed screening threshold
-```
-
-The example values are illustrative, not acceptance criteria. For each
-selected relationship, the tool intersects mesh triangles lying within the
-supplied tolerance of the port-centered, axis-aligned plane, clipped to a
-square window. It reports the projected intersection area; unresolved port
-ownership, excessive gap or unavailable geometry gives an inconclusive result.
-Up to 100 selected joints and 20,000 triangles per product are supported.
-Oblique joints are not assessed. The test does not prove actual contact,
-continuity of hollow pipe, pressure rating, sealing or constructibility; a
-threshold pass is only a geometry candidate and does not change path status.
-
-When both a drawing entry and an entry port are supplied, the report also
-compares their positions using the drawing-entry tolerance. A plan-only
-observation checks only two coordinates; missing evidence or a missing port
-placement is unverified. Even a match is only a candidate, not confirmation
-that the selected port or drawing interpretation is correct.
-
-For selected flow segments, `port_axis_review` can additionally compare
-their modeled port positions to the two endpoints of the extracted axis:
-
-```yaml
-port_axis_review:
-  tolerance_mm: 2
-  evidence: reviewed segment geometry and port placement tolerance
-```
-
-This requires `port_topology`. Each selected product reports endpoint-to-port
-candidates, each port's distance to the axis and endpoints, and an
-`aligned_candidates`, `review_required` or `inconclusive` status. Both axis
-endpoints must have exactly one distinct matching port and every owned port
-must match exactly one endpoint for `aligned_candidates`. Missing placements,
-ambiguous ownership and closed or very short axes are inconclusive; missing,
-duplicate, off-axis and midspan ports require review. The report includes
-unsupported selected products rather than treating them as aligned.
-Midspan taps or intentionally unported segments may be valid but must be
-reviewed separately. Inferred axes are not necessarily actual flow axes;
-alignment does not establish a physical connection, contact, flow direction,
-operating suitability or compliance.
-
-Optional `coordination` checks can be added to the same input:
-
-```yaml
-coordination:
-  headroom_services: [tray, bus, chw]
-  crah:
-    service: chw
-    max_plan_distance_mm: 2500
-    units:
-      - {id: crah-1, point_mm: [1000, 1000], evidence: equipment plan}
-  separation:
-    first_service: tray
-    second_service: bus
-    minimum_mm: 300
-    evidence: applicable separation rule
-  pdus:
-    service: chw
-    dedicated_height_mm: 1800
-    units:
-      - id: pdu-1
-        min_mm: [1000, 1000, 0]
-        max_mm: [1762, 1813, 1959]
-        evidence: plan and schedule
-  sprinklers:
-    services: [tray, bus, chw]
-    clearance_mm: 460
-    heads:
-      - {id: head-1, point_mm: [3000, 1000, 3025], evidence: plan and section}
-```
-
-These illustrative service IDs must exist in the full input. `crah` measures
-2D Euclidean distance from each supplied point to the nearest
-entry-connected centerline projection. With no connected network, distance
-is null. `separation` reports the smallest maximum axis gap between
-different-service bounding boxes and counts pairs below the supplied
-minimum; it is not Euclidean clearance. `pdus` checks positive-volume
-bounding-box overlap with the zone directly above each supplied footprint.
-`sprinklers` reports the worst vertical distance between a supplied
-deflector point and a route box top directly below it; no projection match
-returns null, not a passing result. It does not evaluate nearby obstructions,
-head coverage or the NFPA obstruction rules. `headroom_services` flags boxes
-intersecting the open elevation band from finished floor to minimum clear
-height, even where an intentional penetration might exist.
-
-These optional checks are conservative geometric screens of supplied
-approximations, not verified clearances or proof of service. The tool does
-not generate or inspect IFC, verify model coordinates, source accuracy or
-inventory, or establish code compliance. Use `check_ifc_geometry_candidates`
-for separate IFC screening; enable its `solid_intersections: true` option on a
-reviewed selection containing routes and relevant obstacles, and inspect every
-geometry-engine hit. Zero hits on a partial selection do not prove a
-clash-free model. Independently review solid geometry and the project-specific
-modelling contract.
-
-# CFD solver, configuration, mesh and runtime review
-
-These are partial reviews, not evidence that a CFD case is converged,
-verified, validated or approved. Each harness tool takes `input_path` (YAML)
-and `output_path` (JSON); the output must not overwrite the input or an
-associated source file. Examples are synthetic. Supply and independently
-review the applicable project rules, sources and units.
-
-`analyze_cfd_log` reads and hashes a UTF-8 OpenFOAM-style log. It summarizes
-printed initial residuals for selected fields after the supplied window
-start, retains first/last samples and the last printed `ClockTime`, and
-compares an optional **caller-supplied** observed period to a supplied
-plume correlation, `f = coefficient / sqrt(diameter_m)`:
-
-```yaml
-log_path: /work/log.solve
-fields: [Ux, p]
-window_start: 400
-time_basis: iteration
-diameter_m: 3
-frequency_coefficient: 1.5
-correlation_source: project modeling standard
-observed_period_s: 1.15
-period_source: identified monitor record
-```
-
-`time_basis` must be `iteration` or `physical_s` and explicitly describes the
-log's `Time` labels. `window_start` uses that basis. The coefficient is in
-Hz sqrt(m); the output includes predicted frequency in Hz, period in seconds,
-and signed observed-period difference as a percentage of predicted period.
-Omitted or null window, diameter, or coefficient values appear in
-`missing_inputs`; the clock and independent residual or period results
-remain available. Without a window the residual summaries are not evaluated.
-If an observed period is supplied, its `period_source` is required. An
-explicitly incomplete observed-period entry is flagged without inventing a
-value or a comparison. The
-tool does not extract a period from sparse residual samples, interpret
-pseudo-time as physical seconds, or prove a plateau, convergence or its
-cause. It reports missing selected fields rather than assuming success.
-Residuals are as printed, including repeated solves; elided log intervals,
-restarts and the representativeness of the last clock value require review.
-
-`review_cfd_configuration` compares selected scalar entries in a UTF-8,
-OpenFOAM-style dictionary against explicit rules:
-
-```yaml
-dictionary_path: /work/system/controlDict
-rules:
-  - {key: application, operator: equals, expected: fireFoam, source: project standard}
-  - {key: adjustTimeStep, operator: equals, expected: 'yes', source: project standard}
-  - {key: maxCo, operator: at_most, expected: 0.9, source: project standard}
-  - {key: maxDeltaT, operator: at_most, expected: 0.01, source: reference case}
-```
-
-`equals` compares exact strings; quote YAML values such as `'yes'` and
-numeric strings. `at_most` and `at_least` compare finite numeric scalars
-against nonnegative numeric limits. Missing entries and nonnumeric values
-are reported separately. A rule with an omitted or null operator or expected
-value is flagged in `missing_inputs`, retains the dictionary value if present,
-and is not evaluated; complete rules still run. Only top-level scalar entries and caller-listed
-rules are checked. Nested blocks are skipped; includes, macros, quotes and
-complex top-level entries are rejected instead of being silently expanded.
-It does not check other dictionaries, runtime overrides, time-series
-sampling, solver selection beyond supplied rules, or all project requirements.
-
-`review_cfd_mesh` computes the supplied LES plume-resolution index and
-optionally checks a transcribed resolved-TKE fraction and averaging window:
-
-```yaml
-run_mesh_id: fine
-run_mesh_source: run log and mesh identification
-study_mesh_id: fine
-study_mesh_source: mesh study
-run_treatment: LES
-study_treatment: LES
-heat_release_w: 30000000
-density_kg_m3: 1.2
-specific_heat_j_kg_k: 1005
-temperature_k: 293
-gravity_m_s2: 9.81
-cell_size_m: 0.5
-index_min: 5
-index_max: 10
-criteria_source: project verification standard
-resolved_tke:
-  fraction: 0.84
-  minimum_fraction: 0.8
-  averaging_periods: 20
-  minimum_periods: 10
-  source: probe and sampling record
-```
-
-Heat release is in W; density in kg/m³; specific heat in J/(kg K);
-temperature in K; gravity in m/s²; and cell size in m. The tool computes
-`D* = (Q / (rho * cp * T * sqrt(g)))**0.4` and `D*/cell_size`.
-`run_mesh_id` or `study_mesh_id` may be null; treatment is `LES`, `RANS` or
-`unknown`. Matching IDs are caller assertions, not proof the same mesh was
-used. LES evidence is never treated as applicable to a RANS run. The optional
-TKE fraction and its window are checked separately; probe location, statistical
-convergence and source reliability remain unverified. The tool does not
-calculate a RANS grid convergence index, verify geometry, or validate physics.
-`index_within_supplied_band` is only an arithmetic comparison with the
-caller-supplied band, not an overall mesh acceptance.
-If `index_min` or `index_max` is omitted or null, the tool retains computed
-indices but leaves all band comparisons null. Within a supplied `resolved_tke`
-mapping, omitted or null numeric inputs are flagged in `missing_inputs`; the
-fraction and sampling-window comparisons remain independent and are null
-when their own inputs are incomplete.
-
-The following optional fields can be added to the same mesh-review input:
-
-```yaml
-refinement:
-  background_cell_m: 0.5
-  additional_levels: 2
-  linear_factor_per_level: 2
-  source: mesh-study refinement description
-probe_region:
-  height_fraction_dstar: 0.75
-  radial_distance_m: 0
-  region_radius_m: null
-  region_height_m: null
-  source: probe description; region extents not yet established
-ambient_scenarios:
-  - id: warm_fixed_density
-    temperature_k: 308.15
-    density_kg_m3: 1.204
-    source: site temperature; fixed density assumed for sensitivity only
-  - id: hot_fixed_density
-    temperature_k: 315.15
-    density_kg_m3: 1.204
-    source: site temperature; fixed density assumed for sensitivity only
-reported_basis:
-  diameter_m: 3.76
-  source: reported plume scale
-```
-
-`refinement` calculates a **nominal** local cell size as background size
-divided by the supplied linear factor raised to the additional levels; it
-reports both background and nominal local indices and flags the representative
-scale for review when they differ. The caller must establish
-whether that factor, level and cell size actually describe the relevant
-region. A local index outside the specified band is not automatically a
-failed physical model or a decision about which cell size is representative.
-
-`probe_region` compares a probe's radial offset and height, expressed as a
-fraction of the calculated `D*`, with caller-supplied cylindrical-region
-radius and height measured from the source top. If a known bound excludes the
-probe, the result is `outside`; if neither excludes it but either bound is
-null, it is `unknown`. A boundary point is `inside`. This does not establish
-the actual geometry, flow regime, probe location or TKE sampling quality.
-
-Each `ambient_scenarios` entry must supply **both** temperature and density,
-with a source or assumption; no site pressure or density is invented. The
-tool holds heat release, specific heat, gravity and supplied cell sizes
-fixed, and reports changes to D* and the main/nominal local indices.
-For example, holding density fixed while increasing temperature is a
-sensitivity assumption, not necessarily a site-air model. With an ideal gas
-at fixed pressure and fixed specific heat, density changes inversely with
-absolute temperature, so `rho * T` and D* remain unchanged. Humidity,
-pressure and temperature-dependent properties must be supplied or assessed
-separately. `reported_basis` records the unrounded difference between the
-calculated D* and a caller-transcribed reported value; it does not decide
-whether any discrepancy is material.
-
-`estimate_cfd_runtime` scales a benchmark by simulated **duration** and
-returns seconds of wall time for one case and for a serial matrix:
-
-```yaml
-benchmark_wall_s: 9000
-benchmark_simulated_s: 40
-target_simulated_s: 60
-case_count: 4
-benchmark_source: recorded benchmark and hardware
-conditions:
-  - {name: same hardware and solver, status: met, evidence: benchmark record}
-  - {name: comparable time step and I/O, status: unknown, evidence: pending transient test}
-time_step: {observed: 0.003, limit: 0.01, source: benchmark log}
-courant: {observed: 0.89, limit: 0.9, source: benchmark log}
-```
-
-Missing or null benchmark durations, target duration or case count are
-reported in `missing_inputs`; the per-case or matrix estimate is null when its
-own inputs are incomplete. A supplied time-step or Courant check can likewise
-omit an observation or limit, leaving that comparison unevaluated. An
-incomplete supplied check makes the applicability basis unknown unless
-another supplied condition or check is already not met.
-
-Conditions are caller-assessed as `met`, `not_met` or `unknown`, with
-evidence. Optional `time_step` (s) and dimensionless `courant` compare an
-observed value with its supplied upper limit. Any condition marked `not_met`
-or a supplied limit exceeded makes the basis `not_met`; unknown conditions
-make it `unknown` otherwise. `met_by_caller` means only that the supplied
-assertions and limits are met, not that they have been independently
-verified or that all relevant conditions were supplied. A constant benchmark
-rate may not hold with adaptive time steps, changing Courant number, hardware,
-parallel efficiency or I/O. Estimates exclude queueing and unprovided costs;
-the matrix sum is not elapsed wall time for parallel jobs.
-
-For source-hashed, unsigned Word drafts, use `create_review_document` as
-described below. Reviewers must verify the case, calculations, source
-applicability and any required stamp language themselves.
-
-# Fire simulation validation and evidence review
-
-These are partial, caller-directed tools, not fire-resistance certification.
-The harness tools each take `input_path` (YAML) and `output_path` (JSON).
-Output must differ from the input and, for the time-series tool, the CSV.
-The examples below are synthetic; use reviewed project-specific criteria,
-units, evidence and uncertainties instead.
-
-`analyze_fire_timeseries` reads a UTF-8 CSV with a header, optionally preceded
-by `#` comment lines, hashes it and interpolates the first observed crossing
-of each supplied rise criterion. Temperatures and baselines must use the
-same `C` or `F` scale; time must be `min` or `s`. For example:
-
-```yaml
-series_path: /work/run.csv
-time_column: time_min
-time_unit: min
-temperature_unit: C
-criteria:
-  - id: mean
-    column: mean_C
-    baseline: 20
-    limit_rise: 100
-    evidence: test report section 5.1
-  - id: point
-    column: max_C
-    baseline: 20
-    limit_rise: 150
-    evidence: test report section 5.2
-```
-
-Times must be strictly increasing and all requested values finite. Each
-threshold is baseline plus rise. Crossings and values in all requested
-columns at each crossing use linear interpolation; sample brackets are
-reported. At an exact sample the crossing time is that sample's time. A
-first sample already at or above the threshold is left-censored, with no
-invented crossing time or governing criterion. An unreached limit has a null
-crossing; it is not extrapolated. A missing or null criterion column, baseline,
-or limit is listed in `missing_inputs` and leaves that crossing unevaluated;
-other complete criteria still run. A named but absent CSV column is an error.
-`governing_criteria` lists all tied earliest observed crossings only when no
-criterion is incomplete or left-censored; `governing_criteria_status` explains
-when governance cannot be established. Interpolation can
-miss unobserved between-sample excursions. Review sampling, baseline,
-threshold definitions and column crosswalks before interpreting a result.
-
-`compare_fire_validation` evaluates an explicitly supplied prediction and
-test value with the caller-supplied fractional acceptance limit, and computes
-root-sum-square uncertainty from independent components:
-
-```yaml
-prediction: 112
-prediction_source: simulation crossing report
-test_value: 100
-test_source: laboratory report section 5
-unit: min
-acceptance_fraction: 0.1
-criterion_source: project validation procedure section 5
-uncertainty_components:
-  - {id: numerical, value: 4, source: procedure section 4}
-  - {id: input, value: 6, source: procedure section 4}
-  - {id: experimental, value: 5, source: procedure section 4}
-amendment:
-  value: 110
-  source: client transmittal
-  reissued_report: null
-  calibration_certificate: null
-  supersession_statement: null
-use_amendment: false
-```
-
-The amendment and `use_amendment` fields are optional. A revised value is
-never adopted merely because it was submitted: opting in requires nonempty
-caller-supplied references for the reissued lab report, calibration
-certificate and supersession statement. These references and the authority
-of the amended value are **not authenticated** by the tool. A different
-project's amendment policy requires independent review.
-
-The report keeps signed error `prediction - adopted_test_value`, the
-unrounded absolute-error limit, inclusive primary comparison, RSS
-uncertainty, separate inclusive uncertainty comparison, and the maximum
-prediction meeting the primary criterion. It does not round before
-comparison, establish component independence or substitute for professional
-judgment. Both comparisons matter; passing one alone is not an unqualified
-validation claim.
-Omitted or null prediction, test value, acceptance fraction, uncertainty list,
-or component values are listed in `missing_inputs`. Independent calculations
-remain available; dependent comparisons are `null`, not passes. An explicitly
-empty uncertainty list remains invalid. `known_component_rss_subtotal` reports
-the RSS of supplied uncertainty components; if any component is missing, it is
-not the complete validation uncertainty, which remains null.
-
-`review_fire_assembly` compares an explicit list of required assembly
-attributes across test, model and certification evidence:
-
-```yaml
-assembly_id: synthetic-wall
-model_scope: companion run
-required_attributes: [leaf_thickness, cavity_contents, ties]
-attributes:
-  - name: leaf_thickness
-    test: {value: 50, unit: mm, source: test report section 2}
-    model: {value: 50, unit: mm, source: run geometry}
-    certification: {value: 50, unit: mm, source: certification section 1}
-  - name: cavity_contents
-    test: {value: open air, unit: description, source: test report section 2}
-    model: null
-    certification: {value: open air, unit: description, source: certification section 1}
-```
-
-`model_scope` identifies the model being compared; do not conflate a companion
-run with another project model. `required_attributes` is a caller-supplied list
-of names to review. Its coverage report identifies names missing from the
-`attributes` list; a present attribute may still have missing or conflicting
-evidence. If omitted, coverage is `not_declared`. Neither the list nor model
-scope is verified, and listing every supplied name does not prove completeness.
-
-Use `null` for missing evidence. Distinct names and a source for each supplied
-value are required. The report flags differences, unit incompatibility and
-missing entries, including conflicts in incomplete comparisons. Numeric and
-text values are compared exactly; there is no unit conversion, tolerance,
-semantic equivalence or source verification. Include every material,
-geometry, installation and test-condition attribute relevant to the specific
-certification; the tool cannot know whether the inventory is complete.
-Agreement is unverified and is not proof of certification or conformance.
-
-For memo support, use the existing `create_review_document` tool with
-caller-authored sections and the actual source files, including these JSON
-reports when appropriate. For example:
-
-```yaml
-title: Fire validation review
-sources:
-  - {id: run, path: /work/run.csv, locator: selected temperature columns}
-  - {id: calc, path: /work/validation.json, locator: comparison results}
-  - {id: lab, path: /work/test-report.pdf, locator: section 5}
-sections:
-  - heading: Findings
-    paragraphs:
-      - text: "Insert independently reviewed S, D, signed error, uncertainty and criteria here, with units."
-        source_ids: [run, calc, lab]
-  - heading: Limitations and next actions
-    paragraphs:
-      - text: "Describe the exposure, unresolved evidence and limits of the claim."
-        source_ids: [lab]
-```
-
-`create_review_document` hashes the source files and produces an unsigned
-draft; it does not generate or verify conclusions, create external actions,
-or sign and approve the memo. Explicitly address project-required scope,
-uncertainty, rating authority, wildfire exposure, and review checklist items
-when applicable. See `../common/README.md` for the document tool.
-
 # Process cooling-water flushing hydraulic screen
 
 `check_pcw_flush_hydraulics` screens **one caller-reconstructed circuit**. The
@@ -887,46 +101,6 @@ curve, and `pass` only if all these limited checks pass. `status` remains
 source revisions, choose the velocity criterion, size temporary bypasses, or
 check pressure ratings, pump power, filtration, chemistry, discharge,
 scheduling or safety. A pass is neither a complete flushing plan nor approval.
-
-# Equipment rental by calendar day
-
-`review_equipment_rental` allocates caller-supplied daily unit rates across
-circuit activities. Times are hours from the supplied mobilisation origin;
-calendar day `k` is `[24*k, 24*(k+1))`. Provide every activity during which
-the unit is held, including idle holding periods if applicable. Supply one
-activity per unit when several units serve a circuit.
-
-```yaml
-basis_evidence: "synthetic calendar-day rental terms"
-units:
-  - {id: S1, daily_rate: 100, evidence: "synthetic vendor rate"}
-activities:
-  - {id: a, unit_id: S1, circuit_id: C1, start_h: 23, finish_h: 25, evidence: "synthetic schedule"}
-  - {id: b, unit_id: S1, circuit_id: C2, start_h: 25, finish_h: 28, evidence: "synthetic schedule"}
-```
-
-Each used unit is charged once per occupied calendar day. Within each day,
-overlapping intervals for the same unit and circuit are merged, then the
-daily rate is divided between circuits in proportion to their merged hours.
-Simultaneous use by different circuits is flagged; any apportionment for a
-conflicted day is provisional, not a feasible schedule. Conflicts are counted
-per overlapping interval per day; at most 50 examples are returned, with a
-truncation flag. Monetary amounts and hours are decimal strings, calculated
-with 28-digit precision and no currency rounding.
-Omitted or null daily rates are listed in `missing_inputs`. Unit-day and
-conflict analysis continues; affected costs and totals are unknown, while
-known-cost subtotals are separately identified. Missing activity start or
-finish times are also listed; complete intervals on other units still run,
-but allocations for the affected unit and the total cost are withheld.
-`known_rental_cost` counts priced days from complete intervals only.
-`conflicts_complete` is false when activity times are missing; reported
-conflicts cover only complete supplied intervals.
-
-This is a partial ledger of supplied activity periods and rates. It does not
-infer missing holding periods, check fleet availability or other resources,
-validate inputs against sources, calculate other project costs, or approve
-the schedule. If the contract charges continuously between delivery and
-return instead of by supplied activity days, this method is not sufficient.
 
 # Fixed-load cooling-tower point
 
@@ -1171,184 +345,6 @@ compliance. It assumes adequate chiller flow, no heat recovery or
 thermosiphon, identical machines and constant motor/drive efficiencies.
 Dry bulb must not be below wet bulb. It affects saturated-exit water use but
 not the tower and chiller energy calculations. Off bins assume no standby load.
-
-# Cooling roof layout checks
-
-`check_cooling_roof_layout` checks a caller-transcribed plan for one plant.
-The source drawings use feet. This example is synthetic:
-
-```yaml
-evidence: current mechanical and structural plan revisions and equipment submittal
-equipment_zone_ft: [4, 4, 42, 26]
-framing_zones:
-  - {id: west, rectangle_ft: [0, 0, 23, 30], allowable_psf: 100, evidence: framing plan zone}
-  - {id: east, rectangle_ft: [23, 0, 50, 30], allowable_psf: 120, evidence: framing plan zone}
-intakes:
-  - {id: air, point_ft: [61, 15], evidence: mechanical plan intake}
-obstructions:
-  - {id: wall, rectangle_ft: [42, 10, 43, 20], evidence: mechanical plan obstruction}
-cells:
-  - {id: A, rectangle_ft: [10, 10, 20, 20], operating_weight_lb: 10000, air_clearance_ft: 6, evidence: selected cell and layout}
-  - {id: B, rectangle_ft: [26, 10, 36, 20], operating_weight_lb: 12000, air_clearance_ft: 6, evidence: selected cell and layout}
-intake_clearance_ft: 25
-basin_clearance_ft: 4
-minimum_basin_clearance_ft: 4
-```
-
-Rectangles are axis-aligned `[xmin, ymin, xmax, ymax]` in the same plan
-coordinates; points are `[x, y]`. Supply all relevant framing zones, intakes
-and obstructions. Omitted or null inventories are listed in `missing_inputs`
-and their checks are `not_evaluated`; other checks still run. An explicitly
-empty obstruction list is permitted, but does not prove there are none. Empty
-framing and intake lists remain invalid. Each support must lie entirely within one non-overlapping
-framing zone. Its operating weight divided by its plan area is compared with
-that zone's supplied allowable superimposed load. The structural margin is the
-minimum per-cell margin, and is `not_evaluated` if any cell has no single
-containing zone or a missing operating weight or zone allowable. Omitted or
-null weights and allowables are listed in `missing_inputs`; support pressure
-is still calculated when the operating weight is supplied. This implements the bounded framing-zone/average-load check,
-not a beam analysis.
-
-The tool checks the rectangular clearance envelope of each cell against the
-equipment zone, minimum plan distance between cell footprints, plan distance
-from each cell to each supplied obstruction and intake point, and the supplied
-basin height. Pairwise cell clearance is the larger of the two supplied
-clearances; shared clearance space is allowed. Touching or overlapping cell
-and obstruction footprints fail. A roof-area margin is reported only when
-zone, cell and supplied obstruction clearance checks pass; an unknown
-obstruction inventory prevents its evaluation. It uses the union of the
-rectangular clearance envelopes, counting shared space once. This is a
-geometric interpretation to verify against project reporting requirements.
-Intake and basin checks remain separately reported.
-The intake, basin and per-cell air clearances may be omitted or null; missing
-inputs are listed and dependent checks remain `not_evaluated` while distances,
-support pressures and independent checks remain available. A known footprint
-collision or a separation below a known cell clearance still reports a failure.
-Missing cell clearance prevents a roof-area margin.
-
-Use applicable current drawings, equipment properties and clearance criteria.
-The tool does not read or
-authenticate drawings or code: transcription, revision, completeness and
-applicability must be verified. Intake distances are 2D distances from
-caller-supplied points to cell rectangles, not 3D separations or actual
-intake/source boundaries. Check elevations and actual dimensions independently.
-Clearance rectangles assume all four faces require the supplied clearance.
-Results do not verify individual beams, concentrated reactions, dunnage,
-connections, wind, seismic forces, load combinations, serviceability, access
-or other requirements, and are not structural approval.
-
-# Cooling design and support checks
-
-`check_cooling_design` evaluates a design-load point and a one-cell-out point
-with all chillers running and the remaining tower fans at full speed. Example
-request (all values are illustrative, not project data):
-
-```yaml
-coefficient_path: /path/to/tower.idf
-object_name: selected tower object
-chiller_path: /path/to/chiller.idf
-chiller_name: selected chiller object
-evidence: equipment, weather, load and roof sources
-chillers_installed: 2
-cells_installed: 4
-design_flow_gpm: 400
-nominal_cell_flow_gpm: 100
-minimum_cell_flow_gpm: 80
-maximum_cell_flow_gpm: 150
-minimum_chiller_flow_gpm: 180
-maximum_chiller_flow_gpm: 220
-design_load_tons: 400
-leaving_chilled_water_f: 41
-scheduled_supply_f: 60
-minimum_entering_f: 40
-maximum_entering_f: 90
-design_wet_bulb_f: 35.6
-failure_wet_bulb_f: 39.2
-small_load_w: 0.001
-supports:
-  - {id: cell-1, operating_weight_lb: 1000, support_area_sqft: 20, allowable_psf: 50, evidence: roof and equipment sources}
-  - {id: cell-2, operating_weight_lb: 1000, support_area_sqft: 20, allowable_psf: 50, evidence: roof and equipment sources}
-  - {id: cell-3, operating_weight_lb: 1000, support_area_sqft: 20, allowable_psf: 50, evidence: roof and equipment sources}
-  - {id: cell-4, operating_weight_lb: 1000, support_area_sqft: 20, allowable_psf: 50, evidence: roof and equipment sources}
-```
-
-When supplied, give one unique support record per installed cell. An omitted or
-null `supports` inventory or an omitted or null support weight, area or allowable
-is listed in `missing_inputs`; affected support checks and the aggregate
-structural margin are `not_evaluated`, while cooling checks still run. Available
-support pressures and independent support comparisons are retained. Use the actual project
-sources for each operating weight, support area, allowable superimposed load,
-flow limits, temperatures and load. The tool checks the cell/chiller count,
-per-chiller flow, scheduled chiller temperature and capacity, and per-cell
-equipment and YorkCalc flow limits. The design point stages cells only if
-necessary to meet the effective minimum cell flow; the failure case uses
-exactly one fewer cell and retains total design flow. The chiller and tower
-are iterated together at equal design load per chiller. Full-speed tower
-supply is checked against the schedule for design and the chiller entering
-temperature limits for both points. Available capacity and the separate
-maximum-PLR load limit are checked independently; capacity in the one-cell-out
-result is evaluated at the actual coupled **design-load** temperature, without
-the maximum-PLR multiplier. It is not a search for a different maximum-load
-equilibrium. The report retains curve-clamping warnings and iteration residual.
-
-An out-of-limit cell flow, invalid model operating point, inability to carry
-the load during iteration, or nonconvergence yields `not_evaluated` with a
-reason, never a pass. In particular, intermediate iteration failure does not
-prove that no feasible equilibrium exists. Other model/input errors are
-reported as errors. A failed independent check does not prevent other
-calculations; inspect every status, not just the report's `partial` status.
-Per-cell roof results are operating weight divided by supplied support area;
-the reported structural margin is the minimum of
-`(allowable_psf - pressure_psf) / allowable_psf`. Equality passes.
-This average-pressure comparison is not a roof structural analysis: framing,
-load distribution, concentrated loads, connections, geometry, clearances,
-wind/seismic loads and other requirements remain unverified. Verify the
-input evidence, model applicability, operating assumptions and all other
-requirements; this tool does not approve a design or generate deliverables.
-
-# Cooling-plant water and electrical limits
-
-`check_cooling_plant_limits` compares the output of two
-`calculate_york_tower_annual` runs: an annual scenario report and a separate
-24-hour design-day report. Example request (values are illustrative):
-
-```yaml
-annual_report_path: /path/to/annual.json
-design_day_report_path: /path/to/design-day.json
-expected_annual_hours: 8760
-evidence: annual and design-day weather, load and control basis
-limits:
-  annual_makeup_gal: 9000000
-  peak_day_makeup_gal: 50000
-  daily_blowdown_gal: 12000
-  peak_coincident_kw: 400
-  evidence: current water allocation, discharge limit and electrical capacity
-```
-
-Produce the design-day report with `expected_hours: 24` and exactly one
-24-hour operating scenario using the same equipment, controls and water
-method as the annual report. Select the design condition and controls from
-the applicable project sources. Although the simulation report labels its water totals `annual`,
-the separate 24-hour report's totals are 24-hour volumes, not annual values.
-Do not add this sizing scenario to the annual bins or annual peak demand.
-
-The checker requires consistent water method, cycles, drift, model source and
-where applicable pressure, air flow and chiller source. It checks the
-design-day totals against the scenario rates and compares annual makeup,
-peak-day makeup, peak-day blowdown and annual peak coincident demand with
-their explicit limits. Equality passes; the output retains source paths,
-design-day evidence, water warnings and unrounded relative margins. Verify
-the current source limits and amendments rather than using the example values.
-Omitted or null individual limits are listed in `missing_inputs` and their
-comparisons are `not_evaluated`; other supplied-limit comparisons continue.
-
-The tool cannot prove that the two reports use identical complete equipment
-and controls, that the annual bins or design-day condition are correct, or
-that a cited limit is current. Resolve flagged water-model warnings and check
-water chemistry, capacity and redundancy, equipment flow, structural and
-roof constraints, noise and all other requirements independently. The
-checker does not choose the governing constraint
-and is not a compliance determination or design approval.
 
 # Electric EIR chiller point
 
@@ -1616,3 +612,182 @@ federal LCCA compliance or reproduce the full BLCC methodology.
 
 HVAC sizing, simulation review, and spatial coordination are different problem
 types. This calculator does not cover them.
+
+## Air-side psychrometrics, CRAH coils, ducts/exhaust, floor tiles & IEC bins
+
+`analyze_airside_psychrometrics_and_duct` provides `psychrometrics_and_coil`
+(ASHRAE moist-air states, CRAH sensible/total capacity, CHW GPM and N+1
+fan-wall affinity power), `duct_and_exhaust_pressure` (Huebscher/Darcy duct,
+plenum and hot diesel-exhaust static loss), `floor_tile_schedule` (perforated
+tile orifice CFM vs. rack load), and `iec_weather_bin` (dry/wet/DX hours,
+fan/DX kWh and makeup water).
+
+```yaml
+system_id: HALL-AIR-1
+evidence: "synthetic ASHRAE coil, exhaust, tile and bin inputs"
+psychrometrics_and_coil:
+  airflow_cfm: 80000
+  entering_Tdb_F: 95.0
+  entering_RH_pct: 25.0
+  leaving_Tdb_F: 75.0
+  chw_delta_T_F: 12.0
+  installed_units: 5
+  redundant_units: 1
+  unit_rated_cfm: 22000
+  unit_rated_fan_kw: 12.0
+duct_and_exhaust_pressure:
+  airflow_cfm: 18000
+  gas_temp_F: 900.0
+  max_pressure_drop_inwg: 25.0
+  segments: [{id: EXH, diameter_in: 20, length_ft: 40, loss_coeff_C: 1.8}, {id: SIL, fixed_dp_inwg: 6.5}]
+floor_tile_schedule:
+  underfloor_static_inwg: 0.08
+  rack_delta_T_F: 22.0
+  tiles: [{id: R1, open_area_pct: 56.0, rack_kw: 10.0}]
+iec_weather_bin:
+  it_load_kw: 5000
+  supply_setpoint_F: 78.0
+  return_temp_F: 100.0
+  hx_effectiveness_dry: 0.72
+  hx_effectiveness_wet: 0.80
+  bins: [{hours: 4000, Tdb_F: 55, Twb_F: 48}, {hours: 3500, Tdb_F: 78, Twb_F: 62}]
+```
+
+## Plate heat exchangers, expansion/buffer tanks, valve Cv & pump TAB/NPSHa
+
+`size_heat_exchanger_and_hydronic_loop` provides `plate_hx` (counterflow/parallel
+LMTD & $\varepsilon$-NTU, PG25/glycol flows, area, optional booster heat pump),
+`expansion_and_buffer_tank` (ASHRAE closed-loop bladder expansion tank &
+chilled-water ride-through thermal buffer tank), and
+`valve_balancing_and_pump_tab` (RDHx/coil $C_v$ & authority, pump affinity-law
+TAB reconciliation, and suction-lift/flooded $\text{NPSH}_a$).
+
+```yaml
+system_id: CDU-POD-1
+evidence: "synthetic HX, tank, valve and pump inputs"
+plate_hx: {duty_kw: 1600, hot_fluid: pg25, cold_fluid: water, hot_in_F: 104, hot_out_F: 86, cold_in_F: 78, cold_out_F: 94, U_btu_hr_ft2_F: 950}
+expansion_and_buffer_tank:
+  expansion_tank: {system_volume_gal: 2500, t_min_F: 50, t_max_F: 110, p_min_psig: 30, p_max_psig: 90}
+  buffer_tank: {it_load_kw: 2000, ride_through_min: 4.0, allowable_delta_T_F: 10.0, provided_volume_gal: 4000, tank_count: 2}
+valve_balancing_and_pump_tab:
+  valves: [{id: RDHX-1, flow_gpm: 25, valve_dp_psi: 5.0, coil_dp_psi: 4.0, selected_Cv: 12.0, min_authority: 0.5}]
+  pump_tab: {rated_flow_gpm: 1000, rated_head_ft: 100, rated_rpm: 1800, measured_flow_gpm: 800, measured_head_ft: 64, measured_rpm: 1440}
+  npsha: {sg: 0.85, static_suction_head_ft: -8.0, suction_friction_loss_ft: 4.0, vapor_pressure_psia: 0.2, npshr_ft: 12.0}
+```
+
+## Pipe water-hammer surge vessels & cooling-tower water chemistry
+
+`analyze_water_hammer_and_chemistry` provides `water_hammer_surge` (Korteweg
+wave speed, Joukowsky surge pressure, reflection time, and polytropic bladder
+surge-vessel volume/pre-charge) and `cooling_water_chemistry` (APHA 2330 B
+Langelier LSI, Ryznar RSI, and cooling-tower evaporation/blowdown/makeup mass
+balance across cycles of concentration).
+
+```yaml
+system_id: RISER-CT-1
+evidence: "synthetic riser and water chemistry inputs"
+water_hammer_surge: {pipe_length_m: 60, inner_diameter_mm: 300, wall_thickness_mm: 9.5, pipe_material: steel, velocity_m_s: 2.5, static_pressure_bar: 6.0, pipe_rating_bar: 16.0}
+cooling_water_chemistry: {makeup_pH: 7.4, makeup_calcium_hardness_ppm: 90, makeup_alkalinity_ppm: 85, makeup_tds_ppm: 250, water_temp_C: 32, cycles_of_concentration: 5.0, circulation_gpm: 10000, range_delta_T_F: 10}
+```
+
+## Property-line octave-band acoustics, barriers & silencers (ISO 9613-2)
+
+`analyze_acoustics_and_attenuation` sums 8-octave-band (63–8000 Hz) sound-power
+levels across multiple outdoor sources with geometric divergence, atmospheric
+absorption, Maekawa single-edge barrier diffraction, silencer insertion loss,
+and IEC 61672 A-weighting to verify property-line dBA limits.
+
+```yaml
+site_id: CHILLER-YARD
+evidence: "synthetic octave-band sound power and receiver geometry"
+sources:
+  - id: CH-1to8
+    x_m: 0
+    y_m: 0
+    z_m: 3.0
+    count: 8
+    lw_octave_db: [94, 96, 98, 97, 95, 92, 87, 80]
+    silencer_il_db: [4, 7, 10, 14, 16, 15, 12, 8]
+    barrier_height_m: 6.5
+    barrier_distance_from_source_m: 8.0
+receivers:
+  - {id: PROP-NORTH, x_m: 0, y_m: 80.0, z_m: 1.5, limit_dba: 55.0}
+```
+
+## Clean-agent hold time (NFPA 2001), VESDA transport & LFL ventilation
+
+`check_fire_suppression_and_smoke` provides `clean_agent_hold_time` (NFPA 2001
+Annex C FK-5-1-12 / HFC-227ea / IG-55 / IG-541 enclosure hold time & agent mass
+from door-fan ELA), `aspirating_smoke_transport` (NFPA 72 VESDA pipe transit
+time & hole-dilution sensitivity), and `gas_dilution_ventilation` (NFPA 855
+battery-room off-gas LFL % and ACH exhaust check).
+
+```yaml
+zone_id: SUBFLOOR-BATT
+evidence: "synthetic door-fan, VESDA and battery exhaust inputs"
+clean_agent_hold_time: {agent: fk_5_1_12, enclosure_volume_m3: 500, enclosure_height_m: 3.5, protected_height_m: 2.6, design_conc_pct: 5.3, ela_m2: 0.04, min_hold_time_min: 10}
+aspirating_smoke_transport:
+  max_transport_time_s: 60.0
+  detector_alarm_obs_pct_per_ft: 0.05
+  total_detector_flow_lpm: 40.0
+  worst_hole_flow_lpm: 2.0
+  segments: [{id: B1, length_m: 15, inner_diameter_mm: 21, flow_lpm: 10}, {id: T1, length_m: 25, inner_diameter_mm: 21, flow_lpm: 40}]
+gas_dilution_ventilation: {room_volume_ft3: 24000, gas_release_cfm: 25, gas_lfl_vol_pct: 4.0, exhaust_cfm: 3200, min_ach: 6.0}
+```
+
+## Pipe thermal expansion loops & spring vibration isolation
+
+`check_pipe_expansion_and_vibration` provides `pipe_thermal_expansion` (ASME
+B31.3 / Kellogg thermal growth, U-loop/L-bend leg sizing, guide spacing, and
+anchor friction/bending/pressure thrust) and `vibration_isolation` (ASHRAE
+Ch. 49 SDOF spring transmissibility, static deflection, floor-stiffness ratio,
+and inertia-base mass ratio).
+
+```yaml
+system_id: CHW-DN250-PUMP
+evidence: "synthetic pipe run and spring isolator schedule"
+pipe_thermal_expansion: {pipe_length_m: 120, outer_diameter_mm: 273, wall_thickness_mm: 9.27, material: carbon_steel, t_min_C: 6, t_max_C: 45, loop_type: u_loop, provided_leg_length_m: 4.5, pipe_plus_fluid_kg_per_m: 115}
+vibration_isolation: {operating_rpm: 1780, static_deflection_in: 1.5, target_isolation_pct: 95, floor_static_deflection_in: 0.2, equipment_weight_lb: 2400, inertia_base_weight_lb: 4800}
+```
+
+## GPU cold-plate thermal stack-up, dew-point insulation & filtration
+
+`analyze_thermal_stackup_and_condensation` provides `cold_plate_stackup`
+(junction-to-coolant thermal resistance with TIM aging & parallel flow
+maldistribution), `pipe_insulation_condensation` (exact cylindrical radial
+conduction minimum insulation thickness against ambient dew point), and
+`sidestream_filtration` (closed-loop bypass turnover time & particulate decay).
+
+```yaml
+system_id: AI-SLED-LOOP
+evidence: "synthetic cold plate, ambient dew point and filtration inputs"
+cold_plate_stackup: {chip_tdp_W: 1000, supply_coolant_C: 35, nominal_branch_flow_lpm: 3.0, R_jc_C_per_W: 0.015, R_tim_C_per_W: 0.010, tim_aging_multiplier: 1.3, R_coldplate_nom_C_per_W: 0.012, flow_maldistribution_factor: 0.85, max_junction_C: 85, min_margin_C: 5}
+pipe_insulation_condensation: {ambient_Tdb_C: 26, ambient_RH_pct: 65, fluid_temp_C: 18, pipe_od_mm: 114.3, insulation_k_W_m_K: 0.036, provided_thickness_mm: 25}
+sidestream_filtration: {system_volume_gal: 12000, main_loop_flow_gpm: 2000, bypass_pct: 7.5, filter_efficiency: 0.90, elapsed_hours: 6.0}
+```
+
+## DOAS pressure cascade, water-side economizer bins & ASHRAE 15/34
+
+`analyze_economizer_cascade_and_ashrae15` provides `room_pressure_cascade`
+(multi-zone orifice leakage balance and makeup CFM across +15/0/-10 Pa rooms),
+`waterside_economizer_bins` (full/integrated/chiller free-cooling changeover
+bins), and `ashrae15_refrigerant_safety` (ASHRAE 34 A1/A2L RCL charge limit &
+ASHRAE 15 Eq. 8-1 emergency machinery-room exhaust).
+
+```yaml
+facility_id: PLANT-DOAS-1
+evidence: "synthetic room leakage, wet-bulb bins and refrigerant charge"
+room_pressure_cascade:
+  rooms: [{id: WS, target_pressure_pa: 15, supply_cfm: 2500}, {id: CORR, target_pressure_pa: 0}]
+  paths: [{from_room: WS, to_room: CORR, leakage_area_ft2: 1.2}]
+waterside_economizer_bins:
+  it_load_kw: 8000
+  chws_temp_F: 54
+  chwr_temp_F: 66
+  tower_approach_F: 5
+  hx_approach_F: 3
+  bins: [{hours: 3500, Twb_F: 42}, {hours: 2800, Twb_F: 52}, {hours: 2460, Twb_F: 68}]
+ashrae15_refrigerant_safety: {refrigerant: "R-1234ze(E)", largest_circuit_charge_lb: 1200, room_volume_ft3: 80000, provided_emergency_cfm: 4000}
+```
+
+

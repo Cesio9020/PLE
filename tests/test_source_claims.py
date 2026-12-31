@@ -11,7 +11,6 @@ import yaml
 
 from engineering.common.source_claims import review_source_claims
 from engineering.common.validation import InputError
-from engineering.structural.source_claims import review_structural_source_claims
 from harness import Agent, MAX_TOOLS, SYSTEM, TOOLS
 from harness_tools import DISPATCH, HIDDEN_TOOLS, MCP_TOOLS
 
@@ -394,9 +393,8 @@ class SourceClaimsTests(unittest.TestCase):
                                              {"input_path": "input.yaml", "output_path": "./submission.zip"}))
         self.assertIn("output_path must differ", message)
 
-    def test_generic_review_and_legacy_equivalence(self):
+    def test_generic_review(self):
         result = review_source_claims(example())
-        self.assertEqual(result, review_structural_source_claims(example()))
         self.assertEqual([x["comparison"] for x in result["parameters"]],
                          ["different_values", "single_source_unverified", "missing"])
         self.assertEqual(result["status"], "partial")

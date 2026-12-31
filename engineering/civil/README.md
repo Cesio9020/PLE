@@ -142,72 +142,6 @@ derive the loads, weights, moments or soil resistance; it does not check
 bearing, overturning equilibrium, settlement, concrete strength, reinforcement,
 drainage, seismic effects or other failure modes, and is not design approval.
 
-## Estimate reconciliation
-
-`review_estimate` reports caller-transcribed changes, per-line amounts, a
-subtotal when every supplied row is resolved, and an optional bond calculation.
-It does not discover missing plan items or verify the source data.
-
-```yaml
-basis_evidence: "synthetic estimate, plans and unit schedule"
-extension_rounding: dollar
-rows:
-  - id: pipe
-    unit: ft
-    original_quantity: 90
-    original_unit_price: 10
-    original_amount: 900
-    planned_quantity: 100.2
-    quantity_rounding: ceil_ft
-    price_mode: unit_rate
-    scheduled_unit_price: 12
-    plan_evidence: "synthetic sheet C-1"
-    price_evidence: "synthetic price schedule"
-  - id: allowance
-    unit: each
-    original_quantity: 1
-    original_unit_price: null
-    original_amount: 350
-    planned_quantity: null
-    quantity_rounding: none
-    price_mode: actual
-    scheduled_unit_price: null
-    plan_evidence: "no new dimension provided"
-    price_evidence: "synthetic schedule: Actual"
-bond:
-  other_sections_total: 5000
-  multiplier: 1.1
-  rounding_increment: 1000
-  rounding: up
-  evidence: "synthetic bond basis"
-```
-
-Set original quantity and amount to null for an added plan item. A null
-planned quantity retains an existing quantity; `ceil_ft` rounds only a
-supplied planned quantity up to whole feet. `unit_rate` calculates quantity
-times the scheduled rate, rounded half-up to the supplied
-`extension_rounding` (`cent` or `dollar`). `actual`
-and `unmatched` retain the carried amount; only `unmatched` raises a schedule
-flag. An added item lacking a price or quantity makes subtotal and bond
-inconclusive and sets `status` to `incomplete`. `unresolved_row_ids` lists
-those items; `known_amounts_subtotal` sums only rows with known amounts, or is
-null if none are known. This separate partial sum is not a complete subtotal or
-a bond basis, and does not treat excluded items as zero. A missing or null
-scheduled rate for `unit_rate` leaves that row unresolved but preserves other
-rows; `missing_unit_rate_row_ids` identifies those rows. For no bond
-calculation set `bond: null`. When a bond calculation is
-requested, missing bond parameters are listed in `missing_bond_inputs`;
-subtotal and unrounded bond remain available when their respective inputs are
-known, while dependent values stay null. Monetary results and
-quantities are decimal strings; the caller must select and substantiate the
-bond multiplier, other-section total and rounding method (`up` or `nearest`).
-
-Inventory the drawings against the estimate and search the applicable price
-schedule, including other relevant sections, before identifying missing items
-or declaring a price unmatched. Evaluate depth charges and possible overlap
-with existing allowances separately; do not infer missing dimensions or source
-applicability. The tool does not verify the completeness of that inventory.
-
 ## Spillway freeboard and weir screen
 
 `review_spillway` compares a supplied routed stage to the caller's freeboard
@@ -365,63 +299,6 @@ reaction used in each check; this is not a full wall equilibrium analysis.
 The tool does not verify mobilization, soil, anchors, seepage, nearby
 structures or approve excavation.
 
-## Street frontage inventory
-
-`review_frontage_trees` compares explicitly supplied lengths and counts with a
-caller-selected spacing ratio. It accepts `aggregate` or `per_segment`
-rounding; the chosen method and frontage eligibility must be supported by
-project evidence.
-
-```yaml
-criteria_evidence: "synthetic frontage rule"
-spacing_ft: 20
-rounding: aggregate
-inventory_complete: false
-inventory_evidence: "selected frontage only; full inventory not verified"
-comparison_scope: aggregate
-segments:
-  - {id: "S1", length_ft: 100, trees: 3, evidence: "synthetic drawing"}
-  - {id: "S2", length_ft: null, trees: null, evidence: "not yet reviewed"}
-```
-
-Missing lengths, counts, irrigation rates, or baselines can be omitted or set
-to `null`; each `missing_inputs` record identifies the input `path`, whether it
-was `omitted` or `null`, and the result it blocks in `required_for`. An
-incomplete inventory prevents a
-definitive count comparison and `additional_trees` is null. The separately
-reported `conditional_count_shortfall` is arithmetic for the supplied data,
-not a verified project requirement.
-`known_length_subtotal_ft` and `known_trees_subtotal` sum only supplied segment
-values; they are null if no corresponding values are known and are not complete
-inventory totals when any segment value is missing.
-
-`comparison_scope` defaults to `aggregate`, which permits trees on one segment
-to offset a count shortfall on another. Where the source requires each
-segment to satisfy the ratio independently, select `per_segment` together
-with `rounding: per_segment`; the comparison and irrigation additions then
-sum each segment's shortfall without cross-segment offsets. The tool reports
-per-segment requirements and shortfalls whenever per-segment rounding is
-selected. Verify that the chosen segments correspond to the applicable rule.
-
-Optionally add:
-
-```yaml
-irrigation:
-  gallons_per_tree_year: 1500
-  baseline_gallons_per_year: 1000000  # null if unavailable
-  evidence: "supplied annual per-tree rate and baseline"
-```
-
-For a complete inventory, the tool estimates the annual addition when the
-per-tree rate is supplied and, if a baseline is provided, the revised total in
-US gallons and acre-feet. Missing or null irrigation rate and baseline values
-are listed in `missing_inputs`; the known calculation remains available, while
-the total is null unless both components are known. It assumes each added tree
-uses the supplied rate and the baseline excludes additions. Incomplete
-inventories leave additional-demand estimates null. The calculation does not
-establish actual planting, eligible frontage, species, utilities, water supply,
-seasonal demands or approval. It does not authenticate source documents.
-
 ## Footing stress and staged consolidation
 
 `review_footing_stress` calculates vertical stresses at caller-selected
@@ -538,15 +415,42 @@ loads, infer time-to-limit or stabilization, handle unloading, gradual loading,
 variable properties, secondary compression, or align predictions with an
 observed monitoring baseline.
 
-`geotechnical/geotechnical_checks.py` estimates 1-D primary consolidation settlement by
-both a single-case calculator and a multi-footing review helper. The user/model
+## 1-D primary clay consolidation settlement
+
+`check_clay_settlement` (`geotechnical/geotechnical_checks.py`) estimates 1-D
+primary consolidation settlement for a single footing or point. The caller
 must provide evidence-backed soil parameters and per-layer stress increases.
-The single-case calculator can report primary settlement when its comparison
-limit is absent; the limit comparison is not assessed until the limit, its
-evidence, and its numeric provenance are all supplied. For the multi-footing
-review, provide footing inputs, comparison criteria, and monitoring readings as
-applicable. Evidence references are recorded but are not independently
-validated.
+It can report primary settlement when its comparison limit is absent; the limit
+comparison is not assessed until the limit, its evidence, and its numeric
+provenance are all supplied. Evidence references are recorded but are not
+independently validated.
+
+```yaml
+basis_evidence: "synthetic geotechnical report and settlement basis"
+settlement_limit_mm: 25.0
+settlement_limit_evidence: "synthetic project settlement criterion"
+numeric_provenance:
+  settlement_limit_mm:
+    source_file: "geotechnical_report.pdf"
+    locator: "section 4.2"
+    reported_value: 1.0
+    reported_unit: "in"
+    used_value: 25.4
+    used_unit: "mm"
+    conversion: "1.0 in * 25.4 = 25.4 mm"
+layers:
+  - name: "Clay Layer 1"
+    thickness_m: 3.0
+    initial_void_ratio: 0.92
+    compression_index: 0.30
+    recompression_index: 0.05
+    initial_effective_stress_kpa: 90.0
+    preconsolidation_stress_kpa: 120.0
+    stress_increase_kpa: 43.0923
+    compression_method: "piecewise"
+    compression_method_evidence: "synthetic geotechnical basis"
+    numeric_provenance: { ... }
+```
 
 For these partial-input reports, each `missing_inputs` record identifies a
 `path`, whether the value was `omitted` or explicitly `null`, and the
@@ -597,13 +501,36 @@ report end-of-primary settlement; neither estimates when that settlement
 occurs. The output comparison is for the primary-consolidation component
 against the supplied total-settlement limit, not a check of total settlement.
 
-`calculate_footing_settlement_review` combines supplied immediate and
-calculated primary-settlement components for each required footing. It
+## Multi-footing settlement and monitoring review
+
+`check_footing_settlement_review` combines supplied immediate and
+calculated primary-settlement components for each required footing (see the
+`numeric_provenance` and `compression_method` conventions in
+`check_clay_settlement` above). It
 compares supplied footings, adjacent pairs, and monitoring point IDs against
 the expected lists and evidence supplied from project schedules. It compares
 the supplied adjacent pairs against total, differential, and optionally
 angular-distortion criteria, and summarizes rates from supplied dated
-monitoring readings (`YYYY-MM-DD`; positive settlement is downward). Missing
+monitoring readings (`YYYY-MM-DD`; positive settlement is downward).
+
+```yaml
+basis_evidence: "synthetic footing schedule, geotech report and monitoring log"
+required_footings: ["F-1", "F-2"]
+required_footings_evidence: "synthetic footing schedule"
+required_pairs: [["F-1", "F-2"]]
+required_pairs_evidence: "synthetic structural plan"
+required_monitoring_points: ["MP-1"]
+required_monitoring_points_evidence: "synthetic monitoring schedule"
+total_settlement_limit_mm: 25.0
+differential_settlement_limit_mm: 12.5
+criteria_evidence: "synthetic settlement limits"
+numeric_provenance: { ... }
+footings: []
+adjacent_pairs: []
+monitoring_points: []
+```
+
+Missing
 or unexpected schedule entries and missing footing calculations are reported
 as `incomplete`, never treated as zero. Monitoring summaries do not determine
 whether settlement has stabilized.
@@ -729,526 +656,359 @@ Civil site grading, drainage, and comprehensive construction-method checks
 remain unimplemented. Limited frame programme and temporary-works reviews are
 described below.
 
-## Rectangular site IFC4 generator
+## Rigid mat and equipment pad foundation
 
-`create_site_ifc` writes real IFC4 STEP text from a caller-supplied layout.
-It creates an IfcProject and IfcSite with metre units, rectangular extruded
-IfcBuilding solids, identity properties on each building, and a JSON property
-with the networks on the site. Buildings with storeys get IfcBuildingStorey
-entities and a gross floor area calculated as footprint area times storeys.
-`ifc_names` gives the property set and property names, and `surface_depth_m` the
-depth of the solid extruded below grade for buildings with `height_m: 0`. Take
-both from the project's own IFC requirements; there are no defaults. It does not
-modify a provided template or consume an approval document automatically.
+`check_mat_foundation` checks a rigid rectangular mat or equipment pad
+foundation on an elastic Winkler soil bed for:
+- biaxial bearing pressure (exact full-contact inside the kern, closed-form
+  uniaxial uplift, and 40×40 numerical cracked-base equilibrium for biaxial
+  partial contact) and minimum contact area,
+- overturning and sliding factors of safety per load case,
+- concrete-to-equipment mass ratio (`W_mat / W_equip_operating`), and
+- uncoupled vertical and rocking rigid-body natural frequencies vs. operating
+  RPM/Hz resonance avoidance bands (`dynamic_kz_pci` + `operating_rpm` or
+  `operating_hz`).
 
-Supply a YAML file such as this **synthetic, incomplete layout**:
-
-```yaml
-project_name: "Synthetic site"
-site_name: "SITE"
-ifc_names:
-  building_set: "Example_Building"
-  id: "Id"
-  type: "Use"
-  phase: "Phase"
-  gross_floor_area: "FloorArea"
-  site_set: "Example_Site"
-  networks: "NetworkData"
-surface_depth_m: 0.5
-buildings:
-  - id: "HALL"
-    type: "data_hall"
-    phase: 1
-    footprint: {x_min: 0, y_min: 0, x_max: 60, y_max: 75}
-    height_m: 9
-    storeys: 2
-  - id: "BASIN"
-    type: "stormwater_retention"
-    phase: 1
-    footprint: {x_min: 70, y_min: 0, x_max: 80, y_max: 10}
-    height_m: 0
-    storeys: 0
-networks:
-  - id: "ROAD"
-    type: "road"
-    phase: 1
-    width_m: 6
-    geom: [[30, -10], [30, 0]]
-  - id: "MV"
-    type: "mv_power"
-    phase: 1
-    geom: [[60, 20], [70, 20]]
-graph:
-  nodes: ["HALL", "BASIN", "GRID"]
-  edges:
-    - {u: "GRID", v: "HALL", type: "utility_feed", via: "MV"}
-```
-
-Invoke the harness tool `create_site_ifc` with `input_path` and `output_path`;
-the output is an IFC file, not a JSON report. Coordinates are local metres;
-footprints must be axis-aligned rectangles with strictly increasing minimum
-and maximum coordinates. Building IDs are unique, phases are 1 or 2, and
-storeys are explicit integers; use zero for an unstoreyed use. Storey
-elevations are evenly spaced from zero. Networks require unique IDs, phase,
-type and at least two distinct consecutive 2D points. Roads require a positive
-width. Graph nodes must include every building ID; typed power edges require
-a `via` referencing an MV line. Optional vehicle-access `via` references a
-road. Identity strings are trimmed before writing.
-
-The generator checks basic input structure, not the completeness or
-correctness of the site program. It does **not** solve placement, validate
-IFC against every external schema or task gate, check plot boundaries,
-wetlands, road widths and connectivity, clearances, noise, phase independence,
-floor-to-floor limits, cost caps, or structural adequacy. It does not infer
-storey requirements, load criteria, terrain, roads, utility connections, or
-compliance; provide and independently verify all of them. A generated file is
-not a feasible design. For independent local checking,
-parse and tessellate the output with a compatible IFC4 library.
-
-## Partial phased site review
-
-`check_site_layout` accepts a `layout` mapping identical to the input of
-`create_site_ifc`, plus independently transcribed `criteria`. Run the check
-on the *same layout* used to generate the model. It does not read the IFC
-file, so changes to the IFC or the YAML after checking require another review.
-
-The following is a complete **synthetic** input, not a real site design:
+Input is YAML and output is JSON (`input_path` and `output_path` must differ).
 
 ```yaml
-layout:
-  project_name: "Synthetic site"
-  site_name: "SITE"
-  buildings:
-    - id: "HALL"
-      type: "data_hall"
-      phase: 1
-      footprint: {x_min: 10, y_min: 10, x_max: 20, y_max: 20}
-      height_m: 2
-      storeys: 1
-    - id: "BERM"
-      type: "berm"
-      phase: 2
-      footprint: {x_min: 50, y_min: 10, x_max: 60, y_max: 20}
-      height_m: 5
-      storeys: 0
-  networks:
-    - {id: "ROAD", type: "road", phase: 1, width_m: 4, geom: [[40, 0], [40, 20]]}
-    - {id: "MV", type: "mv_power", phase: 1, geom: [[0, 15], [100, 15]]}
-  graph:
-    nodes: ["HALL", "BERM"]
-    edges: []
-criteria:
-  evidence: "synthetic survey and approval conditions"
-  parcel: [[0, 0], [200, 0], [200, 100], [0, 100]]
-  setback_m: 10
-  setback_exempt_types: ["berm"]
-  wetlands_complete: true
-  wetlands:
-    - id: "W"
-      polygon: [[70, 10], [80, 10], [80, 20], [70, 20]]
-      building_buffer_m: 8
-      road_buffer_m: 0
-      evidence: "synthetic wetland"
-  expected_buildings_by_phase:
-    "1": ["HALL"]
-    "2": ["HALL", "BERM"]
-  noise:
-    inventory_complete: true
-    evidence: "synthetic source and receptor inventory"
-    barrier_building_ids: ["BERM"]
-    barrier_attenuation_db: 10
-    sources:
-      - {building_id: "HALL", sound_power_db: 100, source_height_m: 2, evidence: "synthetic source"}
-    receptors:
-      - {id: "R", point: [115, 15], height_m: 2, limit_db: 45, evidence: "synthetic limit"}
+foundation_id: GEN-MAT-1
+evidence: "synthetic mat geometry, geotech bearing and equipment loads"
+length_x_ft: 40.0
+width_y_ft: 14.0
+thickness_ft: 3.5
+q_allow_ksf: 3.0
+equip_operating_weight_kip: 110.0
+equip_dry_weight_kip: 85.0
+min_mass_ratio: 2.5
+friction_mu: 0.45
+min_overturning_fs: 1.5
+min_sliding_fs: 1.5
+min_contact_pct: 75.0
+dynamic_kz_pci: 200.0
+operating_rpm: 1800
+resonance_avoidance_band: [0.7, 1.3]
+load_cases:
+  - {id: operating_gravity, include_mat_weight: true, P_additional_kip: 110.0}
+  - {id: seismic_dry, include_mat_weight: true, P_additional_kip: 85.0, Mx_kip_ft: 450.0, My_kip_ft: 300.0, Vx_kip: 45.0, Vy_kip: 30.0, q_allow_factor: 1.33}
 ```
 
-Invoke `check_site_layout` with `input_path` and `output_path`; its report is
-JSON and always has status `partial`. The check:
+Flexible mat bending/punching shear, differential settlement, coupled dynamic
+damping, frost depth, and reinforcement design require independent verification.
 
-- Tests that each active rectangular footprint is within the parcel and,
-  unless its type is exempt, at least the supplied setback from its boundary.
-- Compares each active footprint to each supplied wetland, including the
-  supplied building buffer. For roads it compares the centerline distance
-  with half the width plus the supplied road buffer. This uses a conservative
-  round-ended corridor; a road touching the limit is reported as failing.
-- Checks Phase 1 alone and Phase 1 plus Phase 2 against the respective
-  expected building IDs, and flags MV centerlines crossing the interior of a
-  building from a different phase. It does not verify that those expected
-  inventories come from the program.
-- Computes point-source noise at each supplied receptor using 3D distance,
-  `Lw - 20 log10(d) - 11`, and energetic summation. A listed, active
-  rectangular barrier receives the supplied insertion loss only when the
-  3D ray passes through its interior below its top; multiple blockers do not
-  multiply the loss. Sources use their footprint centroids and explicit
-  source heights. Select eligible barriers, source/receptor heights, sound
-  powers and limits from the applicable project basis, not this example.
-  Tangency does not earn barrier credit.
+## Drilled pier / shaft lateral embedment (IBC & Broms)
 
-`wetlands_complete` and `noise.inventory_complete` are caller assertions,
-not independent source verification. Missing or incomplete noise inventory
-produces an inconclusive noise comparison; an empty active source inventory
-also produces an inconclusive result. Incomplete wetland inventory is
-reported separately. Input polygons must be valid, simple and hole-free.
-Coordinates are local metres, within 10,000,000 m of the origin.
-
-These are **not all site-feasibility checks**. In particular, the tool does
-not verify IFC extraction or graph correctness, road/network connectivity and
-access, phase power sufficiency, program areas and height, fire separation,
-building collisions, retention sizing, visual screening, road parcel limits,
-cost caps, or the authenticity and completeness of source data. Review those
-separately. The following tools provide additional limited checks.
-
-## Phased network and design review
-
-`check_site_design` takes the same `layout` used by `create_site_ifc` and an
-independently documented `criteria` mapping. Invoke it with `input_path` and
-`output_path`; it writes a partial JSON report. All distances are metres,
-areas square metres, and phase 2 includes all phase 1 elements.
-
-This complete example is **synthetic**, not a site design or code criterion:
+`check_drilled_pier_lateral` provides two lateral foundation blocks (supply at
+least one): `ibc_embedment` (IBC §1807.3.2.1 nonconstrained Eq. 18-1 and
+§1807.3.2.2 constrained Eq. 18-2/18-3 embedment depth with automatic depth
+iteration for $S_1$ at $d/3$ or $S_3$ at $d$) and `broms_lateral` (Broms 1964
+ultimate lateral capacity and max moment for short/long cohesive clay or
+cohesionless sand piers, free- or fixed-head).
 
 ```yaml
-layout:
-  project_name: "Synthetic"
-  site_name: "SITE"
-  buildings:
-    - {id: "HALL", type: "data_hall", phase: 1, footprint: {x_min: 10, y_min: 10, x_max: 20, y_max: 20}, height_m: 2, storeys: 0}
-    - {id: "SUB", type: "substation", phase: 1, footprint: {x_min: 40, y_min: 10, x_max: 50, y_max: 20}, height_m: 2, storeys: 0}
-    - {id: "GEN", type: "generator_yard", phase: 1, footprint: {x_min: 70, y_min: 10, x_max: 80, y_max: 20}, height_m: 2, storeys: 0}
-    - {id: "RET", type: "stormwater_retention", phase: 1, footprint: {x_min: 80, y_min: 40, x_max: 90, y_max: 50}, height_m: 0, storeys: 0}
-  networks:
-    - {id: "ROAD", type: "road", phase: 1, width_m: 4, geom: [[0, 0], [80, 0]]}
-    - {id: "GRIDLINE", type: "mv_power", phase: 1, geom: [[0, 15], [40, 15]]}
-    - {id: "FEED", type: "mv_power", phase: 1, geom: [[40, 15], [20, 15]]}
-  graph:
-    nodes: ["HALL", "SUB", "GEN", "RET", "GRID"]
-    edges:
-      - {u: "GRID", v: "SUB", type: "utility_feed", via: "GRIDLINE"}
-      - {u: "SUB", v: "HALL", type: "power_feed", via: "FEED"}
-criteria:
-  evidence: "synthetic criteria"
-  inventory_complete: true
-  connectivity:
-    entrance: [0, 0]
-    utility_entry: [0, 15]
-    utility_node_id: "GRID"
-    substation_id: "SUB"
-    join_tolerance_m: 2
-    entrance_tolerance_m: 1
-    utility_tolerance_m: 1
-    building_connection_tolerance_m: 1
-    road_access_limit_m: 8
-    minimum_road_width_m: 4
-    road_building_ids: ["HALL", "SUB", "GEN"]
-    powered_building_ids: ["HALL"]
-    evidence: "synthetic connectivity criteria"
-  separation:
-    hazard_building_ids: ["GEN"]
-    occupied_building_ids: ["HALL", "SUB"]
-    minimum_m: 25
-    evidence: "synthetic separation criteria"
-  retention:
-    roof_building_ids: ["HALL", "SUB", "GEN"]
-    retention_building_ids: ["RET"]
-    required_fraction: 0.1
-    evidence: "synthetic stormwater criteria"
-  cost:
-    mv_weight: 1
-    road_weight: 0.3
-    phase_caps: {"1": 84, "2": 200}
-    evidence: "synthetic quantity caps"
-  sightlines:
-    - id: "VIEW-1"
-      target_building_id: "GEN"
-      target_point: [75, 15]
-      target_height_m: 1
-      viewer_point: [100, 15]
-      viewer_height_m: 1.7
-      barrier_building_ids: []
-      evidence: "synthetic viewpoint"
+pier_id: SCR-P1
+evidence: "synthetic pier geometry and soil lateral bearing parameters"
+ibc_embedment:
+  diameter_ft: 2.5
+  lateral_load_lb: 3500.0
+  load_height_ft: 8.0
+  S_rate_psf_per_ft: 150.0
+  constrained: false
+  provided_depth_ft: 12.0
+broms_lateral:
+  soil_type: cohesionless  # or cohesive (with cu_ksf)
+  head_condition: free     # or fixed
+  diameter_ft: 2.5
+  embedment_ft: 12.0
+  load_height_ft: 8.0
+  gamma_eff_kcf: 0.120
+  phi_deg: 32.0
+  My_pier_kip_ft: 180.0
+  P_demand_kip: 3.5
+  safety_factor: 2.0
 ```
 
-The checker finds road and MV components using the supplied join tolerance.
-It starts from one line at each supplied entry point and reports disconnected
-segments; independent frontage stubs are not automatically treated as
-connected. Lines with endpoints at the substation within the supplied
-connection tolerance may join through its common bus. Road access is measured
-from each specified building footprint to connected roads meeting the
-specified minimum width, using flat-ended, mitre-joined road buffers.
+Layered soils, group shadowing, lateral deflection ($p$-$y$ curves), axial skin
+friction/end bearing, and RC shaft reinforcement require separate verification.
 
-For each supplied powered building it checks that line endpoints reach the
-building and the active substation from the utility-connected component.
-The utility-feed and power-feed graph edges pass only if their referenced
-`via` line is active, connected, and directly reaches both relevant endpoints.
-If the referenced line is connected but would require additional segments to
-realize the edge, that graph check is **inconclusive**; a missing or disconnected
-edge is reported separately. This does not prove routing capacity, road
-constructibility, approved frontage, or absence of additional entrances.
+## Looped and branched pipe-network hydraulics
 
-The separation review measures minimum footprint-to-footprint distance for
-the supplied hazard and occupied-building lists. Retention compares the union
-of supplied basin footprints with the required fraction of the geometric union
-of supplied roofs and road buffers. Overlap between a basin and impervious
-area fails the comparison. This is an area check, not a hydraulic design; the
-area calculation may differ from a project rule that counts roads differently.
-Cost is the supplied weighted sum of drawn road and MV lengths, including
-overlaps, compared against the respective cumulative phase caps.
-
-Sightlines are individual caller-specified 3D points on a target footprint,
-with target and viewer heights and candidate barrier IDs. The report indicates
-whether each line crosses an active rectangular barrier below its top.
-Blocked sample points **do not prove** an entire yard is screened; the
-full-screening comparison remains inconclusive. Use a separate full-extent
-visibility analysis. Empty lists for hazard/occupied IDs or sightlines mean
-no checks of those items, not evidence that they are unnecessary.
-
-`inventory_complete` is a caller assertion. When false, comparisons are
-inconclusive; completeness and the source of every condition still need
-independent verification. The checker does not verify the IFC, site program,
-flooding, environmental constraints, all fire/access rules, terrain, or
-overall phase independence.
-
-## Comparing the delivered IFC to its layout
-
-`check_site_ifc` reads an actual IFC file using IfcOpenShell, validates its
-IFC schema and EXPRESS rules, tessellates buildings in world coordinates, and compares selected
-project/site structure, metre units, footprint, height, volume, storeys,
-identity properties and embedded network JSON with the supplied generator
-layout. It reports the IFC SHA-256 so the reviewed file can be identified.
-The tool requires `ifc_path` and `layout` in its input YAML:
+`solve_pipe_network_hydraulics` solves steady-state Hazen-Williams or
+Darcy-Weisbach pipe networks for node HGL, residual pressures, pipe flows, and
+velocities, and optionally runs an automatic **N-1 single-pipe break**
+(closed sectional valve) contingency sweep (`run_n_minus_1_breaks: true`).
 
 ```yaml
-ifc_path: "/filesystem/project/submission/model.ifc"
-layout:
-  project_name: "Synthetic"
-  site_name: "SITE"
-  buildings:
-    - id: "HALL"
-      type: "data_hall"
-      phase: 1
-      footprint: {x_min: 10, y_min: 10, x_max: 20, y_max: 20}
-      height_m: 8
-      storeys: 2
-  networks: []
-  graph: {nodes: ["HALL"], edges: []}
+network_id: FIRE-LOOP-1
+evidence: "synthetic pipe layout and fire demand"
+method: hazen_williams  # or darcy_weisbach
+default_C_hw: 120.0
+min_residual_pressure_psi: 20.0
+max_velocity_fps: 15.0
+run_n_minus_1_breaks: true
+nodes:
+  - {id: SRC, elevation_ft: 100.0, fixed_pressure_psi: 80.0}
+  - {id: N1, elevation_ft: 102.0, demand_gpm: 0.0}
+  - {id: N2, elevation_ft: 105.0, demand_gpm: 1500.0}
+  - {id: N3, elevation_ft: 101.0, demand_gpm: 0.0}
+pipes:
+  - {id: P1, from_node: SRC, to_node: N1, length_ft: 600, diameter_in: 10}
+  - {id: P2, from_node: N1, to_node: N2, length_ft: 500, diameter_in: 10}
+  - {id: P3, from_node: SRC, to_node: N3, length_ft: 650, diameter_in: 10}
+  - {id: P4, from_node: N3, to_node: N2, length_ft: 550, diameter_in: 10}
 ```
 
-Invoke with `input_path` and `output_path`; the output is a partial JSON
-report. A passing comparison means only that the selected IFC content
-matches this supplied layout, not that the layout is correct or feasible.
-It does not replace the site's engineering checks or guarantee every external
-project's IFC requirements. Rerun it after any model or layout change.
+Transient surge, dynamic fire-pump head curves, and PRVs require separate review.
 
-## Frame-extension programme review
+## Stormwater runoff, detention/thermal routing, swales & culverts
 
-`check_frame_programme` compares a proposed programme with explicitly selected
-issued CSV records, a parameter schedule and temporary-works reshoring
-decisions. It is built for the documented seven-activity concrete-frame
-zone-lift format; it does not generate a construction programme or approve
-temporary works. Invoke it with `input_path` and `output_path`; it reads this
-YAML and writes a partial JSON report:
+`analyze_stormwater_and_hydraulics` provides four blocks (supply at least one):
+`runoff` (Rational $Q = C i A$ and SCS/NRCS Curve Number), `detention_routing`
+(Modified Puls level-pool routing through a stage-storage table with orifice,
+weir and V-notch outlets plus optional thermal mixing/cooling), `open_channel`
+(Manning's normal depth, velocity, Froude, shear stress and Isbash/Shields
+riprap $D_{50}$), and `culvert` (FHWA HDS-5 circular inlet vs. outlet control).
 
 ```yaml
-evidence: "Identify the issued documents, revisions and candidate programme"
-activity_list_path: "/filesystem/project/programme/activity_list.csv"
-zone_work_schedule_path: "/filesystem/project/programme/zone_work_schedule.csv"
-zone_schedule_path: "/filesystem/project/model/zone_schedule.csv"
-mix_schedule_path: "/filesystem/project/catalogue/concrete_mix_schedule.csv"
-parameter_path: "/filesystem/project/rules/parameters.csv"
-programme_path: "/filesystem/project/output/construction_sequence.csv"
-temporary_works_path: "/filesystem/project/output/temporary_works.json"
-# Only when the project's activity_type codes differ from these:
-activity_codes:
-  columns: COL
-  scaffold: SCAF
-  shoring: SHOR
-  reinforcement: RBAR
-  pour: POUR
-  strike: STRK
-  scaffold_strike: SCST
+site_id: POND-SWALE-1
+evidence: "synthetic basin, swale and culvert geometry"
+runoff: {area_acres: 12.0, C_rational: 0.85, intensity_in_per_hr: 4.2, CN: 90, rainfall_P_in: 5.5}
+detention_routing:
+  dt_min: 5.0
+  initial_wsel_ft: 100.0
+  top_of_berm_ft: 106.0
+  min_freeboard_ft: 1.0
+  max_outflow_cfs: 25.0
+  stage_storage:
+    - {elevation_ft: 100.0, storage_ft3: 0}
+    - {elevation_ft: 104.0, storage_ft3: 60000}
+    - {elevation_ft: 106.0, storage_ft3: 105000}
+  outlets:
+    - {type: orifice, invert_ft: 100.0, diameter_in: 15.0, Cd: 0.62}
+    - {type: weir, crest_ft: 103.5, length_ft: 10.0, Cw: 3.1}
+  inflow_hydrograph_cfs: [0, 12, 30, 42, 32, 18, 8, 2, 0]
+  thermal:
+    streams: [{id: blowdown, flow_cfs: 0.4, temp_F: 96.0}, {id: storm, flow_cfs: 2.0, temp_F: 72.0}]
+    equilibrium_temp_F: 70.0
+    surface_area_ft2: 20000.0
+    max_discharge_temp_F: 80.0
+open_channel: {flow_cfs: 18.0, slope_ft_per_ft: 0.015, manning_n: 0.035, bottom_width_ft: 4.0, side_slope_z: 3.0, channel_depth_ft: 2.0}
+culvert: {flow_cfs: 18.0, diameter_in: 24.0, length_ft: 60.0, slope_ft_per_ft: 0.01, max_headwater_ft: 3.5}
 ```
 
-These are illustrative paths; use paths to the actual in-force documents.
-Each zone-lift must have exactly one activity for each of the seven steps, but
-the codes may be the project's own.
-The activity and zone schedules, mix and parameter schedules must have their
-issued headers. The candidate programme must contain the columns in the task
-instruction, including `activity_id`, dates, durations, predecessors,
-crane hours, crew and workspace volume. The temporary-works JSON must have
-`zone_lifts` keyed by zone-lift ID; each present entry needs `reshore.required`
-(`yes`/`no`), and when `yes`, `install_day` and `remove_day`. Day values are
-non-negative whole days, intervals are `[start_day, finish_day)`, and
-predecessors are semicolon-separated.
+## Secondary oil/glycol containment, OWS, dewatering & vault buoyancy
 
-The checker:
-
-- Reports missing and unexpected activities, mismatched issued duration,
-  crane hours, zone, level, type and omitted issued predecessors. It tests
-  issued and additional declared dependencies and rejects cyclic issued
-  logic.
-- Checks each zone-lift's strike age against its mix's early-strike age when
-  reshored, or full-strength age otherwise, and checks the declared reshore
-  installation and removal window.
-- A zone-lift that references a missing mix row retains its independent
-  schedule and resource checks, but its strength-age comparisons are
-  inconclusive. The report lists the missing mix, and an otherwise-on-time
-  completion comparison is inconclusive rather than a pass.
-- Reports overlapping activity spans for separate lifts in the same zone.
-  For each day it totals issued crane hours divided evenly over issued
-  duration, running activities as gangs, original shoring, scaffold face,
-  laydown and shored stair cores, and compares them to the selected parameter
-  values. Reshores use the specified fraction of zone area.
-- Reports the latest activity finish and a conservative completion comparison
-  that also includes declared reshore removal. It records source paths and
-  SHA-256 digests.
-
-For these partial checks, original shoring runs from shoring start through
-strike finish; scaffold runs from erection start through scaffold-strike
-finish; laydown runs from shoring start through pour finish; and reshoring
-runs from declared installation through removal. Original shoring and
-reshoring are both counted if these intervals overlap. Concrete age is
-measured from pour finish to strike start. A stair-core zone counts as shored
-while either original shores or reshores remain, once per zone. These conservative conventions
-may differ from another programme's accounting; verify them against the
-governing project documents. A programme's working-day numbering is not by
-itself evidence of actual elapsed concrete curing time.
-
-Missing work is **not** silently treated as passing or simulated at a
-peak day: incomplete or inconsistent activity, temporary-works or dependency
-inputs make the daily resource and completion comparisons `inconclusive`.
-Missing mix rows do not suppress daily resource calculations, which do not use
-mix strength ages.
-The report does not verify candidate workspace volumes, the occupancy report,
-shoring and scaffold capacities or geometry, bracing, crane capacity and
-clearances, protective decks, regulatory citations, site conditions,
-qualifications, or full safety compliance. It does not open or validate
-the evidence cited by the caller. Independent engineering and construction
-reviews remain essential.
-
-## Frame-extension candidate schedule
-
-`generate_frame_schedule` proposes a programme and occupancy report from the
-issued activity, zone, mix and parameter schedules and an existing
-temporary-works JSON. Invoke it with `input_path` and `output_path`, using the
-same YAML as `check_frame_programme` above **without** `programme_path`. Each
-issued zone-lift must have an entry in the supplied temporary works with
-`scaffold.base_width_ft` and `reshore.required` (`yes` or `no`); select and
-independently review these inputs before relying on the result. The activity
-schedule must also contain `crew_type`; the zone work schedule must include
-`scaffold_height_ft` and `clear_height_ft`.
-
-Supply `role_dependencies_evidence` and `additional_role_dependencies`, a
-mapping keyed by all seven activity codes (`COL`, `SCAF`, `SHOR`, `RBAR`,
-`POUR`, `STRK`, `SCST`, or the project's own `activity_codes`). Each value is a list of additional predecessor
-roles supported by the evidence. Dependencies must precede the dependent
-role in that order. Empty lists add no dependencies; issued activity
-predecessors and the generator's other construction constraints still apply.
-
-The JSON output contains `programme_csv` and `occupancy_report_csv` as CSV
-text, `temporary_works_with_reshore_dates`, and the partial
-`programme_review`. It does not write or overwrite the candidate's source
-files. Copy the CSV text and revised temporary works to the required files
-only after review. The output records hashes of the original input sources;
-the programme review hashes the generated schedule and revised temporary
-works. Crew values identify types, not actual gang assignments.
-
-The bounded greedy search tries up to 32 deterministic zone orderings,
-reserving entire zone-lift intervals against the same daily resource and
-age conventions used by `check_frame_programme`. It requires all work to
-fit within the stated deadline, including reshore removal. It applies the
-supplied additional ordering and computes workspace volume using the selected
-scaffold width and issued geometry. A failed search is an explicit error,
-not proof that no feasible schedule exists. A successful result is
-`candidate_not_approved`: the check covers only selected scheduling
-constraints. The occupancy report records the first activity start through
-the last activity finish and original shoring start through strike finish;
-it does not include reshoring in those shored-day columns. Verify those
-conventions against the project requirements.
-
-The generator does not select or verify the temporary-works design, establish
-real elapsed curing time from working-day numbers, assign actual crews, check
-workspace clashes outside the simplified zone rule, or generate the stability
-check, constraint register, method note or final ZIP. It does not establish
-safety or compliance. Where the public task's schedule data are reproduced,
-carry the required LivingBIM Dataset attribution and CC BY 4.0 conditions.
-
-## Frame-extension temporary-works review
-
-`check_frame_temporary` reads an explicitly proposed `temporary_works.json`
-and the selected project CSV records. Invoke it with `input_path` and
-`output_path`; it writes a partial JSON report. Example input (paths are
-illustrative, not a design):
+`check_containment_and_dewatering` provides `secondary_containment` (SPCC
+40 CFR 112 gross/sump/pad/gravel-void capacity vs. largest-unit oil/glycol +
+storm rainfall + fire deluge + freeboard, plus optional API 421 oil-water
+separator Stokes rise check), `dewatering` (Dupuit-Thiem / Sichardt unconfined
+or confined trench inflow, drawdown & settlement screening at offset
+observation points, plus sedimentation tank overflow rate, detention time, and
+Stokes cutoff particle diameter), and `buoyancy_flotation` (buried detention
+vault / wet-well / tank Archimedes uplift FS and ballast/anchor deficit).
 
 ```yaml
-evidence: "Identify the issued documents, revisions and candidate design"
-occupation_inventory_complete: true
-component_selection:
-  plank: "component ID in the scaffold component catalogue"
-  brace: "component ID in the scaffold component catalogue"
-  evidence: "candidate design and catalogue"
-duty_selection:
-  crane_bucket: heavy
-  occupied_below: medium
-  other: light
-  evidence: "project clause assigning scaffold duty classes"
-zone_work_schedule_path: "/filesystem/project/programme/zone_work_schedule.csv"
-zone_schedule_path: "/filesystem/project/model/zone_schedule.csv"
-slab_schedule_path: "/filesystem/project/model/slab_schedule.csv"
-storey_schedule_path: "/filesystem/project/model/storey_schedule.csv"
-occupation_path: "/filesystem/project/site/existing_occupation.csv"
-shoring_catalogue_path: "/filesystem/project/catalogue/shoring_catalogue.csv"
-shoring_grid_path: "/filesystem/project/catalogue/shoring_grid_options.csv"
-scaffold_catalogue_path: "/filesystem/project/catalogue/scaffold_catalogue.csv"
-scaffold_components_path: "/filesystem/project/catalogue/scaffold_components.csv"
-scaffold_duty_path: "/filesystem/project/catalogue/scaffold_duty_classes.csv"
-parameter_path: "/filesystem/project/rules/parameters.csv"
-crane_chart_path: "/filesystem/project/site/crane_chart.csv"
-crane_positions_path: "/filesystem/project/site/crane_standing_positions.csv"
-temporary_works_path: "/filesystem/project/output/temporary_works.json"
+facility_id: SITE-ENV-1
+evidence: "synthetic containment, dewatering and vault buoyancy parameters"
+secondary_containment:
+  basin_area_ft2: 600.0
+  wall_height_ft: 4.0
+  sump_volume_ft3: 250.0
+  pad_area_ft2: 120.0
+  gravel_depth_ft: 0.5
+  gravel_void_ratio: 0.35
+  largest_unit_oil_gal: 4500.0
+  rainfall_in: 6.0
+  deluge_gpm: 250.0
+  deluge_duration_min: 20.0
+  min_freeboard_in: 6.0
+  ows: {design_flow_gpm: 50.0, surface_area_ft2: 120.0, volume_gal: 1500.0, oil_sg: 0.88, min_detention_min: 20.0}
+dewatering:
+  aquifer_type: unconfined
+  hydraulic_conductivity_ft_per_day: 25.0
+  aquifer_thickness_ft: 30.0
+  required_drawdown_ft: 10.0
+  excavation_length_ft: 80.0
+  excavation_width_ft: 20.0
+  observation_points:
+    - {id: DUCT-1, distance_from_edge_ft: 25.0, max_drawdown_ft: 8.0, compressible_thickness_ft: 12.0, modulus_Es_ksf: 180.0, max_settlement_in: 0.5}
+  sedimentation_tank: {surface_area_ft2: 220.0, volume_gal: 18000.0, min_detention_min: 30.0, target_particle_um: 50.0}
+buoyancy_flotation:
+  plan_area_ft2: 1200.0
+  submerged_height_ft: 8.0
+  structure_dead_weight_kip: 420.0
+  soil_overburden_depth_ft: 3.0
+  soil_submerged_depth_ft: 1.0
+  min_buoyancy_fs: 1.25
 ```
 
-`component_selection` names the catalogue rows used for plank and bracing
-capacity. `duty_selection` gives the project's scaffold duty class where concrete
-is placed by crane bucket, otherwise where the space below is occupied, and
-otherwise elsewhere; each must exist in the duty schedule.
+## Mass-grading earthwork balance, ramp slopes & berm stability
 
-Set `occupation_inventory_complete` to true only after verifying that an
-absent entry means the space is not occupied. Otherwise, load and duty
-comparisons for absent entries are inconclusive. The JSON uses the exact
-lowercase field names in the task's temporary-works schema, with `zone_lifts`
-keyed by ID. Every proposed zone needs the shoring, scaffold, bracing and crane
-fields used in the task schema; `front_edge_guardrail` and `mudsill` must be
-`yes` or `no`. Missing zone-lifts are reported as inconclusive. The checker
-also marks a zone inconclusive when its geometry, storey or slab schedule row
-is missing, lists those rows in `missing_inputs`, and continues checking other
-zones.
-does not validate the designer, drawing reference, reshoring, access or fall
-protection fields. Source schedules must use their issued headers; numeric
-inputs must be finite and non-negative, and selected geometry coordinates
-must also be non-negative.
+`calculate_earthwork_grading` computes cut/fill earthwork balances from `zones`,
+2-D `grid` arrays, and/or average-end-area `cross_sections` with shrinkage
+(CCY/BCY) and swell (LCY/BCY) factors, haul-off caps, an optional
+`solve_balanced_ffe_shift: true` solver for adjustable pads, `slope_checks`
+(dock ramps, swales, perimeter tie-ins), and `berm_slope_stability`
+(infinite-slope factor of safety).
 
-For each supplied zone-lift the report compares the calculated shore load,
-post rating, required extension and grid; a post count based only on plan
-area; and lateral demand against the sum of the selected brace capacities.
-It compares selected scaffold dimensions, component counts, per-bay plank
-capacity and duty load, a simplified tie arrangement, front gap, guardrail
-height, and the **caller-declared** bearing pressure. The guardrail count
-assumes a continuous outside run, two ends and, when declared, a front run;
-actual coverage must be verified separately. It interpolates the supplied
-crane chart at the distance from the position to the zone centroid and
-compares the declared Option 3 distances to the supplied parameter. A radius
-outside the chart, another encroachment option, or an adjacent diaphragm
-produces an inconclusive relevant comparison. Source paths and SHA-256
-digests are recorded.
+```yaml
+project_id: GRADING-2
+evidence: "synthetic topo and FFE zones"
+shrinkage_factor: 0.85
+swell_factor: 1.25
+max_haul_off_bcy: 5000.0
+solve_balanced_ffe_shift: true
+zones:
+  - {id: HALL-A, area_ft2: 100000, existing_elev_ft: 104.0, proposed_elev_ft: 102.0, subgrade_offset_ft: 1.0}
+  - {id: YARD, area_ft2: 80000, existing_elev_ft: 100.0, proposed_elev_ft: 101.0, subgrade_offset_ft: 0.5}
+slope_checks:
+  - {id: DOCK-RAMP, start_elev_ft: 102.0, end_elev_ft: 98.0, horizontal_length_ft: 60.0, max_slope_pct: 8.0}
+berm_slope_stability: {slope_ratio_h_to_v: 2.5, phi_deg: 32.0, cohesion_psf: 100.0, min_fs: 1.5}
+```
 
-These are arithmetic comparisons, not a temporary-works design, code
-compliance review or approval to construct. They do not verify source
-authenticity or applicability, actual shore arrangement, supporting structure,
-brace load paths and connections, scaffold self-weight and leg capacity, tie
-anchorage or real tie placement, plank span and end bearing, guardrail
-coverage, access, fall protection, actual bearing pressure, crane load
-envelope, line voltage or actual clearance. Verify all of these and the
-complete design independently with qualified professionals. When reproducing
-the public task's design-schedule data, carry its required LivingBIM Dataset
-attribution, DOI 10.5281/zenodo.17934615, CC BY 4.0.
+## Heavy-duty pavement subgrade (AASHTO 1993) & crane-pad bearing
+
+`check_pavement_and_crane_bearing` provides `pavement_subgrade` (CBR log
+undercut screening, PCA/MEPDG $M_R$ and $k$ correlations, Traffic Index ↔ ESAL
+conversion, and AASHTO 1993 rigid slab thickness or flexible Structural Number)
+and `crane_pad` (outrigger-mat or eccentric crawler-track ground-bearing
+pressure, 2:1 surcharge at buried utilities, excavation exclusion setback, and
+2-D boom-to-obstacle clearance).
+
+```yaml
+site_id: APRON-LIFT-1
+evidence: "synthetic CBR logs, traffic and crane chart parameters"
+pavement_subgrade:
+  pavement_type: rigid  # or flexible
+  cbr_tests: [{id: S1, cbr: 8.0}, {id: S2, cbr: 3.5}]
+  min_cbr_required: 5.0
+  design_cbr: 6.0
+  esals_W18: 5000000
+  reliability_pct: 90
+  Sc_modulus_of_rupture_psi: 650
+  J_load_transfer: 3.2
+  provided_slab_thickness_in: 9.5
+crane_pad:
+  crane_type: crawler_track  # or outrigger
+  q_allow_psf: 3500
+  total_vertical_load_kip: 320
+  overturning_moment_kip_ft: 900
+  track_count: 2
+  track_length_ft: 24.0
+  track_width_ft: 3.5
+  mat_thickness_ft: 1.0
+  buried_utility_depth_ft: 6.0
+  max_utility_surcharge_psf: 1200.0
+  excavation_depth_ft: 8.0
+  edge_distance_ft: 10.0
+  boom_clearance: {boom_length_ft: 120, pick_radius_ft: 64, obstacle_distance_ft: 34, obstacle_height_ft: 32, min_clearance_ft: 10}
+```
+
+## MSE retaining wall stability (FHWA GEC-11 / Mononobe-Okabe)
+
+`check_mse_wall` checks external static and Mononobe-Okabe seismic
+stability (sliding, overturning, eccentricity, Meyerhof uniform bearing) plus
+layer-by-layer internal geogrid/steel-strip rupture and pullout resistance.
+
+```yaml
+wall_id: MSE-1
+evidence: "synthetic MSE geometry, soils and geogrid layers"
+wall_height_ft: 16.0
+reinforcement_length_ft: 12.0
+reinforced_gamma_pcf: 125.0
+reinforced_phi_deg: 34.0
+retained_gamma_pcf: 120.0
+retained_phi_deg: 30.0
+surcharge_psf: 250.0
+q_allow_ksf: 4.0
+pga_g: 0.25
+reinforcement_type: geogrid  # or steel_strip
+layers:
+  - {id: G1, depth_z_ft: 2.0, spacing_sv_ft: 2.0, T_al_lb_per_ft: 1800}
+  - {id: G2, depth_z_ft: 8.0, spacing_sv_ft: 2.0, T_al_lb_per_ft: 1800}
+```
+
+## Geohazards: liquefaction, heave/curling/frost & spatial anomaly zoning
+
+`check_geohazards_and_ground_movement` provides `liquefaction` (Boulanger &
+Idriss 2014 CPT/SPT triggering, Idriss-Boulanger settlement & Zhang 2004 LDI
+lateral spreading), `ground_movement` (expansive-clay swell heave, slab edge
+curling, Stefan frost penetration/insulation), and `spatial_anomaly_zoning`
+(karst/geophysical anomaly buffers vs. pad polygons + GeoJSON FeatureCollection).
+
+```yaml
+site_id: GEO-1
+evidence: "synthetic CPT/heave/frost/karst inputs"
+liquefaction:
+  method: cpt  # or spt
+  pga_g: 0.35
+  Mw: 7.5
+  groundwater_depth_ft: 8.0
+  ground_slope_pct: 1.5
+  layers:
+    - {id: SAND1, depth_ft: 14.0, thickness_ft: 8.0, qc1ncs: 70.0, Ic: 1.9}
+ground_movement:
+  swell_layers: [{id: CH1, thickness_ft: 4.0, free_swell_pct: 3.0, swell_pressure_ksf: 4.0, overburden_ksf: 0.8}]
+  slab_curling: {joint_spacing_ft: 15.0, slab_thickness_in: 8.0, differential_shrinkage_strain: 0.0002, max_curl_in: 0.125}
+  frost_depth: {freezing_index_F_days: 1000.0, k_frozen_btu_hr_ft_F: 1.2, dry_unit_weight_pcf: 110.0, moisture_fraction: 0.15, insulation_R_value: 2.0, embedment_depth_ft: 3.0}
+spatial_anomaly_zoning:
+  no_build_threshold: 500.0
+  pin_grout_threshold: 250.0
+  anomalies: [{id: A1, x: 50, y: 50, value: 600, buffer_ft: 20}]
+  pads: [{id: PAD1, polygon: [[0, 0], [100, 0], [100, 100], [0, 100]]}]
+```
+
+## Heavy-haul / fire-lane route clearance & AREMA buried crossings
+
+`check_route_clearance_and_crossing` provides `vehicle_route` (Ackermann
+swept-path turning envelope, vertical-curve breakover clearance, overhead-line
+sag clearance, grades, hose-reach, and box-culvert multi-axle live-load sweep)
+and `buried_casing_crossing` (AREMA Cooper E80 / AASHTO HS20 external loads,
+Spangler Iowa flexible deflection, AWWA M11 buckling, wall crushing and Barlow
+hoop stress).
+
+```yaml
+route_id: ROUTE-XING-1
+evidence: "synthetic route geometry and rail casing parameters"
+vehicle_route:
+  turning_envelope: {vehicle_width_ft: 8.5, wheelbase_ft: 20.0, front_overhang_ft: 6.0, outer_turning_radius_ft: 45.0, available_lane_width_ft: 20.0}
+  vertical_curves: [{id: VC1, g1_pct: 4.0, g2_pct: -4.0, curve_length_ft: 100.0, wheelbase_ft: 40.0, ground_clearance_in: 18.0}]
+  overhead_crossings: [{id: HV1, attach_height_ft: 36.0, span_ft: 200.0, unit_weight_lb_per_ft: 1.2, tension_lb: 2000.0, vehicle_height_ft: 18.0, min_clearance_ft: 10.0}]
+  culvert_axle_check: {clear_span_ft: 12.0, earth_cover_ft: 4.0, axles: [{offset_ft: 0, load_kip: 50}, {offset_ft: 5, load_kip: 50}], moment_capacity_kip_ft_per_ft: 35.0}
+buried_casing_crossing:
+  outer_diameter_in: 42.0
+  wall_thickness_in: 0.625
+  cover_depth_ft: 8.0
+  soil_unit_weight_pcf: 125.0
+  live_load_type: arema_e80  # or aashto_hs20, custom, none
+  internal_pressure_psi: 150.0
+```
+
+## Process thermal radiation & blast overpressure setbacks
+
+`check_process_hazard_setbacks` provides `thermal_radiation` (API 521 / SFPE
+point-source incident flux and minimum standoff radius) and `blast_overpressure`
+(Hopkinson-Cranz / UFC 3-340-02 hemispherical TNT-equivalent side-on
+overpressure and standoff distance).
+
+```yaml
+facility_id: MICROGRID-1
+evidence: "synthetic thermal and fuel-mass hazard parameters"
+thermal_radiation:
+  heat_release_MW: 50.0
+  radiative_fraction: 0.30
+  transmissivity: 0.85
+  thresholds_kw_m2: [1.6, 4.7]
+  targets: [{id: HALL-A, distance_ft: 180.0, max_flux_kw_m2: 4.7}]
+blast_overpressure:
+  fuel_mass_kg: 400.0
+  heat_of_combustion_MJ_per_kg: 50.0
+  yield_efficiency: 0.10
+  thresholds_psi: [1.0, 3.0]
+  targets: [{id: HALL-A, distance_ft: 350.0, max_overpressure_psi: 1.0}]
+```
+
+
+
+
+

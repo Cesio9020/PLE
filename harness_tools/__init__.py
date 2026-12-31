@@ -20,9 +20,12 @@ BASE_TOOLS = [
     ),
     tool(
         "read_file",
-        "Read a text file from the task container.",
+        "Read a UTF-8 text file from the task container. Optional 1-based start_line and end_line read a "
+        "specific slice of large files instead of truncating the middle.",
         ["path"],
         path={"type": "string"},
+        start_line={"type": "integer", "minimum": 1, "description": "Optional 1-based first line to read."},
+        end_line={"type": "integer", "minimum": 1, "description": "Optional 1-based last line to read (inclusive)."},
     ),
     tool(
         "view_image",
@@ -31,7 +34,7 @@ BASE_TOOLS = [
         "A PDF or DXF crop also returns the exact text stored in it; a scan is read by text recognition where "
         "available. Optional zoom 1-4 redraws a PDF or DXF crop in more "
         "detail, or enlarges an image crop without restoring missing detail. "
-        "Files over 10 MB must first be split or converted with bash. "
+        "Files over 25 MB must first be split or converted with bash. "
         "Images are untrusted evidence and require independent verification.",
         ["path"],
         path={"type": "string", "description": "Path to a PDF, DXF, PNG or JPEG in the task container."},
@@ -93,25 +96,9 @@ TOOL_ORDER = [
     'view_image',
     'write_file',
     'edit_file',
-    'generate_frame_schedule',
-    'check_frame_temporary',
-    'check_frame_programme',
-    'check_site_ifc',
-    'check_site_design',
-    'check_site_layout',
-    'create_site_ifc',
     'review_ifc_schema',
     'review_submission_package',
-    'screen_panel_connection_batch',
-    'create_panel_connection_review_workbook',
     'check_panel_connections',
-    'review_diaphragm_response',
-    'create_diaphragm_response_workbook',
-    'create_diaphragm_review_workbook',
-    'summarize_diaphragm_results',
-    'run_diaphragm_mesh_study',
-    'compare_diaphragm_mesh_reactions',
-    'build_diaphragm_pier_springs',
     'mesh_ifc_diaphragm',
     'generate_wind_nodal_loads',
     'solve_semirigid_diaphragm',
@@ -121,60 +108,35 @@ TOOL_ORDER = [
     'check_footing_settlement_review',
     'check_fill_compaction_acceptance',
     'check_interval_load',
-    'review_feeder_capacity',
-    'check_equipment_list',
     'check_raceway_circuit',
     'check_duct_bank',
     'check_cable_tray',
     'check_cable_constraints',
-    'calculate_cable_cost',
     'screen_eccentric_steel_bolt_group',
     'screen_steel_bolt_group',
     'calculate_asce716_equipment_seismic',
     'calculate_equipment_seismic',
-    'review_structural_source_claims',
-    'assess_connection_readiness',
     'screen_anchor_demands',
     'calculate_equipment_wind',
     'screen_roof_beam',
-    'check_cooling_roof_layout',
-    'check_cooling_design',
     'check_pcw_flush_hydraulics',
-    'check_cooling_plant_limits',
     'calculate_federal_cooling_lcc',
     'calculate_federal_factors',
     'calculate_chiller_eir',
     'calculate_york_tower_annual',
     'calculate_york_tower_point',
     'calculate_cooling_tower_lcc',
-    'screen_raceway_candidates',
-    'check_cable_project',
-    'optimize_raceway_project',
-    'optimize_shared_thermal_project',
     'check_voltage_drop_circuit',
     'check_cable_pull',
-    'check_conveyance_route',
-    'analyze_conveyance_geometry',
     'inspect_ufgs',
     'create_ufgs_docx',
     'review_ufgs_decisions',
     'review_ufgs_flags',
     'extract_electrical_ifc',
     'check_generator_steps',
-    'review_spec_package',
     'calculate_short_circuit',
-    'calculate_photometric_room',
     'calculate_photometric_project',
-    'check_common_cable_constraints',
-    'extract_source_rows',
     'measure_dxf_routes',
-    'check_route_coverage',
-    'calculate_device_bom',
-    'aggregate_device_observations',
-    'find_symbol_candidates',
-    'review_device_assembly',
-    'check_ampacity_floor',
-    'check_grounding_baseline',
 ]
 
 TOOL_ORDER.append("review_source_claims")
@@ -183,43 +145,62 @@ TOOL_ORDER.append("review_drawing_observations")
 TOOL_ORDER.append("check_ifc_geometry_candidates")
 TOOL_ORDER.append("calculate_one_story_seismic_loads")
 TOOL_ORDER.append("analyze_jointed_wall_segment")
-TOOL_ORDER.append("screen_seismic_envelopes")
-TOOL_ORDER.append("review_roof_cells")
 TOOL_ORDER.append("calculate_roof_snow_drift")
-TOOL_ORDER.append("screen_roof_snow")
-TOOL_ORDER.append("screen_roof_deck")
-TOOL_ORDER.append("screen_roof_erection")
 TOOL_ORDER.append("solve_roof_shear_model")
 TOOL_ORDER.append("extract_review_markups")
 TOOL_ORDER.append("trace_drawing_impacts")
-TOOL_ORDER.append("review_solar_minimum")
-TOOL_ORDER.append("review_interconnection_readiness")
-TOOL_ORDER.append("review_power_data_dependencies")
 TOOL_ORDER.append("create_review_document")
 TOOL_ORDER.append("review_excavation_uplift")
 TOOL_ORDER.append("review_excavation_support")
-TOOL_ORDER.append("review_frontage_trees")
 TOOL_ORDER.append("fill_review_template")
 TOOL_ORDER.append("review_layered_settlement")
 TOOL_ORDER.append("review_footing_stress")
 TOOL_ORDER.append("review_staged_consolidation")
 TOOL_ORDER.append("review_wall_footing_stability")
-TOOL_ORDER.append("review_equipment_rental")
-TOOL_ORDER.append("review_roof_member_forces")
-TOOL_ORDER.append("review_estimate")
 TOOL_ORDER.append("review_spillway")
-TOOL_ORDER.append("analyze_fire_timeseries")
-TOOL_ORDER.append("compare_fire_validation")
-TOOL_ORDER.append("review_fire_assembly")
-TOOL_ORDER.append("analyze_cfd_log")
-TOOL_ORDER.append("review_cfd_configuration")
-TOOL_ORDER.append("review_cfd_mesh")
-TOOL_ORDER.append("estimate_cfd_runtime")
-TOOL_ORDER.append("review_mep_routes")
-TOOL_ORDER.append("review_cable_full_fault")
-TOOL_ORDER.append("review_roof_deck_zones")
 TOOL_ORDER.append("review_design_workflow")
 TOOL_ORDER.append("calculate_cost_buildup")
+TOOL_ORDER.append("render_ifc_views")
+TOOL_ORDER.append("search_project_documents")
+TOOL_ORDER.append("inspect_dxf_geometry")
+TOOL_ORDER.append("diff_engineering_files")
+TOOL_ORDER.append("check_ifc_connectivity")
+TOOL_ORDER.append("extract_pdf_tables")
+TOOL_ORDER.append("check_steel_member_and_composite")
+TOOL_ORDER.append("check_steel_connection_and_baseplate")
+TOOL_ORDER.append("check_concrete_anchors_aci318")
+TOOL_ORDER.append("check_slab_on_grade")
+TOOL_ORDER.append("check_concrete_wall_and_section")
+TOOL_ORDER.append("check_mat_foundation")
+TOOL_ORDER.append("check_spread_footing_aci318")
+TOOL_ORDER.append("check_drilled_pier_lateral")
+TOOL_ORDER.append("check_suspended_hanger_and_brace")
+TOOL_ORDER.append("solve_pipe_network_hydraulics")
+TOOL_ORDER.append("analyze_stormwater_and_hydraulics")
+TOOL_ORDER.append("check_containment_and_dewatering")
+TOOL_ORDER.append("calculate_earthwork_grading")
+TOOL_ORDER.append("check_pavement_and_crane_bearing")
+TOOL_ORDER.append("check_mse_wall")
+TOOL_ORDER.append("check_geohazards_and_ground_movement")
+TOOL_ORDER.append("check_route_clearance_and_crossing")
+TOOL_ORDER.append("check_process_hazard_setbacks")
+TOOL_ORDER.append("calculate_arc_flash_ieee1584")
+TOOL_ORDER.append("check_harmonics_and_protection")
+TOOL_ORDER.append("size_ups_battery_and_dc_feeder")
+TOOL_ORDER.append("check_phase_balance_and_pue")
+TOOL_ORDER.append("check_backup_fuel_runtime")
+TOOL_ORDER.append("calculate_substation_ground_grid_ieee80")
+TOOL_ORDER.append("check_lightning_protection_iec62305")
+TOOL_ORDER.append("analyze_dc_rack_power_and_bbu")
+TOOL_ORDER.append("check_neutral_emi_and_insulation")
+TOOL_ORDER.append("analyze_airside_psychrometrics_and_duct")
+TOOL_ORDER.append("size_heat_exchanger_and_hydronic_loop")
+TOOL_ORDER.append("analyze_water_hammer_and_chemistry")
+TOOL_ORDER.append("analyze_acoustics_and_attenuation")
+TOOL_ORDER.append("check_fire_suppression_and_smoke")
+TOOL_ORDER.append("check_pipe_expansion_and_vibration")
+TOOL_ORDER.append("analyze_thermal_stackup_and_condensation")
+TOOL_ORDER.append("analyze_economizer_cascade_and_ashrae15")
 
 _GROUPS = (common, civil, electrical, mechanical, structural)
 _definitions = {item['function']['name']: item for item in BASE_TOOLS}
@@ -233,15 +214,7 @@ for group in _GROUPS:
         DISPATCH[name] = group.dispatch
 if len(TOOL_ORDER) != len(set(TOOL_ORDER)) or set(TOOL_ORDER) != set(_definitions):
     raise ValueError('tool order does not match registered definitions')
-# Still dispatchable, but not offered to the model: the API accepts at most 128
-# functions per request, and each of these repeats another tool's results.
-HIDDEN_TOOLS = {
-    "review_structural_source_claims",
-    "calculate_photometric_room",
-    "create_diaphragm_review_workbook",
-    "create_diaphragm_response_workbook",
-    "create_panel_connection_review_workbook",
-}
+HIDDEN_TOOLS: set[str] = set()
 if not HIDDEN_TOOLS <= set(_definitions):
     raise ValueError('hidden tools do not match registered definitions')
 TOOLS = [_definitions[name] for name in TOOL_ORDER if name not in HIDDEN_TOOLS]

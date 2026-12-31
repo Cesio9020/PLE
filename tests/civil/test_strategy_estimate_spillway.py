@@ -8,7 +8,6 @@ import unittest
 
 import yaml
 
-from engineering.civil.estimate_review import review_estimate
 from engineering.civil.geotechnical.layered_settlement import review_layered_settlement
 from engineering.civil.geotechnical.wall_footing_stability import review_wall_footing_stability
 from engineering.civil.spillway_review import review_spillway
@@ -148,25 +147,6 @@ def settlement_input():
                  {"bottom_depth_ft": 2, "modulus_ksf": 100, "evidence": "synthetic"}]},
         ],
         "pairs": [{"first": "F1", "second": "F2", "spacing_ft": 10, "evidence": "synthetic"}],
-    }
-
-
-def estimate_input():
-    return {
-        "basis_evidence": "synthetic",
-        "extension_rounding": "cent",
-        "rows": [
-            {"id": "pipe", "unit": "ft", "original_quantity": 90, "original_unit_price": 10,
-             "original_amount": 900, "planned_quantity": 100.2, "quantity_rounding": "ceil_ft",
-             "price_mode": "unit_rate", "scheduled_unit_price": 12,
-             "plan_evidence": "sheet C-1", "price_evidence": "schedule"},
-            {"id": "allowance", "unit": "each", "original_quantity": 1, "original_unit_price": None,
-             "original_amount": 350, "planned_quantity": None, "quantity_rounding": "none",
-             "price_mode": "actual", "scheduled_unit_price": None,
-             "plan_evidence": "undimensioned", "price_evidence": "schedule Actual"},
-        ],
-        "bond": {"other_sections_total": 5000, "multiplier": 1.1, "rounding_increment": 1000,
-                 "rounding": "up", "evidence": "synthetic"},
     }
 
 
@@ -438,105 +418,6 @@ class StrategyEstimateSpillwayTests(unittest.TestCase):
                        layers=[{"bottom_depth_ft": 1e-300, "modulus_ksf": 1, "evidence": "synthetic"}])
         self.assertGreater(review_layered_settlement(data)["footings"][0]["settlement_in"], 0)
 
-    def test_estimate_rounding_actual_and_bond(self):
-        result = review_estimate(estimate_input())
-        self.assertEqual(result["rows"][0]["reconciled_quantity"], "101")
-        self.assertEqual(result["rows"][0]["amount_change"], "312.00")
-        self.assertEqual(result["rows"][1]["reconciled_amount"], "350.0")
-        self.assertEqual(result["reconciled_subtotal"], "1562.00")
-        self.assertEqual(result["bond"]["rounded"], "8000.0")
-        self.assertFalse(result["rows"][1]["schedule_flag"])
-
-    def test_unmatched_and_new_missing_price(self):
-        data = estimate_input()
-        data["rows"][1]["price_mode"] = "unmatched"
-        result = review_estimate(data)
-        self.assertTrue(result["rows"][1]["schedule_flag"])
-        self.assertEqual(result["reconciled_subtotal"], "1562.00")
-        row = copy.deepcopy(data["rows"][1])
-        row.update(id="new", original_quantity=None, original_amount=None, planned_quantity=1)
-        data["rows"].append(row)
-        result = review_estimate(data)
-        self.assertTrue(result["rows"][2]["unresolved"])
-        self.assertEqual(result["status"], "incomplete")
-        self.assertEqual(result["unresolved_row_ids"], ["new"])
-        self.assertEqual(result["known_amounts_subtotal"], "1562.00")
-        self.assertIsNone(result["reconciled_subtotal"])
-        self.assertIsNone(result["bond"]["rounded"])
-
-    def test_estimate_all_unpriced_rows_have_no_known_subtotal(self):
-        data = estimate_input()
-        row = data["rows"][1]
-        row.update(id="new", original_quantity=None, original_amount=None,
-                   original_unit_price=None, planned_quantity=1, price_mode="unmatched")
-        data["rows"] = [row]
-
-        result = review_estimate(data)
-
-        self.assertEqual(result["status"], "incomplete")
-        self.assertEqual(result["unresolved_row_ids"], ["new"])
-        self.assertIsNone(result["known_amounts_subtotal"])
-        self.assertIsNone(result["reconciled_subtotal"])
-
-    def test_estimate_missing_unit_rate_preserves_known_rows(self):
-        data = estimate_input()
-        del data["rows"][0]["scheduled_unit_price"]
-        report = review_estimate(data)
-        self.assertEqual(report["unresolved_row_ids"], ["pipe"])
-        self.assertEqual(report["missing_unit_rate_row_ids"], ["pipe"])
-        self.assertEqual(report["rows"][0]["reconciled_quantity"], "101")
-        self.assertIsNone(report["rows"][0]["reconciled_amount"])
-        self.assertEqual(report["known_amounts_subtotal"], "350.0")
-        self.assertIsNone(report["reconciled_subtotal"])
-        self.assertIsNone(report["bond"]["unrounded"])
-        self.assertEqual(report["status"], "incomplete")
-        data["rows"][0]["scheduled_unit_price"] = None
-        self.assertEqual(review_estimate(data)["missing_unit_rate_row_ids"], ["pipe"])
-        data["rows"][0]["scheduled_unit_price"] = 0
-        report = review_estimate(data)
-        self.assertEqual(report["unresolved_row_ids"], [])
-        self.assertEqual(report["missing_unit_rate_row_ids"], [])
-        self.assertEqual(report["rows"][0]["reconciled_amount"], "0.00")
-        data["rows"][0]["scheduled_unit_price"] = "unknown"
-        with self.assertRaises(InputError):
-            review_estimate(data)
-
-    def test_estimate_missing_bond_inputs_preserve_independent_results(self):
-        data = estimate_input()
-        del data["bond"]["rounding_increment"]
-        data["bond"]["rounding"] = None
-        report = review_estimate(data)
-        self.assertEqual(report["reconciled_subtotal"], "1562.00")
-        self.assertEqual(report["bond"]["unrounded"], "7218.200")
-        self.assertIsNone(report["bond"]["rounded"])
-        self.assertEqual(report["missing_bond_inputs"], ["bond.rounding", "bond.rounding_increment"])
-        self.assertEqual(report["status"], "incomplete")
-        data["bond"]["multiplier"] = None
-        report = review_estimate(data)
-        self.assertIsNone(report["bond"]["unrounded"])
-        self.assertEqual(report["reconciled_subtotal"], "1562.00")
-        data["bond"]["rounding_increment"] = -1
-        with self.assertRaises(InputError):
-            review_estimate(data)
-
-    def test_estimate_rejects_bad_price_or_quantity_mode(self):
-        data = estimate_input()
-        data["rows"][1]["scheduled_unit_price"] = 10
-        with self.assertRaises(InputError):
-            review_estimate(data)
-        data = estimate_input()
-        data["rows"][0]["unit"] = "each"
-        with self.assertRaises(InputError):
-            review_estimate(data)
-
-    def test_estimate_dollar_extension_and_lf(self):
-        data = estimate_input()
-        data["extension_rounding"] = "dollar"
-        data["rows"][0]["unit"] = "LF"
-        data["rows"][0]["scheduled_unit_price"] = 12.255
-        result = review_estimate(data)
-        self.assertEqual(result["rows"][0]["reconciled_amount"], "1238")
-
     def test_spillway_stage_boundary_and_missing(self):
         result = review_spillway(spillway_input())
         self.assertEqual(result["conditional_weir_capacity_cfs"], 60)
@@ -690,7 +571,7 @@ class StrategyEstimateSpillwayTests(unittest.TestCase):
                            ("review_layered_settlement", treated),
                            ("review_wall_footing_stability", wall_stability_input()),
                            ("review_wall_footing_stability", partial_wall),
-                           ("review_estimate", estimate_input()), ("review_spillway", spillway_input()),
+                           ("review_spillway", spillway_input()),
                            ("review_spillway", partial_spillway)):
             with self.subTest(name=name):
                 session = Session(data)

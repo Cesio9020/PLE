@@ -192,7 +192,25 @@ class CompletionTests(unittest.TestCase):
         project = ifcopenshell.api.run("root.create_entity", model, ifc_class="IfcProject", name="Project")
         storey = ifcopenshell.api.run("root.create_entity", model, ifc_class="IfcBuildingStorey", name="Storey")
         ifcopenshell.api.run("aggregate.assign_object", model, products=[storey], relating_object=project)
+        origin = model.create_entity("IfcCartesianPoint", Coordinates=(0.0, 0.0, 0.0))
+        zdir = model.create_entity("IfcDirection", DirectionRatios=(0.0, 0.0, 1.0))
+        xdir = model.create_entity("IfcDirection", DirectionRatios=(1.0, 0.0, 0.0))
+        world = model.create_entity("IfcAxis2Placement3D", Location=origin, Axis=zdir, RefDirection=xdir)
+        ctx = model.create_entity(
+            "IfcGeometricRepresentationContext", ContextIdentifier="Model", ContextType="Model",
+            CoordinateSpaceDimension=3, Precision=1e-5, WorldCoordinateSystem=world,
+        )
+        project.RepresentationContexts = [ctx]
         segment = ifcopenshell.api.run("root.create_entity", model, ifc_class="IfcDuctSegment", name="Duct")
+        no_geom_contained = model.to_string()
+        profile = model.create_entity("IfcRectangleProfileDef", ProfileType="AREA", XDim=0.3, YDim=0.3)
+        solid = model.create_entity("IfcExtrudedAreaSolid", SweptArea=profile, ExtrudedDirection=zdir, Depth=2.0)
+        shape = model.create_entity(
+            "IfcShapeRepresentation", ContextOfItems=ctx, RepresentationIdentifier="Body",
+            RepresentationType="SweptSolid", Items=[solid],
+        )
+        segment.ObjectPlacement = model.create_entity("IfcLocalPlacement", RelativePlacement=world)
+        segment.Representation = model.create_entity("IfcProductDefinitionShape", Representations=[shape])
         uncontained = model.to_string()
         ifcopenshell.api.run("spatial.assign_container", model, products=[segment], relating_structure=storey)
         valid = model.to_string()
@@ -220,6 +238,13 @@ class CompletionTests(unittest.TestCase):
             self.assertFalse(session.generated_path.parent.exists())
             self.assertEqual(original.read_text(), "existing output")
             self.assertFalse(Path(root, "side-file").exists())
+
+            write_generator(no_geom_contained)
+            issues = asyncio.run(Agent(session).deliverable_issues(["output/solution.py"]))
+            self.assertTrue(any("null Representation" in issue for issue in issues), issues)
+            write_generator(valid.replace("'Duct'", "'{b_id_str}'", 1))
+            issues = asyncio.run(Agent(session).deliverable_issues(["output/solution.py"]))
+            self.assertTrue(any("placeholder" in issue for issue in issues), issues)
 
             write_generator(valid.replace("ISO-10303-21;", "invalid", 1))
             issues = asyncio.run(Agent(session).deliverable_issues(["output/solution.py"]))

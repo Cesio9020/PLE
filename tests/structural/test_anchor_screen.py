@@ -8,7 +8,6 @@ import unittest
 import yaml
 
 from engineering.structural.anchors.anchor_screen import screen_anchor_demands
-from engineering.structural.anchors.connection_readiness import assess_connection_readiness
 from engineering.structural.steel_beams.beam_checks import InputError
 from harness import Agent
 
@@ -199,123 +198,6 @@ class AnchorScreenTests(unittest.TestCase):
         session.writes.clear()
         session.data["anchors"][0]["shear_capacity_lb"] = 0
         message = asyncio.run(Agent(session).run_tool("screen_anchor_demands", args))
-        self.assertIn("error:", message)
-        self.assertEqual(session.writes, {})
-
-
-class ConnectionReadinessTests(unittest.TestCase):
-    def test_partial_items_keep_available_descriptions_and_report_unknown_scope(self):
-        data = {"connection_id": "support-1", "items": {
-            "wind": {"details": "Wind loads noted"},
-            "seismic": {"evidence": "Drawing S1"},
-            "connection_detail": None,
-        }}
-        report = assess_connection_readiness(data)
-        self.assertIn("support_type", report["missing_inputs"])
-        self.assertIsNone(report["support_type"])
-        self.assertEqual(set(report["support_checklists"]), {"steel", "concrete"})
-        common = {item["id"]: item for item in report["common"]}
-        self.assertEqual(common["wind"]["status"], "incomplete")
-        self.assertEqual(common["wind"]["details"], "Wind loads noted")
-        self.assertEqual(common["wind"]["missing_inputs"], ["evidence"])
-        self.assertEqual(common["seismic"]["missing_inputs"], ["details"])
-        self.assertEqual(common["connection_detail"]["status"], "incomplete")
-        self.assertEqual(common["design_criteria"]["status"], "missing")
-        data["items"]["wind"]["evidence"] = ""
-        with self.assertRaises(InputError):
-            assess_connection_readiness(data)
-
-    def test_unknown_item_inventory_is_distinct_from_empty_inventory(self):
-        data = {"connection_id": "support-1", "support_type": "steel", "items": None}
-        report = assess_connection_readiness(data)
-        self.assertIn("items", report["missing_inputs"])
-        self.assertTrue(all(item["status"] == "unknown_inventory" for item in report["common"]))
-        data["items"] = {}
-        report = assess_connection_readiness(data)
-        self.assertNotIn("items", report["missing_inputs"])
-        self.assertTrue(all(item["status"] == "missing" for item in report["common"]))
-
-    def test_selected_branch_and_unverified_evidence(self):
-        data = {
-            "connection_id": "support-1", "support_type": "steel",
-            "items": {
-                "support_identification": {"details": "Steel beam", "evidence": "Drawing S-1"},
-                "steel_welds": {"details": "No welds specified", "evidence": "Drawing S-1"},
-            },
-        }
-        result = assess_connection_readiness(data)
-        self.assertEqual(result["status"], "partial")
-        self.assertEqual(set(result["support_checklists"]), {"steel"})
-        self.assertEqual(result["common"][0]["status"], "supplied_unverified")
-        self.assertEqual(result["common"][0]["evidence"], "Drawing S-1")
-        self.assertEqual(result["common"][1]["status"], "missing")
-        weld = next(item for item in result["support_checklists"]["steel"]
-                    if item["id"] == "steel_welds")
-        self.assertEqual(weld["status"], "supplied_unverified")
-        data["support_type"] = "concrete"
-        result = assess_connection_readiness(data)
-        self.assertEqual(set(result["support_checklists"]), {"concrete"})
-        self.assertTrue(all(item["status"] == "missing"
-                            for item in result["support_checklists"]["concrete"]))
-
-    def test_unknown_reports_both_and_complete_inventory_is_still_partial(self):
-        data = {"connection_id": "support-1", "support_type": "unknown", "items": {}}
-        result = assess_connection_readiness(data)
-        self.assertEqual(set(result["support_checklists"]), {"steel", "concrete"})
-        entries = result["common"] + [
-            item for branch in result["support_checklists"].values() for item in branch
-        ]
-        data["items"] = {
-            item["id"]: {"details": "synthetic detail", "evidence": "synthetic source"}
-            for item in entries
-        }
-        result = assess_connection_readiness(data)
-        self.assertEqual(result["status"], "partial")
-        self.assertIn("not a readiness determination", result["limitations"])
-        self.assertTrue(all(item["status"] == "supplied_unverified"
-                            for item in result["common"]))
-
-    def test_invalid_inputs_and_harness_dispatch(self):
-        data = {"connection_id": "support-1", "support_type": "unknown", "items": {}}
-        for change in (
-            {"support_type": "wood"},
-            {"items": {"unknown_field": {"details": "x", "evidence": "y"}}},
-            {"items": {"wind": {"details": "x", "evidence": ""}}},
-        ):
-            with self.subTest(change=change), self.assertRaises(InputError):
-                assess_connection_readiness({**data, **change})
-
-        class FakeSession:
-            def __init__(self):
-                self.data = data
-                self.writes = {}
-
-            async def log(self, _text):
-                pass
-
-            async def read_file(self, _path):
-                return yaml.safe_dump(self.data).encode()
-
-            async def write_file(self, path, contents):
-                self.writes[path] = contents
-                return len(contents)
-
-        session = FakeSession()
-        args = {"input_path": "in.yaml", "output_path": "out.json"}
-        message = asyncio.run(Agent(session).run_tool("assess_connection_readiness", args))
-        self.assertIn("Checker status: partial", message)
-        report = json.loads(session.writes["out.json"])
-        self.assertEqual(set(report["support_checklists"]), {"steel", "concrete"})
-        session.data["items"] = {"wind": {"details": "Wind loads noted"}}
-        message = asyncio.run(Agent(session).run_tool("assess_connection_readiness", args))
-        report = json.loads(session.writes["out.json"])
-        wind = next(row for row in report["common"] if row["id"] == "wind")
-        self.assertIn("Checker status: partial", message)
-        self.assertEqual(wind["status"], "incomplete")
-        self.assertEqual(wind["details"], "Wind loads noted")
-        session.writes.clear()
-        session.data["support_type"] = "wood"
-        message = asyncio.run(Agent(session).run_tool("assess_connection_readiness", args))
         self.assertIn("error:", message)
         self.assertEqual(session.writes, {})
 

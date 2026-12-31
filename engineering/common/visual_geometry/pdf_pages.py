@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 from hashlib import sha256
 import math
 from typing import Any
@@ -70,6 +71,30 @@ def _text_lines(page: pdfium.PdfPage, size: tuple[int, int]) -> list[TextLine]:
 
 def _touches(line: TextLine, box: list[int]) -> bool:
     return line[0] < box[2] and line[3] >= box[0] and line[1] < box[3] and line[4] >= box[1]
+
+
+def _has_large_raster(page: pdfium.PdfPage, size: tuple[int, int], box: list[int]) -> bool:
+    """Return True if a stored PDF image covers at least 60% of the requested crop box."""
+    crop_area = max(1.0, float((box[2] - box[0]) * (box[3] - box[1])))
+    transform = page_transform(page, size)
+    left, bottom, right, top = ctypes.c_float(), ctypes.c_float(), ctypes.c_float(), ctypes.c_float()
+    for i in range(pdfium_c.FPDFPage_CountObjects(page)):
+        obj = pdfium_c.FPDFPage_GetObject(page, i)
+        if pdfium_c.FPDFPageObj_GetType(obj) != pdfium_c.FPDF_PAGEOBJ_IMAGE:
+            continue
+        if not pdfium_c.FPDFPageObj_GetBounds(obj, left, bottom, right, top):
+            continue
+        corners = [
+            transform @ (x, y, 1.0)
+            for x in (left.value, right.value) for y in (bottom.value, top.value)
+        ]
+        ix0 = max(box[0], min(p[0] for p in corners))
+        iy0 = max(box[1], min(p[1] for p in corners))
+        ix1 = min(box[2], max(p[0] for p in corners))
+        iy1 = min(box[3], max(p[1] for p in corners))
+        if ix1 > ix0 and iy1 > iy0 and (ix1 - ix0) * (iy1 - iy0) >= 0.6 * crop_area:
+            return True
+    return False
 
 
 def _open_page(document: pdfium.PdfDocument, page_number: object) -> tuple[pdfium.PdfPage, int, tuple[int, int]]:
@@ -143,6 +168,7 @@ def prepare_page_view(
         lines = [
             line for line in (_text_lines(page, size) if text_lines is None else text_lines) if _touches(line, box)
         ]
+        has_raster = _has_large_raster(page, size, box) if text_lines is None else False
     except pdfium.PdfiumError as exc:
         raise InputError(f"could not render PDF page: {exc}") from exc
     finally:
@@ -150,7 +176,8 @@ def prepare_page_view(
     image.thumbnail((MAX_VIEW_PX, MAX_VIEW_PX))
     return {
         "sha256": sha256(source).hexdigest(), "source_size_px": list(size), "page": page_number,
-        "page_count": count, "crop_px": box, "view_size_px": list(image.size), "zoom": zoom, "text_lines": lines,
+        "page_count": count, "crop_px": box, "view_size_px": list(image.size), "zoom": zoom,
+        "text_lines": lines, "has_raster_scan": has_raster,
     }, encode_view(image)
 
 

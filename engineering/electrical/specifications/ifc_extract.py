@@ -32,7 +32,10 @@ def _placement(entity: Any, scale: float) -> tuple[list[float], list[list[float]
 
 
 def _space_geometry(entity: Any, settings: Any) -> tuple[Any, float, float]:
-    shape = ifcopenshell.geom.create_shape(settings, entity)
+    from engineering.common.visual_geometry.ifc_geometry import IFC_GEOM_LOCK
+
+    with IFC_GEOM_LOCK:
+        shape = ifcopenshell.geom.create_shape(settings, entity)
     verts = shape.geometry.verts
     faces = shape.geometry.faces
     if len(verts) < 9 or len(faces) < 3 or len(verts) % 3 or len(faces) % 3:

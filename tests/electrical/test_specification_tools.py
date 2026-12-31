@@ -15,7 +15,6 @@ from engineering.common.validation import InputError
 from engineering.common.word_document import create_word_package
 from engineering.electrical.specifications.generator_steps import check_generator_steps
 from engineering.electrical.specifications.ifc_extract import extract_electrical_ifc
-from engineering.electrical.specifications.package import review_spec_package
 from engineering.electrical.specifications.ufgs import (
     create_ufgs_docx, inspect_ufgs, review_ufgs_decisions, review_ufgs_flags,
 )
@@ -509,74 +508,6 @@ class SpecificationToolsTests(unittest.TestCase):
         self.assertEqual(report["unresolved_fixtures"], [{
             "guid": light_guid, "reasons": ["missing_or_invalid_reference", "space_assignment_not_unique"],
         }])
-
-    def test_nested_package_and_unresolved_choices(self):
-        headers = {"Summary": ("id", "value"), "Notes": ("item", "comment")}
-        wb = Workbook()
-        wb.remove(wb.active)
-        for name, columns in headers.items():
-            sheet = wb.create_sheet(name)
-            sheet.append(list(columns) + ["extra"])
-            if name == "Summary":
-                sheet.append(["example"])
-        output = BytesIO()
-        wb.save(output)
-        archive = BytesIO()
-        with zipfile.ZipFile(archive, "w") as z:
-            z.writestr("specs/section.docx", create_ufgs_docx(edits(), GUIDE))
-            z.writestr("design_basis.xlsx", output.getvalue())
-        data = {"archive_path": "package.zip", "source_evidence": "test",
-                "sections": [{"path": "specs/section.docx", "number": "26 20 00"}],
-                "known_sections": ["26 20 00", "26 08 00"],
-                "workbook_contract": {"path": "design_basis.xlsx", "sheets": headers,
-                                      "require_rows": ["Summary"]}}
-        report = review_spec_package(data, archive.getvalue())
-        self.assertEqual(report["comparison"], "structure_matches")
-        self.assertEqual(len(report["sheets"]), 2)
-        self.assertEqual(report["sheets"]["Summary"]["nonempty_rows"], 1)
-        modified = edits()
-        modified["paragraphs"][4]["text"] = "1.1 SECTION 26 08 00"
-        modified["paragraphs"][5]["text"] += " NOTE: review."
-        archive = BytesIO()
-        with zipfile.ZipFile(archive, "w") as z:
-            z.writestr("specs/section.docx", create_ufgs_docx(modified, GUIDE))
-            z.writestr("design_basis.xlsx", output.getvalue())
-        report = review_spec_package(data, archive.getvalue())
-        self.assertTrue(any("NOTE:" in issue for issue in report["issues"]))
-        self.assertFalse(any("unlisted section" in issue for issue in report["issues"]))
-
-    def test_package_accepts_caller_supplied_workbook_schema_and_path(self):
-        wb = Workbook()
-        wb.active.title = "Summary"
-        wb.active.append(["id", "value"])
-        wb.active.append(["synthetic", 1])
-        output = BytesIO()
-        wb.save(output)
-        archive = BytesIO()
-        with zipfile.ZipFile(archive, "w") as z:
-            z.writestr("reports/section.docx", create_ufgs_docx(edits(), GUIDE))
-            z.writestr("reports/analysis.xlsx", output.getvalue())
-        data = {
-            "archive_path": "package.zip", "source_evidence": "synthetic",
-            "sections": [{"path": "reports/section.docx", "number": "26 20 00"}],
-            "known_sections": ["26 20 00"],
-            "workbook_contract": {
-                "path": "reports/analysis.xlsx",
-                "sheets": {"Summary": ["id", "value"]},
-                "require_rows": ["Summary"],
-            },
-        }
-        result = review_spec_package(data, archive.getvalue())
-        self.assertEqual(result["comparison"], "structure_matches")
-        self.assertEqual(result["sheets"]["Summary"]["nonempty_rows"], 1)
-        contract = data["workbook_contract"]
-        contract["path"] = "../analysis.xlsx"
-        with self.assertRaisesRegex(InputError, "normalized relative"):
-            review_spec_package(data, archive.getvalue())
-        contract["path"] = "reports/analysis.xlsx"
-        contract["sheets"][" summary "] = ["id"]
-        with self.assertRaisesRegex(InputError, "sheet names must be distinct"):
-            review_spec_package(data, archive.getvalue())
 
     def test_harness_dispatch_generator(self):
         class FakeSession:

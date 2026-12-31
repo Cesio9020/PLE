@@ -10,11 +10,72 @@ import ifcopenshell
 import ifcopenshell.api
 import yaml
 
-from engineering.civil.site_layout.site_ifc import create_site_ifc
 from engineering.common.visual_geometry.ifc_geometry import check_ifc_geometry_candidates, review_ifc_schema
 from engineering.common.validation import InputError
 from harness import Agent
-from tests.civil.test_site_ifc import example
+
+
+def example():
+    return {
+        "surface_depth_m": 0.5,
+        "buildings": [
+            {"id": "Hall", "footprint": {"x_min": -10, "y_min": 0, "x_max": 50, "y_max": 75}, "height_m": 9},
+            {"id": "Basin", "footprint": {"x_min": 55, "y_min": 0, "x_max": 65, "y_max": 10}, "height_m": 0},
+        ],
+    }
+
+
+def create_site_ifc(layout):
+    """Build a minimal valid IFC4 model with extruded polygonal IfcBuilding solids."""
+    model = ifcopenshell.file(schema="IFC4")
+    project = model.create_entity("IfcProject", GlobalId=ifcopenshell.guid.new(), Name="Synthetic site")
+    length = model.create_entity("IfcSIUnit", UnitType="LENGTHUNIT", Name="METRE")
+    project.UnitsInContext = model.create_entity("IfcUnitAssignment", Units=[length])
+    origin = model.create_entity("IfcCartesianPoint", Coordinates=(0.0, 0.0, 0.0))
+    zdir = model.create_entity("IfcDirection", DirectionRatios=(0.0, 0.0, 1.0))
+    xdir = model.create_entity("IfcDirection", DirectionRatios=(1.0, 0.0, 0.0))
+    world = model.create_entity("IfcAxis2Placement3D", Location=origin, Axis=zdir, RefDirection=xdir)
+    ctx = model.create_entity(
+        "IfcGeometricRepresentationContext", ContextIdentifier="Model", ContextType="Model",
+        CoordinateSpaceDimension=3, Precision=1e-5, WorldCoordinateSystem=world,
+    )
+    body = model.create_entity(
+        "IfcGeometricRepresentationSubContext", ContextIdentifier="Body", ContextType="Model",
+        ParentContext=ctx, TargetView="MODEL_VIEW",
+    )
+    project.RepresentationContexts = [ctx]
+    site = model.create_entity("IfcSite", GlobalId=ifcopenshell.guid.new(), Name="SITE")
+    model.create_entity("IfcRelAggregates", GlobalId=ifcopenshell.guid.new(), RelatingObject=project, RelatedObjects=[site])
+    buildings = []
+    for item in layout["buildings"]:
+        fp = item["footprint"]
+        pts = [
+            model.create_entity("IfcCartesianPoint", Coordinates=(float(x), float(y)))
+            for x, y in (
+                (fp["x_min"], fp["y_min"]), (fp["x_max"], fp["y_min"]),
+                (fp["x_max"], fp["y_max"]), (fp["x_min"], fp["y_max"]),
+                (fp["x_min"], fp["y_min"]),
+            )
+        ]
+        curve = model.create_entity("IfcPolyline", Points=pts)
+        profile = model.create_entity("IfcArbitraryClosedProfileDef", ProfileType="AREA", OuterCurve=curve)
+        depth = float(item["height_m"]) if item["height_m"] > 0 else float(layout["surface_depth_m"])
+        solid = model.create_entity(
+            "IfcExtrudedAreaSolid", SweptArea=profile, Position=world, ExtrudedDirection=zdir, Depth=depth,
+        )
+        shape = model.create_entity(
+            "IfcShapeRepresentation", ContextOfItems=body, RepresentationIdentifier="Body",
+            RepresentationType="SweptSolid", Items=[solid],
+        )
+        rep = model.create_entity("IfcProductDefinitionShape", Representations=[shape])
+        placement = model.create_entity("IfcLocalPlacement", RelativePlacement=world)
+        bld = model.create_entity(
+            "IfcBuilding", GlobalId=ifcopenshell.guid.new(), Name=item["id"],
+            ObjectPlacement=placement, Representation=rep,
+        )
+        buildings.append(bld)
+    model.create_entity("IfcRelAggregates", GlobalId=ifcopenshell.guid.new(), RelatingObject=site, RelatedObjects=buildings)
+    return model.to_string()
 
 
 def fixture(x_min):
@@ -506,6 +567,333 @@ class IFCGeometryCandidatesTests(unittest.TestCase):
         result = asyncio.run(Agent(session).run_tool(
             "check_ifc_geometry_candidates", {"input_path": "input.yaml", "output_path": "./model.ifc"}))
         self.assertIn("output_path must differ from the input and IFC paths", result)
+
+    def test_all_products_and_cross_set_solid_clashes_and_placeholders(self):
+        model = ifcopenshell.file(schema="IFC4")
+        project = model.create_entity("IfcProject", GlobalId=ifcopenshell.guid.new(), Name="Test")
+        length = model.create_entity("IfcSIUnit", UnitType="LENGTHUNIT", Name="METRE")
+        project.UnitsInContext = model.create_entity("IfcUnitAssignment", Units=[length])
+        origin = model.create_entity("IfcCartesianPoint", Coordinates=(0.0, 0.0, 0.0))
+        zdir = model.create_entity("IfcDirection", DirectionRatios=(0.0, 0.0, 1.0))
+        xdir = model.create_entity("IfcDirection", DirectionRatios=(1.0, 0.0, 0.0))
+        world = model.create_entity("IfcAxis2Placement3D", Location=origin, Axis=zdir, RefDirection=xdir)
+        ctx = model.create_entity(
+            "IfcGeometricRepresentationContext", ContextIdentifier="Model", ContextType="Model",
+            CoordinateSpaceDimension=3, Precision=1e-5, WorldCoordinateSystem=world,
+        )
+        body = model.create_entity(
+            "IfcGeometricRepresentationSubContext", ContextIdentifier="Body", ContextType="Model",
+            ParentContext=ctx, TargetView="MODEL_VIEW",
+        )
+        project.RepresentationContexts = [ctx]
+        site = model.create_entity("IfcSite", GlobalId=ifcopenshell.guid.new(), Name="Site")
+        building = model.create_entity("IfcBuilding", GlobalId=ifcopenshell.guid.new(), Name="{b_id_str}")
+        storey = model.create_entity("IfcBuildingStorey", GlobalId=ifcopenshell.guid.new(), Name="L1", Elevation=0.0)
+        model.create_entity("IfcRelAggregates", GlobalId=ifcopenshell.guid.new(), RelatingObject=project, RelatedObjects=[site])
+        model.create_entity("IfcRelAggregates", GlobalId=ifcopenshell.guid.new(), RelatingObject=site, RelatedObjects=[building])
+        model.create_entity("IfcRelAggregates", GlobalId=ifcopenshell.guid.new(), RelatingObject=building, RelatedObjects=[storey])
+
+        def add_box(cls_name: str, name: str, pos: tuple[float, float, float], size: tuple[float, float, float]) -> str:
+            loc = model.create_entity("IfcCartesianPoint", Coordinates=pos)
+            ax = model.create_entity("IfcAxis2Placement3D", Location=loc, Axis=zdir, RefDirection=xdir)
+            placement = model.create_entity("IfcLocalPlacement", RelativePlacement=ax)
+            profile = model.create_entity("IfcRectangleProfileDef", ProfileType="AREA", XDim=size[0], YDim=size[1])
+            solid = model.create_entity("IfcExtrudedAreaSolid", SweptArea=profile, ExtrudedDirection=zdir, Depth=size[2])
+            shape = model.create_entity(
+                "IfcShapeRepresentation", ContextOfItems=body, RepresentationIdentifier="Body",
+                RepresentationType="SweptSolid", Items=[solid],
+            )
+            rep = model.create_entity("IfcProductDefinitionShape", Representations=[shape])
+            el = model.create_entity(
+                cls_name, GlobalId=ifcopenshell.guid.new(), Name=name, ObjectPlacement=placement, Representation=rep,
+            )
+            model.create_entity("IfcRelContainedInSpatialStructure", GlobalId=ifcopenshell.guid.new(),
+                                RelatingStructure=storey, RelatedElements=[el])
+            return el.GlobalId
+
+        # Two walls overlapping each other (within set_b) + one pipe piercing both walls + one element with null geometry
+        wall1 = add_box("IfcWall", "W1", (0.0, 0.0, 0.0), (4.0, 0.3, 3.0))
+        add_box("IfcWall", "W2", (1.8, 0.0, 0.0), (0.3, 2.0, 3.0))
+        pipe = add_box("IfcPipeSegment", "P1", (0.0, 0.0, 1.5), (5.0, 0.2, 0.2))
+        ghost = model.create_entity("IfcPipeSegment", GlobalId=ifcopenshell.guid.new(), Name="GhostPipe")
+        model.create_entity("IfcRelContainedInSpatialStructure", GlobalId=ifcopenshell.guid.new(),
+                            RelatingStructure=storey, RelatedElements=[ghost])
+        source = model.to_string().encode("utf-8")
+
+        schema_report = review_ifc_schema({"ifc_path": "model.ifc", "evidence": "test"}, source)
+        self.assertEqual(schema_report["placeholder_name_count"], 1)
+        self.assertEqual(schema_report["placeholder_names"][0]["value"], "{b_id_str}")
+        self.assertEqual(schema_report["geometry_summary"]["elements_without_representation"], 1)
+
+        all_report = check_ifc_geometry_candidates(
+            {"ifc_path": "model.ifc", "all_products": True, "overlap_tolerance_mm": 1,
+             "solid_intersections": True, "evidence": "whole model"},
+            source,
+        )
+        self.assertEqual(len(all_report["products"]), 3)
+        self.assertGreaterEqual(all_report["solid_intersection_count"], 2)
+
+        cross_report = check_ifc_geometry_candidates(
+            {
+                "ifc_path": "model.ifc",
+                "set_a": {"ifc_classes": ["IfcFlowSegment"]},
+                "set_b": {"ifc_classes": ["IfcWall"]},
+                "overlap_tolerance_mm": 1,
+                "solid_intersections": True,
+                "evidence": "MEP vs walls",
+            },
+            source,
+        )
+        # GhostPipe lacks geometry and is skipped cleanly rather than aborting.
+        self.assertEqual(cross_report["unscreened_count"], 1)
+        self.assertEqual(cross_report["unscreened_products"][0]["id"], ghost.GlobalId)
+        # Only pipe vs walls appear (not wall1 vs wall2).
+        hit_pairs = {frozenset((hit["first"], hit["second"])) for hit in cross_report["solid_intersections"]}
+        self.assertIn(frozenset((pipe, wall1)), hit_pairs)
+        self.assertTrue(all(pipe in pair for pair in hit_pairs))
+
+    def test_enclosed_aabb_ifc2x3_and_length_unit(self):
+        def make_model(schema: str, prefix: str | None) -> tuple[bytes, str, str]:
+            model = ifcopenshell.file(schema=schema)
+            project = model.create_entity("IfcProject", GlobalId=ifcopenshell.guid.new(), Name="Test")
+            unit_kwargs = {"UnitType": "LENGTHUNIT", "Name": "METRE"}
+            if prefix:
+                unit_kwargs["Prefix"] = prefix
+            length = model.create_entity("IfcSIUnit", **unit_kwargs)
+            project.UnitsInContext = model.create_entity("IfcUnitAssignment", Units=[length])
+            scale = 1000.0 if prefix == "MILLI" else 1.0
+            origin = model.create_entity("IfcCartesianPoint", Coordinates=(0.0, 0.0, 0.0))
+            zdir = model.create_entity("IfcDirection", DirectionRatios=(0.0, 0.0, 1.0))
+            xdir = model.create_entity("IfcDirection", DirectionRatios=(1.0, 0.0, 0.0))
+            world = model.create_entity("IfcAxis2Placement3D", Location=origin, Axis=zdir, RefDirection=xdir)
+            ax2d = model.create_entity(
+                "IfcAxis2Placement2D", Location=model.create_entity("IfcCartesianPoint", Coordinates=(0.0, 0.0)),
+            )
+            ctx = model.create_entity(
+                "IfcGeometricRepresentationContext", ContextIdentifier="Model", ContextType="Model",
+                CoordinateSpaceDimension=3, Precision=1e-5, WorldCoordinateSystem=world,
+            )
+            body = model.create_entity(
+                "IfcGeometricRepresentationSubContext", ContextIdentifier="Body", ContextType="Model",
+                ParentContext=ctx, TargetView="MODEL_VIEW",
+            )
+            project.RepresentationContexts = [ctx]
+
+            def add_box(cls_name: str, name: str, pos: tuple[float, float, float], size: tuple[float, float, float]) -> str:
+                loc = model.create_entity("IfcCartesianPoint", Coordinates=tuple(v * scale for v in pos))
+                ax = model.create_entity("IfcAxis2Placement3D", Location=loc, Axis=zdir, RefDirection=xdir)
+                placement = model.create_entity("IfcLocalPlacement", RelativePlacement=ax)
+                profile = model.create_entity(
+                    "IfcRectangleProfileDef", ProfileType="AREA", Position=ax2d,
+                    XDim=size[0] * scale, YDim=size[1] * scale,
+                )
+                solid = model.create_entity(
+                    "IfcExtrudedAreaSolid", SweptArea=profile, Position=world,
+                    ExtrudedDirection=zdir, Depth=size[2] * scale,
+                )
+                shape = model.create_entity(
+                    "IfcShapeRepresentation", ContextOfItems=body, RepresentationIdentifier="Body",
+                    RepresentationType="SweptSolid", Items=[solid],
+                )
+                rep = model.create_entity("IfcProductDefinitionShape", Representations=[shape])
+                el = model.create_entity(
+                    cls_name, GlobalId=ifcopenshell.guid.new(), Name=name, ObjectPlacement=placement, Representation=rep,
+                )
+                return el.GlobalId
+
+            # Flush-embedded inner box inside outer box (same 4m X span).
+            outer = add_box("IfcWall", "OuterWall", (0.0, 0.0, 0.0), (4.0, 0.4, 3.0))
+            inner = add_box("IfcFlowSegment", "FlushEmbedded", (0.0, 0.0, 1.4), (4.0, 0.2, 0.2))
+            return model.to_string().encode("utf-8"), outer, inner
+
+        ifc4_bytes, outer4, inner4 = make_model("IFC4", None)
+        schema_report = review_ifc_schema({"ifc_path": "m4.ifc", "evidence": "unit check"}, ifc4_bytes)
+        self.assertEqual(schema_report["schema"], "IFC4")
+        self.assertEqual(schema_report["length_unit"], "metre")
+
+        report4 = check_ifc_geometry_candidates(
+            {"ifc_path": "m4.ifc", "all_products": True, "overlap_tolerance_mm": 1,
+             "solid_intersections": True, "evidence": "flush embedded check"},
+            ifc4_bytes,
+        )
+        self.assertEqual(report4["length_unit"], "metre")
+        self.assertFalse(report4["schema_validation_skipped"])
+        self.assertEqual(
+            report4["solid_intersection_count"] + report4["enclosed_aabb_candidate_count"], 1,
+        )
+        # Verify the enclosed AABB fallback catches pairs missed by the engine.
+        with patch("ifcopenshell.geom.tree") as mock_tree:
+            mock_tree.return_value.clash_intersection_many.return_value = []
+            fallback = check_ifc_geometry_candidates(
+                {"ifc_path": "m4.ifc", "product_ids": [outer4, inner4], "overlap_tolerance_mm": 1,
+                 "solid_intersections": True, "evidence": "engine miss check"},
+                ifc4_bytes,
+            )
+        self.assertEqual(fallback["enclosed_aabb_candidate_count"], 1)
+        self.assertEqual(
+            {fallback["enclosed_aabb_candidates"][0]["first"], fallback["enclosed_aabb_candidates"][0]["second"]},
+            {outer4, inner4},
+        )
+
+        # IFC2X3 model with millimetre units: works in all_products and with explicit allow_ifc2x3=True.
+        ifc2x3_bytes, outer2, inner2 = make_model("IFC2X3", "MILLI")
+        report2 = check_ifc_geometry_candidates(
+            {"ifc_path": "m2x3.ifc", "all_products": True, "overlap_tolerance_mm": 1, "evidence": "ifc2x3 check"},
+            ifc2x3_bytes,
+        )
+        self.assertEqual(report2["schema"], "IFC2X3")
+        self.assertEqual(report2["length_unit"], "millimetre")
+        self.assertTrue(report2["schema_validation_skipped"])
+        self.assertEqual(report2["candidate_pair_count"], 1)
+
+        with self.assertRaisesRegex(InputError, "IFC4"):
+            check_ifc_geometry_candidates(
+                {"ifc_path": "m2x3.ifc", "product_ids": [outer2, inner2],
+                 "overlap_tolerance_mm": 1, "evidence": "strict ifc4"},
+                ifc2x3_bytes,
+            )
+        report2_legacy = check_ifc_geometry_candidates(
+            {"ifc_path": "m2x3.ifc", "product_ids": [outer2, inner2], "allow_ifc2x3": True,
+             "overlap_tolerance_mm": 1, "evidence": "explicit allow ifc2x3"},
+            ifc2x3_bytes,
+        )
+        self.assertTrue(report2_legacy["schema_validation_skipped"])
+        self.assertEqual(report2_legacy["candidate_pair_count"], 1)
+
+    def test_touching_contacts_and_min_clearance_screening(self):
+        model = ifcopenshell.file(schema="IFC4")
+        project = model.create_entity("IfcProject", GlobalId=ifcopenshell.guid.new(), Name="Test")
+        length = model.create_entity("IfcSIUnit", UnitType="LENGTHUNIT", Name="METRE")
+        project.UnitsInContext = model.create_entity("IfcUnitAssignment", Units=[length])
+        origin = model.create_entity("IfcCartesianPoint", Coordinates=(0.0, 0.0, 0.0))
+        zdir = model.create_entity("IfcDirection", DirectionRatios=(0.0, 0.0, 1.0))
+        xdir = model.create_entity("IfcDirection", DirectionRatios=(1.0, 0.0, 0.0))
+        world = model.create_entity("IfcAxis2Placement3D", Location=origin, Axis=zdir, RefDirection=xdir)
+        ctx = model.create_entity(
+            "IfcGeometricRepresentationContext", ContextIdentifier="Model", ContextType="Model",
+            CoordinateSpaceDimension=3, Precision=1e-5, WorldCoordinateSystem=world,
+        )
+        body = model.create_entity(
+            "IfcGeometricRepresentationSubContext", ContextIdentifier="Body", ContextType="Model",
+            ParentContext=ctx, TargetView="MODEL_VIEW",
+        )
+        project.RepresentationContexts = [ctx]
+
+        def add_box(cls_name: str, name: str, pos: tuple[float, float, float], size: tuple[float, float, float]) -> str:
+            loc = model.create_entity("IfcCartesianPoint", Coordinates=pos)
+            ax = model.create_entity("IfcAxis2Placement3D", Location=loc, Axis=zdir, RefDirection=xdir)
+            placement = model.create_entity("IfcLocalPlacement", RelativePlacement=ax)
+            profile = model.create_entity("IfcRectangleProfileDef", ProfileType="AREA", XDim=size[0], YDim=size[1])
+            solid = model.create_entity("IfcExtrudedAreaSolid", SweptArea=profile, ExtrudedDirection=zdir, Depth=size[2])
+            shape = model.create_entity(
+                "IfcShapeRepresentation", ContextOfItems=body, RepresentationIdentifier="Body",
+                RepresentationType="SweptSolid", Items=[solid],
+            )
+            rep = model.create_entity("IfcProductDefinitionShape", Representations=[shape])
+            el = model.create_entity(
+                cls_name, GlobalId=ifcopenshell.guid.new(), Name=name, ObjectPlacement=placement, Representation=rep,
+            )
+            return el.GlobalId
+
+        # Wall y=[-0.2, 0.2], z=[0, 3]; Floor touches Wall at z=0.
+        wall = add_box("IfcWall", "HostWall", (0.0, 0.0, 0.0), (10.0, 0.4, 3.0))
+        floor = add_box("IfcSlab", "HostFloor", (0.0, 0.0, -0.2), (10.0, 4.0, 0.2))
+        # Two pipes meeting face-to-face with identical coplanar cross-sections at x=0 (away from wall).
+        butt_a = add_box("IfcPipeSegment", "ButtA", (-0.5, 1.5, 1.5), (1.0, 0.2, 0.2))
+        butt_b = add_box("IfcPipeSegment", "ButtB", (0.5, 1.5, 1.5), (1.0, 0.2, 0.2))
+        # Pipes spaced along X at various distances from Wall's y=+0.2 face.
+        p_touch = add_box("IfcPipeSegment", "Touch0mm", (-3.0, 0.3, 1.0), (0.2, 0.2, 0.2))      # y=0.200 (0mm touch)
+        p_sub = add_box("IfcPipeSegment", "SubTol0.5mm", (-2.0, 0.2995, 1.0), (0.2, 0.2, 0.2))  # y=0.1995 (0.5mm overlap)
+        p_gap1 = add_box("IfcPipeSegment", "Gap1mm", (-1.0, 0.301, 1.0), (0.2, 0.2, 0.2))       # y=0.201 (1mm gap)
+        p_gap10 = add_box("IfcPipeSegment", "Gap10mm", (1.0, 0.310, 1.0), (0.2, 0.2, 0.2))      # y=0.210 (10mm gap)
+        p_hard = add_box("IfcPipeSegment", "HardClash10mm", (2.0, 0.290, 1.0), (0.2, 0.2, 0.2)) # y=0.190 (10mm overlap)
+        source = model.to_string().encode("utf-8")
+
+        cross_data = {
+            "ifc_path": "mep.ifc",
+            "set_a": {"ifc_classes": ["IfcFlowSegment"]},
+            "set_b": {"ifc_classes": ["IfcWall", "IfcSlab"]},
+            "overlap_tolerance_mm": 2,
+            "solid_intersections": True,
+            "check_touching": True,
+            "min_clearance_mm": 5.0,
+            "evidence": "cross-set MEP vs structure clearance check",
+        }
+        cross = check_ifc_geometry_candidates(cross_data, source)
+        self.assertEqual(cross["solid_intersection_count"], 1)
+        self.assertEqual({cross["solid_intersections"][0]["first"], cross["solid_intersections"][0]["second"]}, {p_hard, wall})
+        self.assertEqual(cross["solid_intersections"][0]["first_class"] != "", True)
+
+        touch_by_pair = {frozenset((h["first"], h["second"])): h for h in cross["touching_contacts"]}
+        self.assertEqual(set(touch_by_pair), {frozenset((p_touch, wall)), frozenset((p_sub, wall))})
+        self.assertEqual(touch_by_pair[frozenset((p_touch, wall))]["contact_kind"], "touching_or_near_zero")
+        self.assertEqual(touch_by_pair[frozenset((p_touch, wall))]["reported_distance_mm"], 0.0)
+        self.assertEqual(touch_by_pair[frozenset((p_sub, wall))]["contact_kind"], "sub_tolerance_overlap")
+        self.assertAlmostEqual(touch_by_pair[frozenset((p_sub, wall))]["min_axis_overlap_mm"], 0.5, places=2)
+
+        clear_by_pair = {frozenset((h["first"], h["second"])): h for h in cross["clearance_violations"]}
+        self.assertEqual(
+            set(clear_by_pair),
+            {frozenset((p_touch, wall)), frozenset((p_sub, wall)), frozenset((p_gap1, wall))},
+        )
+        self.assertNotIn(frozenset((p_gap10, wall)), clear_by_pair)
+        self.assertTrue(clear_by_pair[frozenset((p_touch, wall))]["touching_or_overlapping"])
+        self.assertEqual(clear_by_pair[frozenset((p_touch, wall))]["clearance_mm"], 0.0)
+        self.assertFalse(clear_by_pair[frozenset((p_gap1, wall))]["touching_or_overlapping"])
+        self.assertAlmostEqual(clear_by_pair[frozenset((p_gap1, wall))]["clearance_mm"], 1.0, places=2)
+
+        # Whole-model check_touching catches identical coplanar butt joints and wall-to-floor contact too.
+        whole = check_ifc_geometry_candidates(
+            {"ifc_path": "mep.ifc", "all_products": True, "overlap_tolerance_mm": 2,
+             "solid_intersections": True, "check_touching": True, "evidence": "whole model touching"},
+            source,
+        )
+        whole_pairs = {frozenset((h["first"], h["second"])) for h in whole["touching_contacts"]}
+        self.assertIn(frozenset((butt_a, butt_b)), whole_pairs)
+        self.assertIn(frozenset((wall, floor)), whole_pairs)
+        self.assertIn(frozenset((p_touch, wall)), whole_pairs)
+
+        # Clearance check without solid_intersections still reports deep overlaps at clearance_mm=0.0.
+        clear_only = check_ifc_geometry_candidates(
+            {"ifc_path": "mep.ifc", "set_a": {"product_ids": [p_hard, p_gap10]},
+             "set_b": {"product_ids": [wall]}, "overlap_tolerance_mm": 2,
+             "min_clearance_mm": 2.0, "evidence": "clearance only"},
+            source,
+        )
+        self.assertEqual(clear_only["clearance_violation_count"], 1)
+        self.assertEqual(clear_only["clearance_violations"][0]["clearance_mm"], 0.0)
+        self.assertTrue(clear_only["clearance_violations"][0]["touching_or_overlapping"])
+
+        # Validation errors.
+        with self.assertRaisesRegex(InputError, "boolean"):
+            check_ifc_geometry_candidates({**cross_data, "check_touching": "yes"}, source)
+        with self.assertRaisesRegex(InputError, "greater than zero"):
+            check_ifc_geometry_candidates({**cross_data, "min_clearance_mm": 0}, source)
+        with self.assertRaisesRegex(InputError, "greater than zero"):
+            check_ifc_geometry_candidates({**cross_data, "min_clearance_mm": -1}, source)
+
+        # Harness dispatch surfaces touching and clearance counts in its summary line.
+        class FakeSession:
+            workdir = "/work"
+
+            def __init__(self):
+                self.writes = {}
+
+            async def log(self, _message):
+                pass
+
+            async def read_file(self, path):
+                return source if path == "mep.ifc" else yaml.safe_dump(cross_data).encode()
+
+            async def write_file(self, path, value):
+                self.writes[path] = value
+                return len(value)
+
+        msg = asyncio.run(Agent(FakeSession()).run_tool(
+            "check_ifc_geometry_candidates", {"input_path": "in.yaml", "output_path": "out.json"},
+        ))
+        self.assertIn("Touching/sub-tolerance contacts (0 mm): 2.", msg)
+        self.assertIn("Clearance violations (< 5.0 mm): 3.", msg)
 
 
 if __name__ == "__main__":

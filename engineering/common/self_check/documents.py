@@ -18,8 +18,25 @@ from openpyxl import load_workbook
 MAX_TEXT = 3_000_000
 MAX_ROWS = 20_000
 MAX_UNPACKED = 200_000_000
-READABLE = {".docx", ".xlsx", ".xlsm", ".csv", ".json", ".md", ".txt", ".pdf", ".eml", ".dxf"}
+MAX_EXTENSIONLESS_BYTES = 500_000
+EXTRA_TEXT_EXTENSIONS = frozenset({
+    ".fds", ".sec", ".inp", ".dat", ".cfg", ".ini", ".conf", ".out", ".dict", ".foam",
+})
+READABLE = {
+    ".docx", ".xlsx", ".xlsm", ".csv", ".json", ".md", ".txt", ".pdf", ".eml", ".dxf",
+    ".xml", ".yaml", ".yml", ".log", ".html", ".htm", *EXTRA_TEXT_EXTENSIONS,
+}
 _WORD = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+
+
+def is_readable_path(name: str, size: int = 1) -> bool:
+    """Return True if path has a readable extension or is a bounded extensionless text candidate."""
+    path = PurePosixPath(name)
+    suffix = path.suffix.lower()
+    if suffix in READABLE:
+        return True
+    base = path.name
+    return suffix == "" and bool(base) and not base.startswith(".") and 0 < size <= MAX_EXTENSIONLESS_BYTES
 
 
 class Table(NamedTuple):
@@ -69,15 +86,33 @@ def _docx(payload: bytes) -> tuple[str, list[Table]]:
     with zipfile.ZipFile(io.BytesIO(payload)) as archive:
         if sum(item.file_size for item in archive.infolist()) > MAX_UNPACKED:
             raise ValueError("document is too large when unpacked")
+        names = set(archive.namelist())
         body = ElementTree.fromstring(archive.read("word/document.xml"))
+        extra_parts: list[tuple[str, ElementTree.Element]] = []
+        for member in sorted(n for n in names if re.fullmatch(r"word/(?:header|footer)\d*\.xml", n)):
+            extra_parts.append((PurePosixPath(member).stem, ElementTree.fromstring(archive.read(member))))
+        for member, tag in (("word/footnotes.xml", "footnote"), ("word/endnotes.xml", "endnote"), ("word/comments.xml", "comment")):
+            if member in names:
+                extra_parts.append((tag, ElementTree.fromstring(archive.read(member))))
 
     def words(node: ElementTree.Element) -> str:
-        return "".join(
-            (part.text or "") if part.tag == f"{_WORD}t" else "\t" if part.tag == f"{_WORD}tab" else ""
-            for part in node.iter()
-        )
+        parts = []
+        for part in node.iter():
+            if part.tag == f"{_WORD}t":
+                parts.append(part.text or "")
+            elif part.tag == f"{_WORD}delText" and part.text:
+                parts.append(f"[DEL:{part.text}]")
+            elif part.tag == f"{_WORD}tab":
+                parts.append("\t")
+        return "".join(parts)
 
-    text = "\n".join(words(paragraph) for paragraph in body.iter(f"{_WORD}p"))
+    lines = [words(paragraph) for paragraph in body.iter(f"{_WORD}p")]
+    for tag, root in extra_parts:
+        for paragraph in root.iter(f"{_WORD}p"):
+            txt = words(paragraph).strip()
+            if txt:
+                lines.append(f"[{tag}] {txt}")
+    text = "\n".join(lines)
     tables = []
     for number, node in enumerate(body.iter(f"{_WORD}tbl"), 1):
         rows: list[list[Any]] = [
@@ -85,6 +120,71 @@ def _docx(payload: bytes) -> tuple[str, list[Table]]:
         ]
         tables.append(_table(f"table {number}", rows))
     return text, [table for table in tables if table]
+
+
+def hidden_trap_summary(name: str, payload: bytes) -> str:
+    """Return a concise description of DOCX comments/deletions, hidden Excel sheets/comments, or PDF annotations."""
+    suffix = PurePosixPath(name).suffix.lower()
+    notes: list[str] = []
+    try:
+        if suffix == ".docx":
+            with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+                if sum(item.file_size for item in archive.infolist()) > MAX_UNPACKED:
+                    return ""
+                names = set(archive.namelist())
+                if "word/comments.xml" in names:
+                    root = ElementTree.fromstring(archive.read("word/comments.xml"))
+                    count = sum(1 for c in root.findall(f".//{_WORD}comment") if "".join(c.itertext()).strip())
+                    if count:
+                        notes.append(f"{count} DOCX comment(s)")
+                if "word/document.xml" in names:
+                    doc_xml = archive.read("word/document.xml")
+                    if b"delText" in doc_xml:
+                        root = ElementTree.fromstring(doc_xml)
+                        dels = sum(1 for d in root.iter(f"{_WORD}delText") if (d.text or "").strip())
+                        if dels:
+                            notes.append(f"{dels} tracked deletion(s)")
+        elif suffix in (".xlsx", ".xlsm"):
+            with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+                if sum(item.file_size for item in archive.infolist()) > MAX_UNPACKED:
+                    return ""
+                comment_files = [
+                    n for n in archive.namelist()
+                    if re.fullmatch(r"xl/(?:comments\d*|comments/comment\d*|threadedComments/threadedComment\d*)\.xml", n)
+                ]
+            wb = load_workbook(io.BytesIO(payload), read_only=True, data_only=True)
+            try:
+                hidden = [s.title for s in wb.worksheets if getattr(s, "sheet_state", "visible") != "visible"]
+            finally:
+                wb.close()
+            if hidden:
+                shown = ", ".join(hidden[:4]) + ("..." if len(hidden) > 4 else "")
+                notes.append(f"{len(hidden)} hidden sheet(s): {shown}")
+            if comment_files:
+                notes.append(f"cell comments ({len(comment_files)} sheet(s))")
+        elif suffix == ".pdf" and (b"/Annots" in payload or b"/AcroForm" in payload):
+            from pypdf import PdfReader
+
+            reader = PdfReader(io.BytesIO(payload))
+            if not reader.is_encrypted:
+                annots_count = 0
+                for page in reader.pages[:150]:
+                    annots = page.get("/Annots") or []
+                    annot_list = annots.get_object() if hasattr(annots, "get_object") else annots
+                    for raw in annot_list or []:
+                        obj = raw.get_object() if hasattr(raw, "get_object") else raw
+                        if isinstance(obj, dict) and (
+                            str(obj.get("/Contents", "") or "").strip() or str(obj.get("/Subj", "") or "").strip()
+                        ):
+                            annots_count += 1
+                if annots_count:
+                    notes.append(f"{annots_count} PDF markup annotation(s)")
+                fields = reader.get_fields() or {}
+                if fields:
+                    notes.append(f"{len(fields)} PDF AcroForm field(s)")
+    except Exception:  # pylint: disable=broad-exception-caught
+        return ""
+    return ", ".join(notes)
 
 
 def _workbook(payload: bytes) -> tuple[str, list[Table]]:
@@ -122,6 +222,45 @@ def _json_tables(value: Any, place: str = "") -> list[Table]:
     return []
 
 
+def _pdf_annots_and_fields(payload: bytes) -> list[str]:
+    """Extract PDF markup annotations (/Annots) and AcroForm widget values (/V) when present."""
+    if b"/Annots" not in payload and b"/AcroForm" not in payload:
+        return []
+    extras: list[str] = []
+    try:
+        from pypdf import PdfReader
+
+        reader = PdfReader(io.BytesIO(payload))
+        if reader.is_encrypted:
+            return []
+        for page in reader.pages[:250]:
+            try:
+                annots = page.get("/Annots") or []
+                annot_list = annots.get_object() if hasattr(annots, "get_object") else annots
+                for raw in annot_list or []:
+                    obj = raw.get_object() if hasattr(raw, "get_object") else raw
+                    if not isinstance(obj, dict):
+                        continue
+                    subj = str(obj.get("/Subj", "") or "").strip()
+                    contents = str(obj.get("/Contents", "") or "").strip()
+                    if subj or contents:
+                        body = f"{subj}: {contents}" if (subj and contents and subj != contents) else (contents or subj)
+                        extras.append(f"[annot] {body}")
+            except Exception:  # pylint: disable=broad-exception-caught
+                continue
+        try:
+            fields = reader.get_fields() or {}
+            for fname, field in fields.items():
+                val = field.get("/V") if isinstance(field, dict) else None
+                if val is not None and str(val).strip():
+                    extras.append(f"[field {fname}] {str(val).strip()}")
+        except Exception:  # pylint: disable=broad-exception-caught
+            pass
+    except Exception:  # pylint: disable=broad-exception-caught
+        return []
+    return extras
+
+
 def read_document(name: str, payload: bytes) -> Document:
     """Read a file by its extension; unsupported or damaged files raise an exception."""
     suffix = PurePosixPath(name).suffix.lower()
@@ -141,6 +280,7 @@ def read_document(name: str, payload: bytes) -> Document:
                 pages.append(page.get_textpage().get_text_bounded())
                 if sum(map(len, pages)) > MAX_TEXT:
                     break
+        pages.extend(_pdf_annots_and_fields(payload))
         text = "\n".join(pages)
     elif suffix == ".eml":
         message = BytesParser(policy=policy.default).parsebytes(payload)
@@ -151,9 +291,20 @@ def read_document(name: str, payload: bytes) -> Document:
         # Group code 1 holds the text of TEXT, MTEXT and attributes.
         raw = payload.decode("utf-8", "replace").splitlines()
         text = "\n".join(value for code, value in zip(raw[::2], raw[1::2]) if code.strip() == "1")
-    elif suffix in READABLE:
+    elif suffix in READABLE or suffix == "":
+        if suffix == "":
+            if not payload or len(payload) > MAX_EXTENSIONLESS_BYTES or b"\0" in payload[:4096]:
+                raise ValueError("unsupported binary or empty extensionless file")
+            try:
+                payload[:4096].decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ValueError("non-UTF-8 extensionless file") from exc
+        elif suffix in EXTRA_TEXT_EXTENSIONS and b"\0" in payload[:4096]:
+            raise ValueError(f"binary {suffix} file")
         text = payload.decode("utf-8-sig", "replace")
-        if suffix == ".csv":
+        if suffix in (".html", ".htm"):
+            text = re.sub(r"<[^>]+>", " ", text)
+        elif suffix == ".csv":
             rows: list[list[Any]] = [list(row) for _, row in zip(range(MAX_ROWS), csv.reader(io.StringIO(text)))]
             table = _table("rows", rows)
             tables = [table] if table else []

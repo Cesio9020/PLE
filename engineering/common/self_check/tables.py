@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from itertools import combinations, product
+import math
 from pathlib import PurePosixPath
 import re
 from typing import Any, Iterable, NamedTuple
 
 from engineering.common.self_check.documents import LIST_HEADER, Document, Table
-from engineering.common.self_check.quantities import UNITS, heading, item_key, measure, same_quantity
+from engineering.common.self_check.quantities import UNITS, decimals, heading, item_key, measure, same_quantity
 
 SHOWN = 8
 MAX_ROWS = 5000
@@ -461,3 +462,578 @@ def item_marks(text: str) -> tuple[set[str], set[str]]:
     words = set(re.findall(r"[a-z]{3,}", text.lower()))
     found = re.findall(r"(?<![\w.-])[A-Z]{1,5}(?:-[A-Z]{0,3}\d{1,4}[A-Z]?|\d{1,4}[A-Z]?)(?:-\d{1,3})?(?![\w-])", text)
     return set(found) if len(found) < 200_000 else set(), words | {word.removesuffix("s") for word in words}
+
+
+_SUMMARY_KEY_RE = re.compile(r"^(?:(?:sub|grand)?totals?|sum|overall)$")
+_PLACEHOLDER_CELL_RE = re.compile(r"^\s*(?:tbd|to\s+be\s+determined|todo|to\s+do|fixme|placeholder|\?\?\?+)\s*$", re.I)
+_GRID_COORD_RE = re.compile(r"^[A-Z]{1,2}[-/]?0?\d{1,2}$", re.I)
+_PROSE_NUM_RE = re.compile(r"(?<![\w.,/:#-])[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![\w:]|[.,/-]\d)")
+
+COUNT_WORDS = frozenset({"count", "counts", "quantity", "quantities", "number", "total", "sum"})
+EXTENSIVE_WORDS = COUNT_WORDS | frozenset({
+    "cost", "costs", "amount", "amounts", "extended", "ext", "area", "volume", "length", "weight", "mass", "load", "demand",
+    "flow", "hours",
+})
+INTENSIVE_WORDS = frozenset({
+    "rate", "unit", "pack", "list", "catalog", "catalogue", "base", "price", "factor", "ratio", "percent", "pct",
+    "efficiency", "voltage", "current", "temperature", "pressure", "elevation", "height", "depth", "thickness", "diameter",
+    "width", "size", "speed", "velocity", "density", "modulus", "stress", "grade", "slope", "angle", "index", "year",
+    "page", "sheet", "row", "line", "step", "stage", "phase", "minimum", "maximum", "peak", "average", "lowest", "highest",
+})
+LOCATOR_WORDS = frozenset({
+    "sheet", "sheets", "drawing", "drawings", "page", "plan", "bay", "bays", "grid", "room", "rooms", "zone", "zones",
+    "area", "location", "level", "floor", "storey", "story", "sector", "building", "condition",
+})
+COMP_WORDS = frozenset({"sku", "part", "parts", "catalog", "catalogue", "material", "component", "model", "stock"})
+CASE_WORDS = frozenset({"case", "combo", "combination", "scenario", "alternative", "option", "trial", "iteration", "run"})
+
+
+def _is_summary_row(grid: Grid, row: int) -> bool:
+    """Return whether `row` is a trailing Total / Subtotal / Sum summary row."""
+    return any(
+        not col.numeric and bool(_SUMMARY_KEY_RE.match(col.keys[row]))
+        for col in grid.columns[:3]
+    )
+
+
+def _key_heading_affinity(first: Column, second: Column) -> bool:
+    return (
+        bool(first.words and first.words == second.words)
+        or bool(first.words & second.words)
+        or (bool(first.words) and bool(second.words) and first.words <= GENERIC and second.words <= GENERIC)
+    )
+
+
+def _is_extensive_column(col: Column) -> bool:
+    if not col.numeric or col.free or not (col.words & EXTENSIVE_WORDS):
+        return False
+    if col.words & (INTENSIVE_WORDS - {"price", "line"}):
+        return False
+    if "price" in col.words and not (col.words & {"extended", "ext", "total", "line"}):
+        return False
+    if "line" in col.words and not (col.words & {"total", "cost", "amount", "extended", "ext"}):
+        return False
+    return True
+
+
+def _is_count_column(col: Column) -> bool:
+    return (
+        col.numeric and not col.free and bool(col.words & COUNT_WORDS)
+        and not bool(col.words & INTENSIVE_WORDS)
+        and not bool(col.words & {"cost", "costs", "amount", "amounts", "price", "usd"})
+    )
+
+
+def rollup_and_census_conflicts(documents: list[Document]) -> list[str]:
+    """Check summary-vs-detail group-by rollups and multi-column active censuses across deliverable tables."""
+    own = [grid for grid in grids(documents, 80) if [c.name for c in grid.columns] != LIST_HEADER]
+    issues: list[str] = []
+    seen_rollup: set[tuple[str, str, str, str]] = set()
+
+    # 1) 1-key summary table vs repeating detail table group-by sum check
+    for summary in own:
+        for detail in own:
+            if summary is detail or summary.name == detail.name or _one_word_apart(summary.name, detail.name):
+                continue
+            if [c.name for c in summary.columns] == [c.name for c in detail.columns]:
+                continue
+            if any(bool(c.words & CASE_WORDS) for c in detail.columns):
+                continue
+            for s_key in summary.columns:
+                if s_key.numeric or s_key.free or not _names(s_key.distinct):
+                    continue
+                s_rows: dict[str, int] = {}
+                s_unique = True
+                for r in range(summary.rows):
+                    if _is_summary_row(summary, r) or not s_key.keys[r]:
+                        continue
+                    if s_key.keys[r] in s_rows:
+                        s_unique = False
+                        break
+                    s_rows[s_key.keys[r]] = r
+                if not s_unique or len(s_rows) < 3:
+                    continue
+                for d_key in detail.columns:
+                    if d_key.numeric or d_key.free or not _names(d_key.distinct) or not _key_heading_affinity(s_key, d_key):
+                        continue
+                    d_groups: dict[str, list[int]] = defaultdict(list)
+                    d_active = 0
+                    for r in range(detail.rows):
+                        if _is_summary_row(detail, r) or not d_key.keys[r]:
+                            continue
+                        d_groups[d_key.keys[r]].append(r)
+                        d_active += 1
+                    if d_active <= len(d_groups) or len(d_groups) < 3:
+                        continue
+                    shared = set(s_rows) & set(d_groups)
+                    if len(shared) < 3 or len(shared) < 0.5 * min(len(s_rows), len(d_groups)):
+                        continue
+                    detail_has_comp = any(
+                        not c.numeric and c is not d_key and bool(c.words & COMP_WORDS) for c in detail.columns
+                    )
+                    detail_is_spatial = (
+                        any(c is not d_key and bool(c.words & LOCATOR_WORDS) for c in detail.columns)
+                        and not detail_has_comp
+                    )
+                    for s_num in summary.columns:
+                        if not _is_extensive_column(s_num):
+                            continue
+                        for d_num in detail.columns:
+                            if not _is_extensive_column(d_num):
+                                continue
+                            if (summary.name, detail.name, s_num.name, d_num.name) in seen_rollup:
+                                continue
+                            if s_num.unit and d_num.unit and UNITS[s_num.unit][0] != UNITS[d_num.unit][0]:
+                                continue
+                            core_s = s_num.words - {"total", "sum", "overall", "net"}
+                            core_d = d_num.words - {"total", "sum", "overall", "net"}
+                            both_counts = _is_count_column(s_num) and _is_count_column(d_num)
+                            if not ((core_s and core_s == core_d) or both_counts):
+                                continue
+                            if detail_has_comp and both_counts:
+                                continue
+                            scale = UNITS[d_num.unit][1] / UNITS[s_num.unit][1] if s_num.unit and d_num.unit else 1.0
+                            compared = 0
+                            matched = 0
+                            max_matched = 0
+                            diffs: list[str] = []
+                            for key in sorted(shared):
+                                s_cell = s_num.cells[s_rows[key]]
+                                s_meas = measure(s_cell)
+                                d_vals = [m[0] for r in d_groups[key] if (m := measure(d_num.cells[r])) is not None]
+                                if s_meas is None or not d_vals:
+                                    continue
+                                compared += 1
+                                d_total = sum(d_vals) * scale
+                                d_max = max(d_vals) * scale
+                                tol = max(
+                                    0.501 * 10 ** -decimals(s_cell),
+                                    0.005 * max(abs(s_meas[0]), abs(d_total)),
+                                    1e-6,
+                                )
+                                if abs(s_meas[0] - d_max) <= tol and len(d_vals) > 1:
+                                    max_matched += 1
+                                if abs(s_meas[0] - d_total) <= tol:
+                                    matched += 1
+                                else:
+                                    label = str(s_key.cells[s_rows[key]]).strip()
+                                    diffs.append(f"{label} ({s_cell} vs sum {d_total:g})")
+                            if compared < 3:
+                                continue
+                            confirmed = (matched >= 2 and matched / compared >= 0.34) or (
+                                detail_is_spatial and both_counts and matched >= 1
+                                and len(shared) >= 0.65 * min(len(s_rows), len(d_groups))
+                            )
+                            if not confirmed or (max_matched > matched and matched < 0.5 * compared):
+                                continue
+                            s_pos = {
+                                k for k, r in s_rows.items()
+                                if (m := measure(s_num.cells[r])) is not None and m[0] > 0
+                            }
+                            d_pos = {
+                                k for k, rs in d_groups.items()
+                                if sum(m[0] for r in rs if (m := measure(d_num.cells[r])) is not None) > 0
+                            }
+                            if len(shared) >= 0.6 * max(len(s_pos), len(d_pos), 1):
+                                for k in sorted(s_pos - set(d_groups)):
+                                    label = str(s_key.cells[s_rows[k]]).strip()
+                                    diffs.append(f"{label} ({s_num.cells[s_rows[k]]} in {summary.name}, absent in {detail.name})")
+                                for k in sorted(d_pos - set(s_rows)):
+                                    label = str(d_key.cells[d_groups[k][0]]).strip()
+                                    d_tot = sum(m[0] for r in d_groups[k] if (m := measure(d_num.cells[r])) is not None) * scale
+                                    diffs.append(f"{label} (sum {d_tot:g} in {detail.name}, absent in {summary.name})")
+                            if diffs:
+                                seen_rollup.add((summary.name, detail.name, s_num.name, d_num.name))
+                                titles = s_num.name if s_num.name == d_num.name else f"{s_num.name} / {d_num.name}"
+                                issues.append(
+                                    f"{summary.name} and {detail.name} group-by rollup disagree on {titles}: "
+                                    + "; ".join(diffs[:SHOWN])
+                                    + (f"; and {len(diffs) - SHOWN} more" if len(diffs) > SHOWN else "")
+                                )
+                                if len(issues) >= 10:
+                                    return issues
+
+    # 2) 2-column composite census & BOM assembly count divisibility check
+    for first, second in combinations(own, 2):
+        if first.name == second.name or _one_word_apart(first.name, second.name):
+            continue
+        if any(bool(c.words & CASE_WORDS) for g in (first, second) for c in g.columns):
+            continue
+        paired = [
+            (a, b) for a, b in _naming_columns(first, second)
+            if not a.numeric and _key_heading_affinity(a, b)
+            and not (a.words & {"sheet", "sheets", "page", "bay", "bays"} and b.words & {"sheet", "sheets", "page", "bay", "bays"})
+        ]
+        if len(paired) < 2:
+            continue
+        (a1, b1), (a2, b2) = paired[:2]
+        q1 = next((c for c in first.columns if _is_count_column(c)), None)
+        q2 = next((c for c in second.columns if _is_count_column(c)), None)
+
+        def collect_pairs(
+            grid: Grid, c1: Column, c2: Column, q_col: Column | None,
+        ) -> tuple[set[tuple[str, str]], dict[tuple[str, str], list[float]], dict[tuple[str, str], str], bool]:
+            active: set[tuple[str, str]] = set()
+            vals: dict[tuple[str, str], list[float]] = defaultdict(list)
+            disp: dict[tuple[str, str], str] = {}
+            rows_seen = 0
+            for r in range(grid.rows):
+                if _is_summary_row(grid, r) or not c1.keys[r] or not c2.keys[r]:
+                    continue
+                pair = (c1.keys[r], c2.keys[r])
+                if q_col is not None:
+                    m = measure(q_col.cells[r])
+                    if m is None or m[0] <= 0:
+                        continue
+                    vals[pair].append(m[0])
+                active.add(pair)
+                disp.setdefault(pair, f"{str(c1.cells[r]).strip()} / {str(c2.cells[r]).strip()}")
+                rows_seen += 1
+            return active, vals, disp, rows_seen > len(active)
+
+        pairs_1, vals_1, disp_1, rep_1 = collect_pairs(first, a1, a2, q1)
+        pairs_2, vals_2, disp_2, rep_2 = collect_pairs(second, b1, b2, q2)
+        if len(pairs_1) < 3 or len(pairs_2) < 3:
+            continue
+        smaller, larger = min(len(pairs_1), len(pairs_2)), max(len(pairs_1), len(pairs_2))
+        shared = pairs_1 & pairs_2
+        if smaller < 0.6 * larger or len(shared) < max(3, int(0.6 * smaller)):
+            continue
+
+        if pairs_1 != pairs_2 and (len(pairs_1 - pairs_2) + len(pairs_2 - pairs_1)) <= 0.45 * larger:
+            only_1 = [disp_1[p] for p in sorted(pairs_1 - pairs_2)]
+            only_2 = [disp_2[p] for p in sorted(pairs_2 - pairs_1)]
+            parts = []
+            if only_1:
+                parts.append(f"only in {first.name}: {', '.join(only_1[:6])}")
+            if only_2:
+                parts.append(f"only in {second.name}: {', '.join(only_2[:6])}")
+            issues.append(
+                f"{first.name} and {second.name} disagree on active {a1.name}/{a2.name} combinations "
+                f"({len(pairs_1)} vs {len(pairs_2)} pairs; {'; '.join(parts)})"
+            )
+
+        if q1 is None or q2 is None or not (rep_1 or rep_2):
+            continue
+        comp_1 = any(not c.numeric and id(c) not in {id(a1), id(a2)} and bool(c.words & COMP_WORDS) for c in first.columns)
+        comp_2 = any(not c.numeric and id(c) not in {id(b1), id(b2)} and bool(c.words & COMP_WORDS) for c in second.columns)
+
+        if not comp_1 and not comp_2:
+            matched = 0
+            diffs = []
+            for p in sorted(shared):
+                s1, s2 = sum(vals_1[p]), sum(vals_2[p])
+                if abs(s1 - s2) <= max(1e-6, 0.005 * max(abs(s1), abs(s2))):
+                    matched += 1
+                else:
+                    diffs.append(f"{disp_1[p]} ({s1:g} vs {s2:g})")
+            if matched >= 2 and matched / len(shared) >= 0.34 and diffs:
+                issues.append(
+                    f"{first.name} and {second.name} disagree on {a1.name}/{a2.name} summed counts: "
+                    + "; ".join(diffs[:SHOWN])
+                )
+        elif comp_1 != comp_2:
+            loc_grid, loc_vals, loc_disp = (second, vals_2, disp_2) if comp_1 else (first, vals_1, disp_1)
+            bom_grid, bom_vals = (first, vals_1) if comp_1 else (second, vals_2)
+            int_pairs: list[tuple[tuple[str, str], int, list[int], int]] = []
+            for p in sorted(shared):
+                n_loc = sum(loc_vals[p])
+                q_bom = bom_vals[p]
+                if not q_bom or abs(n_loc - round(n_loc)) > 1e-6 or round(n_loc) <= 0:
+                    continue
+                if any(abs(v - round(v)) > 1e-6 or round(v) <= 0 for v in q_bom):
+                    continue
+                n_int = int(round(n_loc))
+                q_ints = [int(round(v)) for v in q_bom]
+                int_pairs.append((p, n_int, q_ints, math.gcd(*q_ints)))
+            divisible = [item for item in int_pairs if item[3] % item[1] == 0]
+            if len(int_pairs) >= 3 and len(divisible) >= max(2, int(0.5 * len(int_pairs))):
+                bad: list[str] = []
+                by_mark: dict[str, list[tuple[tuple[str, str], int, list[int], int]]] = defaultdict(list)
+                for p, n_int, q_ints, g_val in int_pairs:
+                    if g_val % n_int != 0:
+                        bad.append(f"{loc_disp[p]} ({loc_grid.name} count {n_int} vs {bom_grid.name} quantities {q_ints})")
+                    else:
+                        by_mark[p[0]].append((p, n_int, q_ints, g_val // n_int))
+                for mark_items in by_mark.values():
+                    if len(mark_items) >= 2 and any(mult == 1 for *_, mult in mark_items):
+                        for p, n_int, q_ints, mult in mark_items:
+                            if mult > 1:
+                                bad.append(
+                                    f"{loc_disp[p]} ({loc_grid.name} count {n_int} vs {bom_grid.name} quantities {q_ints})"
+                                )
+                if bad:
+                    issues.append(
+                        f"{bom_grid.name} and {loc_grid.name} carry incompatible {a1.name}/{a2.name} counts: "
+                        + "; ".join(bad[:SHOWN])
+                        + (f"; and {len(bad) - SHOWN} more" if len(bad) > SHOWN else "")
+                    )
+        if len(issues) >= 10:
+            break
+    return issues[:10]
+
+
+def uniform_locator_columns(documents: list[Document]) -> list[str]:
+    """Flag placeholder tokens and uniform grid-bay locator columns across itemized tables."""
+    issues: list[str] = []
+    grid_exclude = frozenset({
+        "spacing", "size", "module", "width", "length", "height", "system", "utility", "power", "voltage", "frequency",
+        "code", "type", "mode", "status", "tie", "loss", "resistance", "current", "fault",
+    })
+    for grid in grids(documents, 80):
+        if [c.name for c in grid.columns] == LIST_HEADER:
+            continue
+        for col in grid.columns:
+            bad_rows = [
+                r + 1 for r, cell in enumerate(col.cells)
+                if cell not in (None, "") and _PLACEHOLDER_CELL_RE.match(str(cell))
+            ]
+            if bad_rows:
+                sample = str(col.cells[bad_rows[0] - 1]).strip()
+                issues.append(
+                    f"{grid.name}, column {col.name}: {len(bad_rows)} placeholder cell(s) ({sample!r} at data row "
+                    f"{', '.join(map(str, bad_rows[:5]))})"
+                )
+        if grid.rows < 8:
+            continue
+        has_variety = any(len(c.distinct) >= 3 for c in grid.columns if not c.numeric)
+        has_drawing_context = any(
+            bool(c.words & {"sheet", "sheets", "drawing", "drawings", "plan", "page", "count", "counts", "quantity", "condition"})
+            for c in grid.columns
+        )
+        for col in grid.columns:
+            if col.numeric or col.free or col.words & grid_exclude:
+                continue
+            is_bay_or_grid = (
+                bool(col.words & {"bay", "bays"})
+                or ("grid" in col.words and col.words <= {"grid", "cell", "reference", "location", "column", "line", "mark"})
+            )
+            if not is_bay_or_grid:
+                continue
+            active_keys = [col.keys[r] for r in range(grid.rows) if not _is_summary_row(grid, r) and col.keys[r]]
+            if len(active_keys) >= 8 and len(set(active_keys)) == 1 and has_variety:
+                raw_val = next(str(col.cells[r]).strip() for r in range(grid.rows) if col.keys[r])
+                if has_drawing_context or len(active_keys) >= 15 or bool(_GRID_COORD_RE.match(raw_val)):
+                    issues.append(
+                        f"{grid.name}, column {col.name}: all {len(active_keys)} rows have the identical value {raw_val!r}. "
+                        "Verify each item's actual gridline/bay coordinates on the drawings rather than using a uniform default"
+                    )
+    return issues[:8]
+
+
+def grouped_assembly_anomalies(documents: list[Document]) -> list[str]:
+    """Detect missing or mismatched box/ring hardware across grouped BOM assembly tables."""
+    own = [grid for grid in grids(documents, 80) if [c.name for c in grid.columns] != LIST_HEADER]
+    issues: list[str] = []
+    box_words = frozenset({"box", "backbox", "jbox"})
+    box_exclude = frozenset({"tap", "tapoff", "breaker", "disconnect", "panel", "gearbox", "glove"})
+    ring_words = frozenset({"ring", "mudring"})
+    ring_exclude = frozenset({"oring", "gasket", "seal", "bearing", "piston"})
+    mount_context = frozenset({
+        "ring", "mudring", "plate", "cover", "faceplate", "hood", "receptacle", "duplex", "outlet", "gfci", "switch",
+        "detector", "device", "gang", "masonry", "stud", "conduit",
+    })
+
+    for bom in own:
+        q_col = next((c for c in bom.columns if _is_count_column(c)), None)
+        if q_col is None or bom.rows < 6:
+            continue
+        key_cands = [
+            c for c in bom.columns
+            if not c.numeric and not c.free and not (c.words & COMP_WORDS)
+            and not (c.words & {"unit", "units", "uom", "category", "role"})
+            and 2 <= len(c.distinct) < 0.85 * bom.rows
+        ]
+        if not key_cands:
+            continue
+        key_cols = key_cands[:2] if len(key_cands) >= 2 else key_cands[:1]
+        key_ids = {id(c) for c in key_cols}
+        comp_cols = [c for c in bom.columns if not c.numeric and id(c) not in key_ids]
+        if not comp_cols:
+            continue
+
+        group_box: dict[tuple[str, ...], int] = defaultdict(int)
+        group_ring: dict[tuple[str, ...], int] = defaultdict(int)
+        group_rows: dict[tuple[str, ...], int] = defaultdict(int)
+        group_disp: dict[tuple[str, ...], str] = {}
+        mark_disp: dict[str, str] = {}
+        total_box_rows = 0
+        has_context = False
+
+        for r in range(bom.rows):
+            if _is_summary_row(bom, r):
+                continue
+            gkey = tuple(c.keys[r] for c in key_cols)
+            if not all(gkey):
+                continue
+            m = measure(q_col.cells[r])
+            if m is None or m[0] <= 0 or abs(m[0] - round(m[0])) > 1e-6:
+                continue
+            qty = int(round(m[0]))
+            group_rows[gkey] += 1
+            group_disp.setdefault(gkey, " / ".join(str(c.cells[r]).strip() for c in key_cols))
+            mark_disp.setdefault(gkey[0], str(key_cols[0].cells[r]).strip())
+            row_text = " ".join(str(c.cells[r]) for c in comp_cols if c.cells[r] not in (None, ""))
+            tokens = set(re.findall(r"[a-z0-9]+", row_text.lower()))
+            if tokens & mount_context:
+                has_context = True
+            if (tokens & box_words) and not (tokens & box_exclude):
+                group_box[gkey] += qty
+                total_box_rows += 1
+            elif (tokens & ring_words) and not (tokens & ring_exclude):
+                group_ring[gkey] += qty
+
+        if len(group_rows) < 3 or sum(group_rows.values()) < 1.5 * len(group_rows):
+            continue
+        if total_box_rows < 2 or not has_context:
+            continue
+
+        # Optional pairing with a 2-key location/instance table for box-per-location check
+        loc_counts: dict[tuple[str, ...], int] = {}
+        loc_name = ""
+        if len(key_cols) == 2:
+            for other in own:
+                if other is bom or any(not c.numeric and bool(c.words & COMP_WORDS) for c in other.columns):
+                    continue
+                oq = next((c for c in other.columns if _is_count_column(c)), None)
+                if oq is None:
+                    continue
+                paired = {id(a): b for a, b in _naming_columns(bom, other)}
+                if id(key_cols[0]) in paired and id(key_cols[1]) in paired:
+                    oc1, oc2 = paired[id(key_cols[0])], paired[id(key_cols[1])]
+                    temp: dict[tuple[str, ...], float] = defaultdict(float)
+                    for r in range(other.rows):
+                        if _is_summary_row(other, r) or not oc1.keys[r] or not oc2.keys[r]:
+                            continue
+                        om = measure(oq.cells[r])
+                        if om is not None and om[0] > 0:
+                            temp[(oc1.keys[r], oc2.keys[r])] += om[0]
+                    if len(temp.keys() & group_rows.keys()) >= 3:
+                        loc_counts = {
+                            k: int(round(v)) for k, v in temp.items() if abs(v - round(v)) <= 1e-6 and round(v) > 0
+                        }
+                        loc_name = other.name
+                        break
+
+        box_loc_pairs = [g for g in group_rows if group_box[g] > 0 and g in loc_counts]
+        one_box_baseline = (
+            len(box_loc_pairs) >= 2
+            and sum(group_box[g] == loc_counts[g] for g in box_loc_pairs) >= 0.5 * len(box_loc_pairs)
+        )
+
+        anomalies: list[str] = []
+        for g in sorted(group_rows):
+            b_qty, r_qty = group_box[g], group_ring[g]
+            if r_qty > 0 and b_qty == 0:
+                anomalies.append(f"{group_disp[g]} has mounting ring (qty {r_qty}) with no box")
+            elif b_qty > 0 and r_qty > 0 and b_qty != r_qty:
+                anomalies.append(f"{group_disp[g]} pairs box qty {b_qty} with ring qty {r_qty}")
+            if one_box_baseline and b_qty > 0 and g in loc_counts and b_qty > loc_counts[g] and b_qty % loc_counts[g] == 0:
+                ratio = b_qty // loc_counts[g]
+                anomalies.append(
+                    f"{group_disp[g]} allocates {ratio} boxes per location ({b_qty} boxes for {loc_counts[g]} in {loc_name})"
+                )
+
+        if len(key_cols) == 2:
+            by_mark: dict[str, list[tuple[str, ...]]] = defaultdict(list)
+            for g in sorted(group_rows):
+                by_mark[g[0]].append(g)
+            for mkey, groups in by_mark.items():
+                with_box = [group_disp[g].split(" / ", 1)[-1] for g in groups if group_box[g] > 0]
+                no_box = [group_disp[g].split(" / ", 1)[-1] for g in groups if group_box[g] == 0]
+                if with_box and no_box:
+                    anomalies.append(
+                        f"{mark_disp[mkey]} includes a box in {', '.join(with_box[:3])} "
+                        f"but omits any box in {', '.join(no_box[:3])}"
+                    )
+
+        if anomalies:
+            issues.append(
+                f"{bom.name} assembly hardware anomalies: " + "; ".join(anomalies[:SHOWN])
+                + (f"; and {len(anomalies) - SHOWN} more" if len(anomalies) > SHOWN else "")
+            )
+    return issues[:6]
+
+
+def missing_prose_totals(documents: list[Document], prose: set[str]) -> list[str]:
+    """Check whether companion summary/basis narratives state the grand totals of priced BOM/cost tables."""
+    prose_docs = [doc for doc in documents if doc.name in prose]
+    if not prose_docs:
+        return []
+    prose_nums: list[float] = []
+    for doc in prose_docs:
+        for match in _PROSE_NUM_RE.finditer(doc.text):
+            try:
+                prose_nums.append(abs(float(match.group().replace(",", ""))))
+            except ValueError:
+                continue
+
+    time_words = frozenset({"year", "years", "month", "months", "hour", "hours", "bin", "day", "step", "time", "period", "age"})
+    item_words = COMP_WORDS | frozenset({
+        "mark", "item", "device", "equipment", "quantity", "count", "takeoff", "bom", "purchase", "description",
+    })
+    cost_exclude = frozenset({
+        "unit", "pack", "list", "catalog", "catalogue", "base", "rate", "per", "factor", "index", "ratio", "percent",
+        "pct", "annual", "yearly", "monthly", "hourly", "npv", "pv", "lcc", "present", "discount", "life",
+    })
+
+    issues: list[str] = []
+    for grid in grids(documents, 80):
+        if any(grid.name.startswith(doc.name) for doc in prose_docs):
+            continue
+        if [c.name for c in grid.columns] == LIST_HEADER or grid.rows < 3:
+            continue
+        if grid.columns[0].numeric or bool(grid.columns[0].words & time_words):
+            continue
+        if not any(bool(c.words & item_words) for c in grid.columns):
+            continue
+
+        q_col = next((c for c in grid.columns if _is_count_column(c)), None)
+        cand_cols: list[Column] = []
+        for col in grid.columns:
+            if not col.numeric or col.free or (col.words & cost_exclude):
+                continue
+            is_ext_cost = (
+                bool(col.words & {"cost", "costs", "amount", "amounts"})
+                or ("price" in col.words and bool(col.words & {"extended", "ext", "total", "line"}))
+                or (col.words in ({"extended"}, {"line", "total"}, {"ext", "total"}) and any(
+                    c is not col and bool(c.words & {"price", "cost", "rate"}) for c in grid.columns
+                ))
+            )
+            if is_ext_cost:
+                cand_cols.append(col)
+
+        for col in cand_cols:
+            # Skip `col` if a sibling column equals `qty * col` (meaning `col` is the unit rate).
+            if q_col is not None and any(
+                other is not col
+                and sum(
+                    1 for r in range(grid.rows)
+                    if not _is_summary_row(grid, r)
+                    and (qm := measure(q_col.cells[r])) is not None
+                    and (cm := measure(col.cells[r])) is not None
+                    and (om := measure(other.cells[r])) is not None
+                    and om[0] > 0
+                    and abs(qm[0] * cm[0] - om[0]) <= max(0.05, 0.01 * abs(om[0]))
+                ) >= max(2, int(0.5 * grid.rows))
+                for other in cand_cols
+            ):
+                continue
+
+            vals = [
+                m[0] for r in range(grid.rows)
+                if not _is_summary_row(grid, r) and (m := measure(col.cells[r])) is not None
+            ]
+            if len(vals) < 3 or any(v < 0 for v in vals):
+                continue
+            grand_total = sum(vals)
+            if grand_total <= 0:
+                continue
+            tol = max(0.05, 0.001 * grand_total)
+            if not any(abs(num - grand_total) <= tol for num in prose_nums):
+                shown_prose = ", ".join(doc.name for doc in prose_docs[:3])
+                issues.append(
+                    f"{grid.name} column {col.name} sums to {grand_total:,.2f}, which is not stated in {shown_prose}. "
+                    "Ensure companion basis/summary narratives report and match the final table totals"
+                )
+    return issues[:6]

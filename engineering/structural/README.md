@@ -68,40 +68,6 @@ combinations:
     deflection_limit_mm: 20.0
 ```
 
-## Connection evidence inventory
-
-`assess_connection_readiness` records descriptions and source references for
-common and support-specific connection information. Invoke with `input_path`
-and `output_path`. For example, the following is synthetic:
-
-```yaml
-connection_id: example-support
-support_type: steel
-items:
-  support_identification:
-    details: Steel support at the illustrated location
-    evidence: Synthetic drawing reference
-  design_criteria:
-    details: Criteria and editions specified by the project
-    evidence: Synthetic specification reference
-```
-
-Set `support_type` to `steel`, `concrete`, or `unknown`; it is not inferred
-from documents. A missing or unknown type reports both possible checklists.
-The `common` and `support_checklists` sections list item IDs and descriptions:
-omitted items are `missing`, partially supplied items are `incomplete`, and
-items with both nonempty `details` and `evidence` are `supplied_unverified`.
-A missing or null `items` inventory produces `unknown_inventory` entries,
-distinct from an explicitly empty inventory. Do not fill missing entries with guesses. For an
-inapplicable item, supply the reason and supporting evidence rather than
-omitting it. Entries for either support type may be retained in the input, but
-only the selected branch is reported unless the support type is unknown.
-
-The inventory cannot verify a reference, identify the adopted code, establish
-whether any supplied item is adequate, or determine that all relevant
-information has been collected. It does not calculate loads, capacities or
-failure modes, establish code compliance, or replace engineering review.
-
 ## Panel connection and stability screen
 
 `check_panel_connections` compares each supplied, signed ASD panel shear with
@@ -178,96 +144,6 @@ capacity. This is a conditional calculation even when provision is unknown;
 it does not establish installation or check other failure modes. An empty
 locations list means an explicitly known zero embeds and is different from
 `null`.
-
-### Batch screen and review workbook
-
-`screen_panel_connection_batch` combines a saved
-`solve_semirigid_diaphragm` report with a saved
-`build_diaphragm_pier_springs` report. It sums each panel's **signed**
-reactions separately for each expected case and applies the panel screen
-above. `create_panel_connection_review_workbook` uses the same inputs and
-produces a partial XLSX with panel details, case checks and the underlying
-spring reactions; its Panels sheet lists missing inputs for each panel. Both
-use `input_path` and `output_path`. Example input is
-synthetic:
-
-```yaml
-evidence: synthetic model and mapping
-analysis_path: /path/to/analysis.json
-pier_report_path: /path/to/pier-report.json
-case_basis: ASD
-case_basis_evidence: synthetic 0.6W case basis
-expected_cases: [W01, W02]
-expected_cases_evidence: synthetic case list
-criteria:
-  basis: ASD
-  embed_capacity_kip: 4.2
-  max_embed_spacing_ft: 8
-  minimum_embeds: 2
-  base_capacity_kip_per_ft: 1.4
-  tie_down_capacity_kip: 88
-  unit_weight_kip_per_ft3: 0.150
-  dead_load_factor: 0.6
-  evidence: synthetic criteria
-panels:
-  - panel_id: P1
-    wall_id: S
-    geometry: {length_ft: 10, thickness_in: 8, top_ft: 22, deck_ft: 20, evidence: synthetic geometry}
-    embeds: {locations_ft: null, evidence: layout unknown}
-    tie_down: {pair_provided: null, evidence: selection unknown}
-```
-
-The analysis and pier files must be the individual JSON reports, not a
-wrapper containing them. Supply every panel in the pier report, including
-panels with neglected legs, and every expected case. A panel with no mapped
-spring is rejected rather than assigned zero shear. The tool rejects
-unresolved pier nodes, missing/extra or duplicated cases and reactions,
-different mesh sizes, mismatched spring IDs, nodes or axes, and incompatible
-panel thickness or deck height. It also rejects overlapping pier-leg extents
-or a set of legs wider than the supplied panel. It records SHA-256 digests of
-both reports and individual reaction components.
-
-These comparisons cannot prove that the two reports belong to the same
-model, that the supplied expected cases or panel inventory are complete, or
-that case factors and source data are correct. Verify those independently.
-The workbook is **not** the task's required complete lateral schedule. It does
-not resolve station ties or design welds, concrete, foundations or other
-omitted connection limit states.
-
-#### Optional weld-detail review
-
-The batch input may also include the following `weld_review` mapping. These
-requirements are synthetic, not defaults. Confirm the applicable source:
-
-```yaml
-weld_review:
-  requirements:
-    weld_type: fillet
-    size_in: 0.25
-    electrode: E70XX
-    visual_inspection_scope: all field welds
-    magnetic_particle_scope: selected welds
-    magnetic_particle_fraction: 0.20
-    evidence: synthetic requirements for illustrating the input schema
-  proposed:
-    weld_type: null
-    size_in: null
-    electrode: null
-    visual_inspection_scope: null
-    magnetic_particle_scope: null
-    magnetic_particle_fraction: null
-    evidence: Proposed details and inspection plan not established
-```
-
-Provide every field; use `null` for unknown proposed details. Fractions are
-between 0 and 1, not percentages. The proposed fields describe a proposed
-detail or inspection plan, not installed or inspected work. The JSON report
-and optional workbook sheet compare each value or notation to the supplied
-requirement; differences are **not** automatically noncompliance. In
-particular, the tool does not interpret electrode classifications or
-inspection equivalence, or round the sample to an inspection count. It does
-not verify the citations, weld length, strength, load path, code edition,
-installation, inspection or overall connection adequacy.
 
 ## Preliminary anchor-demand screening
 
@@ -388,46 +264,6 @@ also describes geometry used by the group analysis. Missing connection or
 distribution evidence similarly withholds all comparisons; missing combination
 evidence affects only that combination. Available forces and utilization
 remain conditional on the supplied inputs.
-
-## Seismic model envelope screen
-
-`screen_seismic_envelopes` compares caller-supplied nonnegative demand
-magnitudes from flexible, rigid and semi-rigid models against a supplied
-capacity, separately for each case and check. Invoke with `input_path` and
-`output_path`; the output cannot overwrite the input. This example is synthetic:
-
-```yaml
-project_id: example
-basis: LRFD
-evidence: synthetic basis
-cases:
-  - id: X-positive
-    evidence: synthetic load case
-    checks:
-      - id: deck-zone-1
-        unit: plf
-        capacity: 100
-        capacity_evidence: synthetic capacity
-        models:
-          flexible: {magnitude: 80, evidence: synthetic flexible result}
-          rigid: {magnitude: 100, evidence: synthetic rigid result}
-          semi_rigid: {magnitude: 90, evidence: synthetic semi-rigid result}
-```
-
-All three models and a positive capacity with their source references are
-needed for a complete passing comparison. Omitted or null magnitudes,
-capacities and relevant evidence are listed in `missing_inputs`. The report
-retains the numerical known maximum, but the full numerical envelope and
-governing models are unknown until all three magnitudes are present. Missing
-evidence does not block the numerical envelope, but makes the corresponding
-comparison `not_evaluated` unless another evidenced demand exceeds an evidenced
-capacity. Missing global basis or project evidence withholds all comparisons;
-missing case evidence withholds that case's comparisons, including failures.
-Other cases remain independently evaluable. Sources are caller-supplied, not authenticated. The result reports
-every tied governing model when complete. It does not derive
-models, verify matching geometry, units, ASD/LRFD basis, capacities or case
-coverage, generate torsion or orthogonal combinations, or assess interaction
-between simultaneous forces. A passing comparison is **not** design approval.
 
 ## Jointed precast wall segment
 
@@ -603,27 +439,6 @@ dependent force are not calculated until all required parameters are supplied.
 When weight and the coefficients for the lower and upper bounds are known,
 `force_bounds_lb` also reports those bounds, even if other parameters are
 missing. These conditional bounds are not the selected force or a design check.
-
-## Structural source-claim review
-
-`review_structural_source_claims` inventories caller-transcribed numeric
-claims; for example:
-
-```yaml
-project_id: example
-required_parameters: [roof_height, seismic_coefficient]
-claims:
-  - {parameter: roof_height, value: 30, unit: ft, source_file: synthetic-drawing.pdf, locator: sheet S1, revision: A}
-  - {parameter: roof_height, value: 32, unit: ft, source_file: synthetic-spec.pdf, locator: section 2, revision: B}
-```
-
-It flags missing parameters, different values and units that cannot be
-compared, and records the reported file, locator and revision. Comparisons use
-exact numbers and unit labels without conversions or tolerances. The tool does
-not read files, verify transcriptions or revisions, identify true conflicts, or
-select the governing source. The existing `extract_source_rows` tool can read
-explicitly selected CSV/XLSX cells with a source hash, but neither tool
-establishes that a document governs.
 
 ## Roof beam and support-force screening
 
@@ -1034,66 +849,6 @@ serviceability limit. State and justify the reference rather than silently
 switching definitions to pass a check. Neither review changes
 `load_path_status` or establishes compliance.
 
-## Selected roof-member force review
-
-`review_roof_member_forces` compares bar forces from a
-`solve_roof_shear_model` JSON report against supplied member and splice
-capacities. Invoke with `input_path` and `output_path`; the output cannot
-overwrite the YAML input or model report. Example values are synthetic:
-
-```yaml
-evidence: Cite the selection and design basis
-model_path: /filesystem/roof-model.json
-groups:
-  - id: selected-collector
-    bar_ids: [bottom, top]
-    force_mode: tension
-    member_capacity_kip: 100
-    splice_capacity_kip: 60
-    capacity_evidence: Cite applicable member and splice capacities
-    case_factors:
-      - {case_name: synthetic-x, factor: 2, evidence: Cite the selected case factor}
-```
-
-List each selected case and its positive factor explicitly, including cases
-whose factor is 1. Positive bar force is tension; `compression` compares
-negative forces by magnitude, and `absolute` compares both signs. The caller
-must choose capacities appropriate to the force direction, limit state,
-connections, and design basis. For `absolute`, both capacities must be valid
-for either sign; otherwise use separate tension and compression groups.
-Selected case names must exist, and duplicate selections are errors. If the
-model omits a selected bar in one case, that group/case reports the missing bar
-IDs and an inconclusive comparison rather than treating the bars as zero.
-Known bar demand and factored-demand lower bounds remain visible, but are not
-reported as complete demands. A known lower bound that already exceeds a
-supplied capacity remains an arithmetic exceedance; it can never establish a
-pass, and model/evidence warnings may still leave the overall comparison
-inconclusive.
-If a member or splice capacity is unknown, omit it or set it to `null` and
-explain the available evidence. The report lists each missing capacity,
-retains the computed demand and independently compares any supplied capacity.
-An otherwise passing result is `inconclusive_missing_capacity`, not a pass.
-Use a capacity appropriate to the force direction; a tensile rating does not
-fill a missing compression rating.
-
-Missing case factors preserve the raw model demand but withhold factored demand
-and comparisons. Missing project, capacity or case-factor evidence retains
-available numerical demands as conditional calculations, while affected
-comparisons are `not_evaluated` and inconclusive. Other groups and cases remain
-independently evaluable. Present but invalid factors or evidence are rejected.
-
-For complete groups and cases, the report provides the maximum selected demand,
-its governing bars, and separate member and splice arithmetic comparisons. If
-a selected case has
-a load-path warning, unsupported loaded degrees of freedom, more than 2%
-regularization reaction, or a reported opening conflict, the comparison is
-inconclusive even if the arithmetic is below both limits. An opening status
-of `not_checked` means opening geometry was not screened. A numerical
-comparison is not model validation: independently check the source report,
-opening geometry and framing, model stability and sensitivity, selected members,
-load combinations, factors, capacities, and connections. This partial review
-does not determine code compliance.
-
 ## Single-face roof snow drift
 
 `calculate_roof_snow_drift` screens one explicitly selected face with
@@ -1149,283 +904,6 @@ This tool does not determine fetch from IFC, locate or clip bands, compare
 all four wind directions, combine loads, screen roof zones or check capacity.
 It is a partial calculation, not compliance or design approval.
 
-## Rectangular roof snow-cell envelope
-
-`screen_roof_snow` screens IFC roof cells against caller-supplied rectangular
-obstructions and straight, full-span parapets, using the same caller-supplied
-`criteria` block described above. Include that block in the following input.
-Invoke with `input_path` and `output_path`; the output cannot overwrite the
-input or IFC. Example:
-
-```yaml
-roof_cells:
-  evidence: Cite the issued model, grid and opening requirement
-  ifc_path: /filesystem/project/roof.ifc
-  slab_global_id: REPLACE_WITH_SELECTED_SLAB_GLOBAL_ID
-  origin_ft: [0, 0]
-  cell_width_ft: 6
-  cell_depth_ft: 6
-  contact_tolerance_ft: 0.000001
-method: selected power-law drift method
-ground_snow_psf: 40
-flat_roof_snow_psf: 30
-snow_density_pcf: 20
-obstructions:
-  - id: enclosure
-    evidence: Cite geometry and height
-    group: S02
-    bounds_ft: [60, 60, 180, 120]
-    height_ft: 12
-parapets:
-  - id: north-parapet
-    evidence: Cite inside face and height
-    group: S03
-    side: N
-    inside_face_ft: 179.3333333333
-    height_ft: 3.5
-```
-
-Coordinates, dimensions, and parapet inside-face coordinates are world feet.
-`bounds_ft` is `[x0, y0, x1, y1]`; sides W/E/S/N correspond to -X/+X/-Y/+Y.
-`group` labels a caller-selected scenario or category and is not validated
-against the project. Either source list may be empty, but not both. The caller
-must establish that supplied bounds represent rectangular faces and all
-applicable sources; the IFC is used for the slab and openings, not to verify
-obstructions. The tool rejects nonrectangular roof outlines beyond the supplied
-geometric tolerance.
-
-Each rectangular obstruction generates windward and sheltered calculations on
-each face, using roof-edge fetch and obstruction length respectively. Each
-parapet receives its full roof dimension as fetch and a drift directed inward.
-The report includes clipped band bounds, individual calculations and face/wind
-provenance. For each non-excluded cell it reports the highest triangular
-surcharge anywhere in the closed cell, by group and overall; these are maxima,
-not sums. Missing snow inputs, coefficients and obstruction or parapet heights
-are recorded in `missing_inputs` without blocking roof geometry or independent
-face calculations. If any face is unevaluated, its extent is
-unknown: every cell's `group_maxima`, `governing_surcharge_psf` and
-`balanced_plus_surcharge_psf` are null. The evaluated-band group maxima and
-lower bounds remain separately available and do not establish the full
-envelope; the balanced-plus lower bound is null if balanced snow is unknown.
-Closed boundary contact may assign a peak to an adjacent cell.
-Opening contact is conservatively excluded, as described below, and partial
-perimeter cells remain review items. Unevaluated faces are explicitly listed;
-their omission is not proof of zero load. A zero from evaluated bands is not a
-verified design load.
-
-Bands terminate at the supplied face ends, are clipped to the roof bounding
-rectangle, and may overlap other objects. Openings and intervening obstructions
-do not modify fetch. The screen does not verify IFC schema or source
-completeness, make a zone layout, check deck or connections, perform load
-combinations, or establish compliance. Independently review all geometry,
-the adopted criteria and assumptions.
-
-## Roof-deck erection screen
-
-`screen_roof_erection` compares one panel under one equal-uniform erection
-load case with supplied bearing, strength and deflection criteria. Invoke with
-`input_path` and `output_path`. This example is **synthetic**, not a design:
-
-```yaml
-panel_id: example
-span_count: 2
-span_ft: 8
-geometry_evidence: synthetic layout and support geometry
-bearing_in: 2
-minimum_bearing_in: 1.5
-bearing_evidence: synthetic measured bearing and minimum
-load_pattern: equal_uniform_all_spans
-total_uniform_load_psf: 35
-deflection_uniform_load_psf: 30
-load_evidence: synthetic erection load and combination
-uniform_capacity_psf: 80
-capacity_span_count: 2
-capacity_span_ft: 8
-capacity_evidence: synthetic total-load capacity for this condition
-deflection_coefficient: 0.006
-coefficient_span_count: 2
-elastic_modulus_psi: 29000000
-inertia_in4_per_ft: 0.25
-deflection_limit_in: 0.5
-deflection_evidence: synthetic coefficient and construction-stage limit
-properties_evidence: synthetic material and section properties
-```
-
-Provide the applicable uniform **total** load for strength and the specified
-uniform load for the deflection criterion separately, including self-weight
-only as required by the respective source. The tool computes deflection as
-`coefficient * (load_psf / 12) * (span_ft * 12)^4 / (E * I)`. Use a
-capacity and coefficient applicable to the actual equal-span panel, support
-and loading condition; the two span-count fields and capacity span length
-must match the panel. The tool flags mismatches instead of applying them.
-
-Any omitted or null input is listed in `missing_inputs`; each check reports
-its own missing fields and is `not_evaluated` until its dependencies are
-present. Independent checks can still run. Supplied malformed values,
-unsupported load patterns and unknown fields are errors, not missing data.
-If the numerical deflection inputs and matching span condition are known, the
-report retains `conditional_deflection_in` even when its limit or evidence is
-missing; it does not produce a pass or failure until the check is complete.
-Source references are caller statements and are not authenticated.
-
-This is not a full construction-stage design: it does not establish a
-complete sheet layout, shared bearing load transfer, temporary supports,
-connections, loading sequence, concentrated loads, joist stability, opening
-covers or safety compliance. It does not derive erection loads or shorter-span
-capacities. A passing screen is not engineering approval.
-
-## Roof-deck candidate and zone screens
-
-Both tools require `attachment_criteria`: cite its source, list every allowed
-combination being screened, and supply boundary/opening minima. A support
-pattern must use the same fastener count throughout the list. An omitted
-configuration is not assumed permissible. For example (all values are
-illustrative, **not design criteria**):
-
-```yaml
-attachment_criteria:
-  evidence: reviewed attachment schedule and criteria
-  edge_min_support_fasteners: 6
-  edge_min_sidelaps_per_span: 2
-  allowed_configurations:
-    - {gage: 20, support_pattern: example-pattern, support_fasteners: 6,
-       sidelap_type: example-connector, sidelaps_per_span: 2}
-```
-
-`screen_roof_deck` compares candidates at one uniformly loaded location.
-In addition to the attachment block above, supply this input:
-
-```yaml
-method: selected uniform-load method
-evidence: verified loads and location
-snow_psf: 30
-roof_live_psf: 20
-collateral_dead_psf: 8
-roofing_dead_psf: 4
-net_uplift_psf: 50
-bearing_in: 2
-support_thickness_in: 0.2
-edge_or_opening: true
-calculation_criteria:
-  evidence: applicable load combinations, span model and material criteria
-  span_ft: 8
-  spans: 2
-  panel_width_ft: 3
-  minimum_bearing_in: 1.5
-  minimum_support_thickness_in: 0.1
-  yield_strength_ksi: 40
-  bending_safety_factor: 1.7
-  moment_divisor: 10
-  deflection_coefficient: 0.007
-  elastic_modulus_psi: 29000000
-  deflection_limit_divisor: 240
-  end_reaction_coefficient: 0.4
-  dead_load_factor: 0.9
-  uplift_resistance_factor: 0.5
-  shear_resistance_factor: 0.7
-candidates:
-  - id: example
-    gage: 20
-    support_pattern: example-pattern
-    support_fasteners: 6
-    sidelap_type: example-connector
-    sidelaps_per_span: 2
-    properties:
-      evidence: source for this exact deck and attachment configuration
-      weight_psf: 2
-      inertia_in4_per_ft: 0.2
-      section_modulus_in3_per_ft: 0.2
-      end_reaction_capacity_plf: 1500
-      pull_over_lb: 300
-      nominal_shear_plf: 800
-      stiffness_kip_per_in: 20
-    # Optional: supply both from the matching candidate-specific model:
-    # shear_demand_plf: 500
-    # shear_evidence: source of demand and load cases
-```
-
-Supply source-backed properties and coefficients for **each** applicable
-configuration; the tool no longer derives nominal shear or stiffness from a
-built-in product table. It assumes equal uniform loading on all spans, uses
-the larger of snow and roof live load, and includes collateral dead load plus
-deck weight for gravity. Uplift resistance credits the supplied dead-load
-factor times roofing plus deck weight. Its bending, deflection, end-reaction
-and uplift equations use the supplied coefficients and dimensions; verify
-they apply to the selected span model and load combinations. Shear remains
-`not_evaluated` without both demand and evidence.
-
-`review_roof_deck_zones` also takes the attachment block above, plus an
-explicit workbook contract mapping each semantic field to its literal
-column heading:
-
-```yaml
-source_path: /filesystem/output/submission.zip
-archive_member: deck_design.xlsx
-method: selected attachment criteria
-evidence: reviewed roof bounds and opening-edge assignments
-roof_bounds: {x0: 0, y0: 0, x1: 60, y1: 30}
-opening_edge_zone_ids: [example-opening-zone]
-workbook_contract:
-  sheet_name: Zones
-  columns:
-    zone_id: zone_id
-    x0_ft: x0_ft
-    y0_ft: y0_ft
-    x1_ft: x1_ft
-    y1_ft: y1_ft
-    gage: gage
-    support_pattern: support_pattern
-    sidelap_type: sidelap_type
-    sidelap_per_span: sidelap_per_span
-```
-
-Omit `archive_member` for a standalone XLSX. Selected headings must be unique;
-extra columns are allowed. Perimeter contact uses the supplied bounds, while
-opening-edge zone IDs must be supplied explicitly. Unknown IDs, formula cells,
-conflicting configurations and attachment problems are reported for review.
-Both tools write partial reports, not approvals. They do not verify the supplied
-sources, load distribution or attachment capacities, infer openings, or check
-coverage, overlapping zones, partial-span patterns, concentrated loads,
-interior bearing, pull-out, diaphragm deflection, load paths or design adequacy.
-
-## Roof-cell opening review
-
-`review_roof_cells` screens a caller-selected flat IFC slab using a rectangular
-grid. Invoke it with `input_path` and `output_path`; the output cannot overwrite
-the input or IFC. Example:
-
-```yaml
-evidence: Cite the issued model, grid and opening requirement
-ifc_path: /filesystem/project/roof.ifc
-slab_global_id: REPLACE_WITH_SELECTED_SLAB_GLOBAL_ID
-origin_ft: [0, 0]
-cell_width_ft: 6
-cell_depth_ft: 6
-contact_tolerance_ft: 0.000001
-```
-
-Coordinates are world feet; the caller must verify the model's units and
-coordinate system. Cells are indexed from the supplied grid origin, which
-must be at or below and left of the slab bounding minimum. For each cell with
-positive area inside the outer roof outline, the report lists bounds and:
-
-- `opening_excluded`: the closed cell intersects or lies within the specified
-  tolerance of any projected opening, including edge or corner contact.
-- `perimeter_review`: the cell has no opening contact but extends outside the
-  roof outline.
-- `candidate`: the cell is fully within the outer outline and has no reported
-  opening contact.
-
-The tolerance is a caller-selected geometric tolerance, not a required
-clearance. Treating boundary-only contact as excluded is deliberately
-conservative and may exclude cells that a different boundary convention
-would allow. `opening_contacts` lists zero-based indices into
-`opening_outlines_ft`, intersection area and distance; it does not identify
-the IFC opening entities. The tool uses the existing flat-slab tessellation
-projection, not the old centre-point cell selection. It does not validate IFC
-schema, establish the completeness or authority of openings, assess other
-obstructions, place deck, check roof coverage, or verify engineering design.
-
 ## Flat IFC slab mesh
 
 `mesh_ifc_diaphragm` reads this YAML and the identified IFC file, then writes
@@ -1450,59 +928,6 @@ must verify IFC units and placement, slab selection and opening geometry,
 reconcile the point-cloud scan, and replace the single supplied stiffness
 with independently selected per-zone values when necessary. It does not
 create bars, springs or loads.
-
-## Panel pier springs
-
-`build_diaphragm_pier_springs` converts **caller-supplied** panel and opening
-extents into candidate cantilever-pier springs for a saved
-`mesh_ifc_diaphragm` JSON report. Example values are **synthetic**:
-
-```yaml
-evidence: "synthetic criteria and geometry"
-mesh_path: "/filesystem/project/mesh.json"
-deck_height_ft: 28
-elastic_modulus_ksi: 4030
-shear_modulus_ksi: 1612
-min_leg_width_ft: 2
-walls:
-  - {id: S, axis: x, fixed_ft: 0, start_ft: 0, end_ft: 20, evidence: "synthetic wall"}
-panels:
-  - id: P1
-    wall_id: S
-    start_ft: 0
-    end_ft: 20
-    thickness_in: 8
-    openings: [{start_ft: 5, end_ft: 10}]
-    evidence: "synthetic panel and opening"
-```
-
-Coordinates are global feet along the wall axis; `fixed_ft` is the other
-coordinate. Opening intervals are excluded as full-height strips regardless
-of their actual height, matching the leg idealization only if the caller has
-verified that interpretation for the applicable criteria. Supply all panel
-and opening geometry, stiffness parameters, minimum width and evidence from
-the governing documents. The tool does not read or reconcile those documents
-or establish inventory completeness. Overlapping opening intervals and
-overlapping panels on the same wall are rejected.
-
-Each remaining interval is a leg. Those narrower than the supplied minimum
-are reported as neglected; an interval exactly equal to the minimum is
-included. Each included leg's bending-plus-shear cantilever stiffness is
-calculated using the supplied deck height, concrete moduli and panel thickness.
-The closest mesh node to the leg midpoint is selected over all mesh nodes,
-with the spring acting along the wall axis. Stiffnesses of distinct legs at
-the same node are retained as separate springs; the solver adds them.
-
-An equidistant tie is reported with candidate nodes and `springs: null` for
-the entire set. A caller may resolve it with, for example,
-`node_choices: {"P1/leg-1": [0, 0]}`, after checking the project procedure.
-Only nearest candidate nodes are accepted; unused choices are rejected.
-When all legs are mapped, `springs` can be supplied to
-`solve_semirigid_diaphragm`. The mesh report's SHA-256 is recorded.
-
-This is not a panel design: it does not check panel shear, overturning,
-tie-downs, embeds, drift, connections or foundations, nor does it establish
-model adequacy or approval. Independently verify all inputs and node choices.
 
 ## Equipment wind forces
 
@@ -1673,191 +1098,353 @@ inventory, facade pressures, wind parameters or torsional cases are complete
 or applicable. It doesn't model internal pressure, out-of-plane wall design,
 panel connections or structural adequacy. A partial result is not approval.
 
-## Repeatable mesh study
+## Steel column, beam-column, composite beam, J10 web & monorail hoist
 
-`run_diaphragm_mesh_study` reruns two to five explicitly supplied solver
-models and compares one selected spring-group reaction. It reads a YAML
-configuration such as:
-
-```yaml
-evidence: "Identify the design, source documents and model versions"
-levels:
-  - {id: L2, model_path: "/filesystem/project/model-L2.json"}
-  - {id: L3, model_path: "/filesystem/project/model-L3.json"}
-comparison:
-  evidence: "Identify the applicable comparison criterion"
-  coarse_level: L2
-  fine_level: L3
-  case_name: W01
-  spring_ids: [pier-1, pier-2]
-  relative_limit: 0.05
-  reference_mesh: fine
-```
-
-Each model uses the `solve_semirigid_diaphragm` input schema. JSON or YAML
-models must have the same case names; the selected spring IDs and axis must
-be present and consistent, and the coarse mesh size must exceed the fine
-mesh size. The output contains each full analysis report, a SHA-256 hash of
-each input model, and the selected comparison. Zero reference reaction is
-inconclusive. Identical names and IDs do **not** prove that the models
-represent the same design, load basis or support geometry. Independently
-verify their sources and applicability; this tool does not generate a
-design or package, check all quantities, or establish safety.
-
-## Selected reaction convergence
-
-`compare_diaphragm_mesh_reactions` reads two saved semi-rigid reports using:
+`check_steel_member_and_composite` evaluates AISC 360 Ch. E3 flexural column
+buckling (`compression`), Ch. H1-1a/H1-1b combined axial + biaxial flexure
+interaction (`load_cases`), Ch. I3.2 positive-moment composite beam strength
+and lower-bound live-load deflection (`composite_beam`), Ch. J10 concentrated
+load web local yielding, web crippling and optional flange local bending
+(`web_concentrated_load`), and ASCE 7 §4.9 / AISC DG 7 / Appendix 3 moving
+monorail/hoist beams (`monorail_hoist`, including bottom-flange local bending
+and fatigue stress range). Provide at least one block. Input is YAML and output
+is JSON (`input_path` and `output_path` must differ).
 
 ```yaml
-evidence: "Identify the comparable mesh studies and criterion"
-coarse_path: "/filesystem/project/L2.json"
-fine_path: "/filesystem/project/L3.json"
-case_name: W01
-spring_ids: [pier-1, pier-2]
-relative_limit: 0.05
-reference_mesh: fine
+member_id: C1_or_B1
+evidence: "synthetic section and load properties"
+compression:
+  Ag_in2: 14.4
+  Fy_ksi: 50
+  rx_in: 4.35
+  ry_in: 2.54
+  Lx_ft: 14.0
+  Ly_ft: 14.0
+  Kx: 1.0
+  Ky: 1.0
+  basis: LRFD  # or ASD
+Mcx_kip_ft: 226.5
+Mcy_kip_ft: 106.1
+Vc_kip: 102.0
+load_cases:
+  - {id: LC1, Pr_kip: 200, axial_sense: compression, Mrx_kip_ft: 80, Mry_kip_ft: 15, Vr_kip: 25}
+composite_beam:
+  span_ft: 30.0
+  beam_spacing_ft: 10.0
+  d_in: 18.0
+  bf_in: 7.5
+  tf_in: 0.57
+  tw_in: 0.355
+  As_in2: 14.7
+  Ix_in4: 800.0
+  Fy_ksi: 50.0
+  fc_ksi: 4.0
+  slab_thickness_above_deck_in: 3.5
+  deck_rib_height_in: 3.0
+  stud_count_half_span: 16
+  stud_qn_kip: 17.2
+  Mu_kip_ft: 320.0
+  w_live_klf: 1.5
+  deflection_limit_ratio: 360
+web_concentrated_load:
+  Fy_ksi: 50.0
+  d_in: 18.0
+  tw_in: 0.355
+  tf_in: 0.570
+  k_in: 0.972
+  lb_in: 6.0
+  distance_from_end_in: 3.0
+  Ru_kip: 85.0
+monorail_hoist:
+  span_ft: 24.0
+  lifted_load_kip: 10.0
+  hoist_trolley_weight_kip: 1.5
+  wheel_spacing_ft: 4.0
+  Sx_in3: 88.9
+  Sy_in3: 10.1
+  Ix_in4: 800.0
+  Fy_ksi: 50.0
+  bf_in: 7.5
+  tf_in: 0.570
+  tw_in: 0.355
+  wheel_edge_dist_in: 0.75
+  fatigue_cycles: 200000
+  fatigue_category: A
 ```
 
-The named spring IDs must be present in both reports and act along the same
-axis. The helper sums their **signed** reactions at each level, divides the
-absolute difference by the absolute reaction of the explicitly selected
-`reference_mesh` (`coarse` or `fine`), and compares it with the supplied
-limit. A zero denominator is inconclusive. The caller must verify that the
-two reports represent the same physical design, loads, support identities
-and sign convention, and that the denominator and limit match the applicable
-criteria. The comparison covers only the selected reaction, not convergence
-of all quantities or overall design adequacy.
+Assumes non-slender compact elements (torsional/flexural-torsional buckling,
+LTB, deck rib reduction factors $R_g$/$R_p$, construction-stage shoring, and
+end connections require independent verification).
 
-Select the convergence quantity prescribed by the project criteria, not a
-different reported output. Reconcile the selected reaction against other
-schedules for the same case, wall and mesh level; also check every required
-scenario, wall and station combination in the final workbook.
+## Steel connections, gusset plates, base plates and prying
 
-## Selected schedule values
-
-`summarize_diaphragm_results` extracts selected values from a saved
-semi-rigid report:
+`check_steel_connection_and_baseplate` evaluates AISC 360 Ch. D/J plate/gusset
+limit states (`plate_gusset`: tension yielding, tension rupture, Whitmore width
+& Thornton compression buckling, block shear J4-5, and directional fillet welds
+J2-4 with base-metal check), AISC Design Guide 1 rectangular column base plates
+(`base_plate`: concentric, small-moment, and large-moment anchor tension), and
+AISC Manual Part 9 prying action (`prying`). Provide at least one block.
 
 ```yaml
-evidence: "Identify the model, wall geometry and item mappings"
-report_path: "/filesystem/project/L2.json"
-station_fractions: [0.25, 0.5, 0.75]
-walls:
-  - id: S
-    axis: x
-    fixed_ft: 0
-    start_ft: 0
-    end_ft: 100
-    spring_ids: [S01-leg-1, S02-leg-1]
-    evidence: "Identify wall extent and every participating pier"
-bar_groups:
-  - id: chord-S
-    bar_ids: [chord-S-1, chord-S-2]
-    evidence: "Identify all bars on this chord line"
+connection_id: CBF-BP-1
+evidence: "synthetic connection geometry and loads"
+plate_gusset:
+  Fy_ksi: 50
+  Fu_ksi: 65
+  thickness_in: 0.75
+  gross_area_in2: 12.0
+  net_area_in2: 10.5
+  shear_lag_U: 0.85
+  demand_tension_kip: 250
+  demand_compression_kip: 220
+  whitmore:
+    connection_length_in: 12.0
+    outer_gage_in: 5.5
+    unbraced_lengths_in: [8.0, 12.0, 10.0]
+    K_factor: 0.5
+  block_shear: {Agv_in2: 9.0, Anv_in2: 6.75, Ant_in2: 2.25, Ubs: 1.0}
+  fillet_weld:
+    weld_size_in: 0.375
+    total_length_in: 24.0
+    FEXX_ksi: 70
+    load_angle_deg: 0
+    weld_lines_per_plate: 2
+base_plate:
+  N_in: 20.0
+  B_in: 18.0
+  d_in: 12.2
+  bf_in: 12.1
+  Fy_ksi: 36
+  fc_ksi: 4.0
+  Pu_kip: 150
+  Mu_kip_ft: 120
+  A2_over_A1: 2.0
+  anchor_edge_dist_in: 2.5
+  plate_thickness_in: 1.25
+prying:
+  T_kip: 18.0
+  B_bolt_available_kip: 29.8
+  b_in: 1.75
+  a_in: 1.50
+  p_tributary_in: 4.0
+  d_hole_in: 0.9375
+  d_bolt_in: 0.875
+  t_plate_in: 0.625
+  Fu_ksi: 65.0
 ```
 
-For each load case it sums the declared wall springs and reports the
-reaction magnitude, finds adjacent cell centres nearest each declared
-station, and reports the maximum absolute bar force in each group. A station
-with equally near cells whose shear magnitudes differ is **inconclusive**
-and lists the candidates; it does not invent a tie-breaking rule. The wall
-axis is both the direction along the wall and the spring axis. All named
-springs and bars must be present in the report. An empty `bar_groups` list
-is allowed when bar results are not requested.
+Verify weld size limits, bolt bearing/slip, UFM gusset interface forces,
+seismic detailing, and concrete anchor breakout separately.
 
-If the applicable station policy has been independently established, individual
-ambiguous ties can be resolved explicitly:
+## ACI 318 concrete anchor group strength
+
+`check_concrete_anchors_aci318` checks cast-in or post-installed concrete
+anchor groups per ACI 318 Ch. 17: steel strength in tension and shear, concrete
+breakout in tension (including 3-edge $h_{ef}$ reduction) and shear, pullout,
+concrete pryout, seismic 0.75 reduction factor, linear and 5/3 power-law
+tension-shear interaction, and optional rigid-base equipment overturning demand
+computation (`overturning`).
 
 ```yaml
-station_cell_choices:
-  - case: W01
-    line: S
-    station_frac: 0.5
-    grid: [10, 0]
-    evidence: "Identify the reviewed station policy and selection"
+anchor_id: UPS-ANC-1
+evidence: "synthetic ACI 318 anchor parameters"
+anchor_type: post_installed  # or cast_in
+cracked_concrete: true
+seismic_design: true
+fc_psi: 4000
+hef_in: 4.0
+da_in: 0.5
+Ase_in2: 0.1419
+futa_psi: 65000
+ha_in: 8.0
+nx: 2
+ny: 2
+sx_in: 8.0
+sy_in: 8.0
+ca1_in: 12.0
+ca2_neg_in: 12.0
+ca2_pos_in: 12.0
+Np_single_lb: 4500   # optional ESR pullout capacity
+overturning:
+  Fp_lb: 2400
+  Wp_lb: 4000
+  cg_height_in: 36.0
+  bolt_span_in: 30.0
+  tension_anchors_per_row: 2
+  total_anchors: 4
+  omega0: 2.0
 ```
 
-Each choice must match a case, wall and requested station with differing tied
-values, and its grid must be one of the nearest candidates. Duplicate,
-noncandidate and unused choices are rejected. The result retains all candidate
-values and labels the selection `user_selected_unverified`; a choice does not
-prove that the station policy is correct. Without a choice, an ambiguous value
-remains null and inconclusive.
+Verify ESR-report product-specific limits (minimum spacing, edge distance,
+member thickness, $k_c$, $\phi$, and cracked-concrete seismic qualification)
+independently.
 
-When a reviewed selection applies across cases, `station_cell_policies`
-accepts the same fields except `case` and applies the selected grid to every
-ambiguous case for that wall and station. The grid must be a nearest candidate
-in every affected case. An overlapping case-specific choice, duplicate policy,
-or policy that resolves no ambiguity is an error. The tool does not invent or
-approve a policy.
+## Concrete slab-on-grade verification
 
-`create_diaphragm_review_workbook` accepts the same input and analysis report
-and writes a partial XLSX containing wall reactions, station shears, candidate
-cells, chord forces and a review sheet with the report hash and limitations.
-The workbook counts unresolved stations and reports the range and spread of
-candidate magnitudes to help prioritize review; spread is not an acceptance
-check. Unresolved station values remain blank with an explicit status. This review
-workbook is **not** the project's completed schedule or a substitute for its
-required template. Neither tool calculates wall line loads, drift, capacity,
-cost or drawings, or verifies mappings, station policy or the original model.
-Review all values and unresolved ties before using them.
-
-### Wall-load and relative-drift review
-
-`review_diaphragm_response` and `create_diaphragm_response_workbook` accept
-`input_path` and `output_path` and add partial case-wise wall line loads and
-support-relative drift to the preceding extraction. This illustrative schema
-does not describe a real project:
+`check_slab_on_grade` computes Westergaard/PCA/ACI 360 radius of relative
+stiffness $\ell$, single-load interior/edge/corner flexural stresses (with
+optional joint load transfer `joint_load_transfer_fraction` and steel/synthetic
+fiber residual strength `fiber_Re3_pct`), elastic subgrade deflection, and
+ACI 318 §22.6.5 interior punching shear for each load case.
 
 ```yaml
-evidence: "Identify the candidate and source mappings"
-model_path: /filesystem/project/model.json
-wind_report_path: /filesystem/project/wind.json
-case_basis: ASD
-case_basis_evidence: "Cite the applicable load basis and factors"
-expected_cases: [W01, W02]
-expected_cases_evidence: "Cite the required case inventory"
-extraction:
-  evidence: "Identify the model and wall and bar mappings"
-  report_path: /filesystem/project/analysis.json
-  station_fractions: [0.25, 0.5, 0.75]
-  walls:
-    - id: S
-      axis: x
-      fixed_ft: 0
-      start_ft: 0
-      end_ft: 100
-      spring_ids: [S01-leg-1, S02-leg-1]
-      evidence: "Identify the wall and participating springs"
-  bar_groups: []
-wall_panels:
-  - line: S
-    evidence: "Identify the source of the wall and panel mapping"
-    panels:
-      - {id: S01, start_ft: 0, end_ft: 50, evidence: "Panel geometry source"}
-      - {id: S02, start_ft: 50, end_ft: 100, evidence: "Panel geometry source"}
+slab_id: SOG-HALL
+evidence: "synthetic slab and subgrade parameters"
+thickness_in: 8.0
+fc_psi: 4000
+subgrade_k_pci: 150
+fiber_Re3_pct: 0.0
+safety_factor: 1.7
+joint_load_transfer_fraction: 0.25
+load_cases:
+  - {id: rack_post, load_lb: 6000, location: interior, contact_width_in: 6, contact_length_in: 6}
+  - {id: forklift_wheel, load_lb: 12000, location: edge, tire_pressure_psi: 100}
 ```
 
-The analysis, model and wind JSON files are, respectively, saved output from
-`solve_semirigid_diaphragm`, its input model, and saved output from
-`calculate_wind_nodal_loads`. Use the same extraction schema and optional
-station choices described above. All model springs must be assigned exactly
-once to extraction walls, and supplied panels must cover each wall without
-gaps or overlaps. The declared cases must match all three sources. The tool
-checks mesh sizes, cell and bar inventories, case-wise model and wind nodal
-loads, analysis nodes, spring identities, and reactions against spring
-stiffness and displacement.
-It checks panel patch sums against panel line load times supplied panel length.
+Superposition of adjacent posts or dual axles closer than $2\ell$, curling and
+shrinkage stresses, PCA fatigue cycles, and dowel bearing require separate
+verification.
 
-For each wall and case, signed roof patch forces are summed, divided by wall
-length, and reported as a magnitude. Forces already include the wind and case
-factors: do not apply them again. For each axis, drift is the maximum absolute
-nodal displacement relative to the stiffness-weighted mean displacement of
-same-axis springs. Units are pounds, feet and inches as labeled. The workbook
-retains unresolved station cells and records the three source hashes.
+## Concrete slender walls, RC sections, wall openings & in-plane shear walls
 
-These are consistency checks, not independent validation: matching reports
-cannot establish source authenticity, correct geometry, complete case or
-panel inventories, load basis, model correctness or code compliance. The
-workbook is not the project's required finished package, and does not check
-capacity, welds, drawings or cost.
+`check_concrete_wall_and_section` provides four ACI 318 blocks (supply at
+least one): `slender_wall` (§11.8 out-of-plane pinned-pinned tilt-up/precast
+wall P-delta magnification, $0.06 f'_c A_g$ check, $\phi M_n \ge M_{cr}$, and
+optional §11.8.4 service deflection), `rc_section` (Ch. 22 rectangular RC
+flexure and one-way shear), `wall_opening` (§11.7.5 interrupted-bar
+replacement, opening jamb/header chord steel, and simplified $l_d$ extension),
+and `shear_wall_inplane` (§18.10 in-plane shear capacity $V_n$, displacement-
+and stress-based special boundary-element triggers, SBE dimensions, and
+confinement hoop ratio $A_{sh}/(s b_c)$).
+
+```yaml
+element_id: WALL-1
+evidence: "synthetic concrete wall properties"
+slender_wall:
+  height_ft: 30.0
+  thickness_in: 9.25
+  d_in: 4.625
+  fc_psi: 5000
+  fy_psi: 60000
+  As_in2_per_ft: 0.44
+  wu_psf: 42.0
+  Pu_roof_klf: 2.5
+  ledger_eccentricity_in: 8.0
+  wa_service_psf: 24.0
+  service_deflection_limit_ratio: 150
+rc_section:
+  b_in: 12.0
+  h_in: 18.0
+  d_in: 15.5
+  fc_psi: 4000
+  fy_psi: 60000
+  As_in2: 1.24
+  Mu_kip_ft: 75.0
+  Vu_kip: 16.0
+wall_opening:
+  wall_thickness_in: 12.0
+  fc_psi: 5000
+  fy_psi: 60000
+  As_vert_in2_per_ft: 0.62
+  As_horiz_in2_per_ft: 0.62
+  opening_diameter_in: 24.0
+  Vu_across_opening_kip: 40.0
+  jamb_bar_diameter_in: 0.625
+  provided_jamb_As_each_side_in2: 1.24
+shear_wall_inplane:
+  lw_in: 192.0
+  hw_in: 480.0
+  tw_in: 14.0
+  fc_psi: 5000
+  fy_psi: 60000
+  rho_t: 0.0045
+  rho_l: 0.0035
+  Vu_kip: 650.0
+  Pu_kip: 900.0
+  Mu_kip_ft: 12000.0
+  c_na_in: 44.0
+  delta_u_in: 4.8
+  hu_story_in: 168.0
+```
+
+Verify shear-friction sliding at construction joints, flexural P-M interaction
+for $c$, crosstie spacing $h_x$, diagonal corner bars, and epoxy/top-bar $l_d$
+factors separately.
+
+## Isolated RC spread footing structural design (ACI 318)
+
+`check_spread_footing_aci318` checks ACI 318-19 structural strength of an
+isolated reinforced-concrete spread footing: two-way punching shear (interior,
+edge, or corner column with $\lambda_s$ size effect and interior eccentric
+moment transfer $\gamma_v M_u c / J_c$), one-way beam shear at $d$ in both
+directions, bottom flexural reinforcement at the column face, optional uplift
+equilibrium/punching/top-mat flexural steel (`Pu_uplift_kip`), and
+column-to-footing concrete bearing.
+
+```yaml
+footing_id: F-BF1
+evidence: "synthetic footing geometry and factored column loads"
+B_ft: 10.0
+L_ft: 10.0
+h_in: 24.0
+fc_psi: 4000
+fy_psi: 60000
+col_cx_in: 18.0
+col_cy_in: 18.0
+col_location: interior  # interior, edge or corner
+Pu_kip: 320.0
+Mux_kip_ft: 80.0
+Muy_kip_ft: 60.0
+Pu_uplift_kip: 40.0
+W_footing_and_soil_factored_kip: 55.0
+As_bottom_x_in2_per_ft: 0.72
+As_bottom_y_in2_per_ft: 0.72
+As_top_x_in2_per_ft: 0.55
+As_top_y_in2_per_ft: 0.55
+```
+
+Service-level soil bearing, overturning and sliding should be verified with
+`check_mat_foundation`; verify bar development length $l_d$ and dowel anchorage
+separately.
+
+## Suspended trapeze hangers, threaded rods and seismic sway braces
+
+`check_suspended_hanger_and_brace` checks suspended MEP trapeze assemblies
+(provide at least one block): `trapeze_strut` (simply supported strut/channel
+reactions, factored bending + axial interaction, and exact service deflection),
+`sway_brace` (ASCE 7 Ch. 13 / NFPA 13 diagonal seismic brace axial force,
+vertical uplift component, and net rod uplift compression), and `threaded_rod`
+(AISC 360 Table J3.2 tension and Ch. E3 uplift buckling / rod-stiffener
+trigger).
+
+```yaml
+assembly_id: TRAP-1
+evidence: "synthetic trapeze strut, rod and seismic brace inputs"
+trapeze_strut:
+  span_in: 48.0
+  Sx_in3: 0.45
+  Ix_in4: 0.85
+  Fy_ksi: 33.0
+  point_loads:
+    - {load_lb: 350.0, position_in: 16.0}
+    - {load_lb: 350.0, position_in: 32.0}
+  deflection_limit_ratio: 240
+sway_brace:
+  Fp_plf: 30.0
+  brace_spacing_ft: 20.0
+  brace_angle_from_vertical_deg: 45.0
+  dead_load_at_brace_lb: 350.0
+  brace_capacity_lb: 1200.0
+threaded_rod:
+  rod_diameter_in: 0.500
+  Fu_ksi: 58.0
+  Fy_ksi: 36.0
+  unbraced_length_in: 36.0
+```
+
+Verify deck/concrete attachment anchors separately with
+`check_concrete_anchors_aci318`, plus manufacturer fitting ratings and
+longitudinal bracing.
+
+
+

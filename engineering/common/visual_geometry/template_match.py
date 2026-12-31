@@ -67,8 +67,8 @@ def find_similar(region: np.ndarray, template: np.ndarray, limit: int = 400) -> 
     for x, y, score in sorted(found, key=lambda item: -item[2]):
         if all(max(abs(x - px), abs(y - py)) > spacing for px, py, _ in kept):
             kept.append((x, y, score))
-            if len(kept) > limit:
-                raise InputError(f"more than {limit} matches; choose a more distinctive symbol or a smaller crop")
+            if len(kept) >= limit:
+                break
     return kept
 
 

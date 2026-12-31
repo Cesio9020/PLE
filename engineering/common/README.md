@@ -149,8 +149,7 @@ value, so supply a magnitude when the criterion governs magnitude. The report fl
 individual claims outside the criterion and missing or incomparable claims;
 even matching values remain unverified. It does not read or authenticate
 sources, verify revisions, determine authority or applicability, or resolve
-conflicts. The older `review_structural_source_claims` tool is no longer offered to the model but remains
-available with its original schema and behavior.
+conflicts.
 
 ### Register citations
 
@@ -342,6 +341,52 @@ are correct. Review the source and resolve discrepancies independently
 before using values for design. Output path protection uses normalized paths,
 not symlink or hard-link alias detection.
 
+## IFC visual views
+
+`render_ifc_views` renders an IFC model (IFC4 or IFC2x3, UTF-8 STEP up to
+25 MB) directly to a PNG image using `ifcopenshell.geom`, `numpy` and Pillow,
+and supplies the image on the next model turn like `view_image` (subject to the
+four-image-per-turn cap). It does not count as a 2D drawing view.
+
+Inputs:
+
+- `ifc_path` (required): path to the IFC file in the task container.
+- `view` (optional, default `"sheet"`): `"sheet"` renders a 2×2 composite
+  (1800×1350 px) containing top plan (X-Y), isometric 3D, front elevation (X-Z)
+  and side elevation (Y-Z); `"plan"`, `"front"`, `"side"` or `"iso"` renders a
+  single 1400×1050 px panel.
+- `ifc_classes` (optional): list of IFC class names to include (subclass
+  matching via `is_a`).
+- `exclude_classes` (optional): list of IFC classes to hide (default
+  `[IfcOpeningElement, IfcFeatureElementSubtraction, IfcSpace]`); pass e.g.
+  `["IfcRoof", "IfcSlab", "IfcOpeningElement", "IfcSpace"]` to expose interiors
+  in top plan view.
+- `z_range_m` (optional): `[z_min_m, z_max_m]` horizontal slice in world metres
+  to isolate one storey or ceiling plenum.
+- `highlight_ids` (optional): IFC `GlobalId` values to highlight in high
+  contrast while dimming other elements. Highlighted elements are prioritized
+  when `max_elements` truncates the model.
+- `labels` (optional, default `true`): labels highlighted elements (up to 40),
+  or all elements when the rendered model has at most 25 elements.
+- `max_elements` (optional, default `1500`, max `3000`): caps rendered elements
+  to bound runtime and memory.
+- `output_path` (optional): saves a copy of the PNG in the task container; must
+  differ from `ifc_path`.
+
+Orthographic panels plot world coordinates in metres with a coordinate grid,
+axis ticks and a scale bar so unit errors, offsets and floating or disconnected
+elements stand out visually. The footer legend reports schema, source length
+unit, counts by `IfcClass`, skipped/bbox-proxy/truncated counts and world
+extents. Elements with missing or failing meshes are skipped and reported
+rather than aborting; very dense meshes (over 15,000 triangles per element or
+120,000 total) fall back to bounding-box proxies.
+
+Limitations: painter's-algorithm previews are approximate visual screening
+aids—intersecting or nested solids may overdraw imperfectly, and the preview
+does not verify EXPRESS schema rules, joints, physical connectivity, clashes or
+exact dimensions. Pair it with `review_ifc_schema` and
+`check_ifc_geometry_candidates` for numeric and schema checks.
+
 ## IFC schema review
 
 `review_ifc_schema` validates an IFC4 file with IfcOpenShell EXPRESS rules
@@ -446,15 +491,49 @@ The screen does not establish exact placement, row alignment, equipment
 orientation, drawing interpretation or inventory completeness.
 
 An overlapping box pair is only a **candidate**, not proof of solid
-intersection. If the optional `solid_intersections` is true, the report also
+intersection. For whole-model or cross-discipline clash checks, pass either:
+
+- `all_products: true` (optional `exclude_classes`, default
+  `[IfcOpeningElement, IfcFeatureElementSubtraction, IfcSpace]`, and
+  `max_products` up to `5000`), or
+- `set_a` and `set_b` (each mapping `ifc_class`, `ifc_classes`, `product_ids`,
+  or `all_products`, e.g. checking routed `IfcFlowSegment`/`IfcFlowFitting`
+  against structural `IfcWall`/`IfcSlab`/`IfcColumn`/`IfcBeam`).
+
+Whole-model and `set_a`/`set_b` modes automatically skip and report
+unrenderable products in `unscreened_products` instead of aborting (also
+available on `ifc_class`/`product_ids` via `skip_unrenderable: true`), and
+default `allow_ifc2x3: true` so IFC2x3 models can be screened (skipping
+IFC4-only EXPRESS validation).
+If the optional `solid_intersections` is true, the report also
 contains intersections returned by IfcOpenShell's geometry engine using the
-same tolerance in metres internally. The reported penetration and clash type
-are engine results, not an independent proof of exact geometry or equivalence
-to a particular task's clash rule. Each hit also includes signed
-`tessellated_bounds_overlap_mm` and `tessellated_bounds_exceed_tolerance`;
-if these disagree with the engine result, investigate both rather than
-discarding the hit. Tessellated bounds are approximate. If omitted or false,
-the intersections field is null.
+same tolerance in metres internally, plus `enclosed_aabb_candidates` for any
+AABB-enclosed pairs not reported by the engine (such as flush-embedded solids).
+The reported penetration and clash type are engine results, not an independent
+proof of exact geometry or equivalence to a particular task's clash rule. Each
+hit also includes signed `tessellated_bounds_overlap_mm` and
+`tessellated_bounds_exceed_tolerance`; if these disagree with the engine result,
+investigate both rather than discarding the hit. Tessellated bounds are
+approximate. If omitted or false, the intersections field is null.
+
+Because solid-intersection checks with a positive overlap tolerance exclude
+0 mm face-to-face touches (which strict clash graders can still flag when new
+MEP/equipment elements touch walls, slabs, columns or other services), two
+optional contact/clearance checks are also supported:
+
+- `check_touching: true`: reports 0 mm face/edge contacts (including identical
+  coplanar faces) and sub-tolerance overlaps not already listed in
+  `solid_intersections`, in `touching_contacts` with both element classes, names
+  and `contact_kind` (`touching_or_near_zero` or `sub_tolerance_overlap`).
+- `min_clearance_mm: <positive number>`: reports pairs separated by less than
+  `min_clearance_mm` (including 0 mm touches and sub-tolerance overlaps, minus
+  pairs already in `solid_intersections`), in `clearance_violations` with exact
+  surface `clearance_mm` (`0.0` when touching/overlapping) and
+  `touching_or_overlapping`. Pair with `set_a` (new/routed elements) vs `set_b`
+  (walls/slabs/structure/other services) to catch unintended zero-clearance
+  wall/floor contacts without noise from pre-existing architectural shell joints
+  or intentional same-service butt joints.
+
 The screen does not inspect unselected elements, verify
 connectivity or the task-specific IFC property schema, or establish engineering
 compliance. A report with no candidates is not an approval.
@@ -698,3 +777,67 @@ worked out for the whole project and shared in proportion to each item's base.
 `stated_totals` compares figures already written for the project, an item or a step.
 The report gives every step's base, addition and running subtotal. It is arithmetic
 only: it does not check quantities, rates, order or whether a cost is included twice.
+
+## Project document inventory and cross-format search
+
+`search_project_documents` inventories or searches across an entire project folder
+(or explicit `paths`), covering PDFs (text plus `/Annots` markups), DOCX (body,
+tables, headers, footers, footnotes, endnotes, comments and tracked deletions),
+XLSX/XLSM (all sheets including hidden sheets plus cell comments), CSV, EML, DXF,
+JSON, XML, YAML, IDF, LOG, TXT and MD.
+
+- `mode: "inventory"` (default) lists every indexed file with page/sheet counts,
+  hidden Excel sheets, comment/annotation counts, tracked deletions and detected
+  status flags (`SUPERSEDED`, `VOID`, `CANCELLED`, `DRAFT`, `ADDENDUM`, `RFI`,
+  `BULLETIN`, `HOLD`, `REVISION`).
+- `mode: "query"` runs keyword or regex search across all formats simultaneously
+  and returns exact `(path, locator, snippet)` hits.
+
+## General 2D DXF inspection and spatial checks
+
+`inspect_dxf_geometry` opens a DXF layout (default `"Model"`), reports `$INSUNITS`
+and metre conversion, extents, every layer's on/off/frozen state, entity counts,
+true lengths and areas (lines, arcs, circles, bulged polylines, splines, hatches
+and exploded `INSERT` blocks via `virtual_entities`), block counts with `ATTRIB`
+tags, and cleaned `TEXT`/`MTEXT`/`DIMENSION` strings with coordinates.
+
+Optional `spatial_checks` run exact 2D Shapely comparisons between `layer_a` and
+`layer_b` (single layer name or list of layer names):
+- `mode: "overlap"`: interior crossings or area/line overlaps.
+- `mode: "touch"`: 0-distance contacts and overlaps.
+- `mode: "clearance"` with `min_clearance`: pairs separated by less than `min_clearance`.
+- `mode: "containment"`: verifies whether every entity in `layer_a` lies inside
+  the polygon union of `layer_b`.
+
+## Visual and structural revision diff
+
+`diff_engineering_files` compares `path_a` (baseline) against `path_b` (revised):
+- **PDF**: renders `page_a` and `page_b` with `pypdfium2`, overlays changes
+  (red = removed, blue = added, gray = unchanged) directly into the next turn
+  like `view_image`, reports changed `crop_px` regions, and diffs stored text.
+- **IFC**: compares elements by `GlobalId` for added/removed items, class/name/type
+  changes, `Pset_*`/`Qto_*` diffs, and world bounding-box shifts exceeding
+  `ifc_tolerance_mm`.
+- **XLSX / DOCX / DXF / JSON / text**: reports sheet/cell value & formula diffs,
+  paragraph diffs, layer/block/text/length deltas, or structural/unified diffs.
+
+## 3D IFC routing connectivity, slope and property audit
+
+`check_ifc_connectivity` audits selected IFC elements (default
+`IfcDistributionElement`, optional `system_name` filter) by combining explicit
+`IfcRelConnectsPorts` / `IfcRelConnectsElements` edges with 3D surface proximity
+within `gap_tolerance_mm`. It reports connected components (exposing disconnected
+islands), degree-0 isolated elements, degree-1 open ends, per-class world-Z
+elevation bounds (`elevation_by_class` and optional clear-height intrusion
+screening via `forbidden_z_band_m: [z_low_m, z_high_m]`), principal-axis segment
+lengths and slopes (`%` / `deg`, with optional `min_slope_pct` / `max_slope_pct`
+outlier checks), and `Pset_*`/`Qto_*` coverage (including `required_psets` such
+as `"Pset_PipeSegmentCommon.NominalDiameter"`).
+
+## Coordinate-based PDF table, annotation and form extraction
+
+`extract_pdf_tables` extracts 200-dpi character bounding boxes via `pypdfium2`
+(matching `view_image` `crop_px` coordinates), clusters word spans into horizontal
+rows and aligned multi-column tables (`header`, `rows`, `bbox_px`), and also
+returns PDF `/Annots` markup comments and `/AcroForm` field values.
+

@@ -27,10 +27,13 @@ def _slab_footprint(ifc_bytes: bytes, guid: str) -> Polygon:
     slabs = [slab for slab in model.by_type("IfcSlab") if slab.GlobalId == guid]
     if len(slabs) != 1:
         raise InputError("slab_global_id must identify exactly one IfcSlab")
+    from engineering.common.visual_geometry.ifc_geometry import IFC_GEOM_LOCK
+
     settings = ifcopenshell.geom.settings()
     settings.set(settings.USE_WORLD_COORDS, True)
     try:
-        shape = ifcopenshell.geom.create_shape(settings, slabs[0])
+        with IFC_GEOM_LOCK:
+            shape = ifcopenshell.geom.create_shape(settings, slabs[0])
     except RuntimeError as exc:
         raise InputError(f"IFC slab geometry could not be tessellated: {exc}") from exc
     vertices = shape.geometry.verts

@@ -14,7 +14,6 @@ from engineering.structural.diaphragms.panel_connections import check_panel_conn
 from engineering.structural.seismic.equipment_seismic import (
     calculate_asce716_equipment_seismic, calculate_equipment_seismic,
 )
-from engineering.structural.source_claims import review_structural_source_claims
 from engineering.structural.steel_beams.beam_checks import InputError
 from harness import Agent
 
@@ -579,13 +578,6 @@ class StructuralEvidenceAndLoadsTests(unittest.TestCase):
         with self.assertRaisesRegex(InputError, "no rotational resistance"):
             screen_eccentric_steel_bolt_group(data)
 
-    def test_claim_conflicts_units_and_missing_are_not_resolved(self):
-        result = review_structural_source_claims(source_data())
-        self.assertEqual([row["comparison"] for row in result["parameters"]],
-                         ["different_values", "incomparable_units", "single_source_unverified", "missing"])
-        self.assertEqual(result["parameters"][0]["claims"][1]["revision"], "B")
-        self.assertIn("does not read", result["limitations"])
-
     def test_harness_dispatch_and_invalid_input_does_not_write(self):
         class FakeSession:
             def __init__(self, data):
@@ -605,8 +597,7 @@ class StructuralEvidenceAndLoadsTests(unittest.TestCase):
         args = {"input_path": "in.yaml", "output_path": "out.json"}
         for name, data in (("check_panel_connections", panel_data()),
                            ("screen_steel_bolt_group", bolt_data()),
-                           ("calculate_equipment_seismic", seismic_data()),
-                           ("review_structural_source_claims", source_data())):
+                           ("calculate_equipment_seismic", seismic_data())):
             session = FakeSession(data)
             message = asyncio.run(Agent(session).run_tool(name, args))
             self.assertIn("Checker status: partial", message)

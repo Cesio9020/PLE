@@ -5,18 +5,34 @@ from __future__ import annotations
 from copy import deepcopy
 from difflib import SequenceMatcher
 from hashlib import sha256
+from io import BytesIO
 import re
 import zipfile
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape
 
+from engineering.common.package_review import _bounded_zip
 from engineering.common.validation import InputError, check_keys, mapping, sequence, text
 from engineering.common.word_document import create_word_package
-from engineering.electrical.specifications.package import _read_docx
 
 
 _BLOCKS = {"TTL", "TXT", "ITM", "OLI", "LST", "ORG", "RID", "RTL", "DTA"}
 _WORD_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+_W = f"{{{_WORD_NS}}}"
+
+
+def _read_docx(content: bytes) -> list[str]:
+    with zipfile.ZipFile(BytesIO(content)) as archive:
+        members = _bounded_zip(archive)
+        names = [entry.filename for entry in members]
+        if len(set(names)) != len(names):
+            raise ValueError("DOCX has duplicate members")
+        root = ET.fromstring(archive.read("word/document.xml"))
+        body = root.find(_W + "body")
+        if body is None:
+            raise ValueError("DOCX has no document body")
+        return ["".join(node.text or "" for node in paragraph.iter(_W + "t"))
+                for paragraph in body.iter(_W + "p")]
 
 
 def _read_guide(source: bytes) -> tuple[ET.Element, list[dict]]:

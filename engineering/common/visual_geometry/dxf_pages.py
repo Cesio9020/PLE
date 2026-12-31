@@ -155,6 +155,18 @@ def _pdf(pages: list[tuple[float, float, bytes]]) -> bytes:
     return bytes(result)
 
 
+_PDF_TEXT_SUBS = str.maketrans({
+    "\u2300": "DIA ", "\u2205": "DIA ", "\u2265": ">=", "\u2264": "<=",
+    "\u0394": "d", "\u03b4": "d", "\u03a9": "ohm", "\u2126": "ohm",
+    "\u2032": "'", "\u2033": '"', "\u2013": "-", "\u2014": "-", "\u2212": "-",
+})
+
+
+def _pdf_safe_text(value: str) -> bytes:
+    """Replace common engineering Unicode symbols before WinAnsi encoding so rendered DXFs stay legible."""
+    return value.translate(_PDF_TEXT_SUBS).encode("cp1252", "replace")
+
+
 def _page(name: str, recorder: _Recorder, dpi: int) -> tuple[tuple[float, float, bytes], DxfPage] | None:
     texts = _joined(recorder.texts)
     corners = [point for _, paths, *_ in recorder.items for path in paths for point in path]
@@ -194,7 +206,7 @@ def _page(name: str, recorder: _Recorder, dpi: int) -> tuple[tuple[float, float,
     pixels = dpi / 72
     for text, origin, along, height, colour in texts:
         size = height * scale / CAP_HEIGHT
-        shown = text.encode("cp1252", "replace").replace(b"\\", b"\\\\").replace(b"(", b"\\(").replace(b")", b"\\)")
+        shown = _pdf_safe_text(text).replace(b"\\", b"\\\\").replace(b"(", b"\\(").replace(b")", b"\\)")
         out.append(
             f"BT {rgb(colour)} rg /F1 {size:.3f} Tf {along.x:.5f} {along.y:.5f} {-along.y:.5f} {along.x:.5f} "
             f"{place(origin)} Tm ({shown.decode('latin-1')}) Tj ET"
@@ -208,7 +220,7 @@ def _page(name: str, recorder: _Recorder, dpi: int) -> tuple[tuple[float, float,
     return (width, height_pt, "\n".join(out).encode("latin-1", "replace")), page
 
 
-@lru_cache(maxsize=2)
+@lru_cache(maxsize=1)
 def dxf_to_pdf(source: bytes, dpi: int) -> tuple[bytes, tuple[DxfPage, ...], str]:
     """Return a PDF with one page per nonempty layout, page details and the drawing's unit name."""
     with tempfile.TemporaryDirectory() as folder:

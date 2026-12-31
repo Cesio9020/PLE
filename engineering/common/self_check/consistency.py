@@ -6,6 +6,7 @@ from collections import Counter
 from difflib import get_close_matches
 from itertools import product
 import json
+import math
 from pathlib import PurePosixPath
 import re
 from typing import Any
@@ -23,6 +24,38 @@ PROSE = {".docx", ".md", ".pdf", ".txt"}
 def number_index(texts: list[str]) -> set[str]:
     """Return the distinct numbers in some texts, without thousands separators."""
     return {match.group().replace(",", "").lstrip("+") for text in texts for match in NUMBER.finditer(text)}
+
+
+def _table_column_sums(document: Document) -> set[str]:
+    """Return non-summary column sums of numeric columns in `document.tables`."""
+    sums: set[str] = set()
+    summary_re = re.compile(r"^\s*(?:(?:sub|grand)[\s_-]*)?totals?\s*$|^\s*sum\s*$|^\s*overall\s*$", re.I)
+    for table in document.tables:
+        if len(table.rows) < 2:
+            continue
+        summary_rows = {
+            r_idx for r_idx, row in enumerate(table.rows)
+            if any(
+                idx < len(row) and row[idx] not in (None, "") and summary_re.match(str(row[idx]))
+                for idx in range(min(2, len(row)))
+            )
+        }
+        for c_idx in range(min(len(table.header), 60)):
+            nums: list[float] = []
+            non_num = 0
+            for r_idx, row in enumerate(table.rows):
+                if r_idx in summary_rows or c_idx >= len(row) or row[c_idx] in (None, ""):
+                    continue
+                found = measure(row[c_idx])
+                if found is not None:
+                    nums.append(found[0])
+                else:
+                    non_num += 1
+            if len(nums) >= 2 and len(nums) >= 4 * non_num:
+                total = sum(nums)
+                if math.isfinite(total) and abs(total) < 1e15:
+                    sums.add(f"{abs(total):.6f}".rstrip("0").rstrip(".") or "0")
+    return sums
 
 
 def report_numbers(documents: list[Document], known: set[str]) -> list[str]:
@@ -44,7 +77,7 @@ def report_numbers(documents: list[Document], known: set[str]) -> list[str]:
             continue
         for other in documents:
             if other is not document:
-                extra = number_index([other.text]) - known
+                extra = (number_index([other.text]) | _table_column_sums(other)) - known
                 if extra:
                     known |= extra
                     values.clear()

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import csv
 from decimal import Decimal
+from email import policy
+from email.parser import BytesParser
 import hashlib
 import io
 import re
@@ -23,9 +25,15 @@ MAX_ROWS = 2000
 MAX_DOCUMENTS = 60
 MAX_PDF_PAGES = 1500
 MAX_UNCOMPRESSED = 128 * 1024 * 1024
+MAX_EXTENSIONLESS_BYTES = 500_000
 VALUE_WINDOW = 4000
-TEXT_SUFFIXES = {".txt", ".md", ".csv", ".json", ".xml", ".sec", ".html", ".htm"}
+TEXT_SUFFIXES = {
+    ".txt", ".md", ".csv", ".json", ".xml", ".sec", ".html", ".htm",
+    ".yaml", ".yml", ".log", ".idf", ".fds", ".inp", ".dat", ".cfg",
+    ".ini", ".conf", ".out", ".dict", ".foam",
+}
 WORD = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+XLSX_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 
 LABELLED = {"table": "table|tbl", "figure": "figure|fig", "appendix": "appendix|annex", "note": "note",
             "chapter": "chapter"}
@@ -126,39 +134,123 @@ def _has_automatic_numbers(archive: zipfile.ZipFile, root: ElementTree.Element) 
     return False
 
 
+def _pdf_extra_text(reader: Any, pages_read: int) -> list[str]:
+    """Extract PDF markup annotations (/Annots) and AcroForm widget values when present."""
+    extras: list[str] = []
+    for page in reader.pages[:pages_read]:
+        try:
+            annots = page.get("/Annots") or []
+            annot_list = annots.get_object() if hasattr(annots, "get_object") else annots
+            for raw in annot_list or []:
+                obj = raw.get_object() if hasattr(raw, "get_object") else raw
+                if not isinstance(obj, dict):
+                    continue
+                subj = str(obj.get("/Subj", "") or "").strip()
+                contents = str(obj.get("/Contents", "") or "").strip()
+                if subj or contents:
+                    extras.append(f"{subj}: {contents}" if (subj and contents and subj != contents) else (contents or subj))
+        except Exception:  # pylint: disable=broad-exception-caught
+            continue
+    try:
+        fields = reader.get_fields() or {}
+        for fname, field in fields.items():
+            val = field.get("/V") if isinstance(field, dict) else None
+            if val is not None and str(val).strip():
+                extras.append(f"{fname}: {str(val).strip()}")
+    except Exception:  # pylint: disable=broad-exception-caught
+        pass
+    return extras
+
+
 def _document_text(path: str, payload: bytes) -> tuple[str, str | None]:
     """Return searchable text and any reason a missing clause is not conclusive."""
     suffix = PurePosixPath(path).suffix.lower()
     if suffix == ".pdf":
         reader = PdfReader(io.BytesIO(payload))
         pages = [page.extract_text() or "" for _, page in zip(range(MAX_PDF_PAGES), reader.pages)]
+        extras = _pdf_extra_text(reader, len(pages))
         blank = sum(not page.strip() for page in pages)
         gap = (f"only the first {MAX_PDF_PAGES} pages were read" if len(reader.pages) > MAX_PDF_PAGES else
-               f"{blank} of {len(pages)} pages have no extractable text" if blank * 10 > len(pages) else None)
-        return "\n".join(pages), gap
+               f"{blank} of {len(pages)} pages have no extractable text" if blank * 10 > len(pages) and not extras else None)
+        return "\n".join([*pages, *extras]), gap
     if suffix == ".docx":
         with _open_zip(payload) as archive:
+            names = set(archive.namelist())
             root = ElementTree.fromstring(archive.read("word/document.xml"))
             numbered = _has_automatic_numbers(archive, root)
-        lines = []
-        for paragraph in root.iter(f"{WORD}p"):
-            lines.append("".join(
-                (node.text or "") if node.tag == f"{WORD}t" else " "
-                for node in paragraph.iter() if node.tag in (f"{WORD}t", f"{WORD}tab", f"{WORD}br")
-            ))
+            extra_roots = [
+                ElementTree.fromstring(archive.read(member))
+                for member in [
+                    *sorted(n for n in names if re.fullmatch(r"word/(?:header|footer)\d*\.xml", n)),
+                    *(m for m in ("word/footnotes.xml", "word/endnotes.xml", "word/comments.xml") if m in names),
+                ]
+            ]
+
+        def para_str(paragraph: ElementTree.Element) -> str:
+            parts: list[str] = []
+            for node in paragraph.iter():
+                if node.tag == f"{WORD}t":
+                    parts.append(node.text or "")
+                elif node.tag == f"{WORD}delText" and node.text:
+                    parts.append(f" [DEL:{node.text}] ")
+                elif node.tag in (f"{WORD}tab", f"{WORD}br"):
+                    parts.append(" ")
+            return "".join(parts)
+
+        lines = [para_str(paragraph) for paragraph in root.iter(f"{WORD}p")]
+        for extra_root in extra_roots:
+            for paragraph in extra_root.iter(f"{WORD}p"):
+                txt = para_str(paragraph).strip()
+                if txt:
+                    lines.append(txt)
         return "\n".join(lines), "automatic Word numbering is not included in the text" if numbered else None
-    if suffix == ".xlsx":
-        _open_zip(payload).close()
+    if suffix in {".xlsx", ".xlsm"}:
+        comment_lines: list[str] = []
+        with _open_zip(payload) as archive:
+            for member in sorted(
+                n for n in archive.namelist()
+                if re.fullmatch(r"xl/(?:comments\d*|comments/comment\d*|threadedComments/threadedComment\d*)\.xml", n)
+            ):
+                try:
+                    croot = ElementTree.fromstring(archive.read(member))
+                    for cm in croot.findall(f".//{XLSX_NS}comment"):
+                        txt = " ".join("".join(cm.itertext()).split())
+                        if txt:
+                            comment_lines.append(txt)
+                except ElementTree.ParseError:
+                    pass
         workbook = load_workbook(io.BytesIO(payload), read_only=True, data_only=True)
         try:
-            return "\n".join(
+            sheet_lines = [
                 " ".join(str(value) for value in row if value is not None)
                 for worksheet in workbook.worksheets for row in worksheet.iter_rows(values_only=True)
-            ), None
+            ]
+            return "\n".join([*sheet_lines, *comment_lines]), None
         finally:
             workbook.close()
+    if suffix == ".eml":
+        msg = BytesParser(policy=policy.default).parsebytes(payload)
+        hdrs = [f"{k}: {msg.get(k)}" for k in ("Subject", "Date", "From", "To") if msg.get(k)]
+        body_part = msg.get_body(("plain", "html"))
+        body = body_part.get_content() if body_part else ""
+        if body_part and body_part.get_content_type() == "text/html":
+            body = re.sub(r"<[^>]+>", " ", body)
+        return "\n".join([*hdrs, body]), None
+    if suffix == ".dxf":
+        raw = payload.decode("utf-8", errors="replace").splitlines()
+        return "\n".join(val for code, val in zip(raw[::2], raw[1::2]) if code.strip() == "1"), None
+    if suffix == "":
+        if not payload or len(payload) > MAX_EXTENSIONLESS_BYTES or b"\0" in payload[:4096]:
+            raise ValueError("unsupported binary or empty extensionless document")
+        try:
+            payload[:4096].decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError("non-UTF-8 extensionless document") from exc
+        return payload.decode("utf-8-sig", errors="replace"), None
     if suffix not in TEXT_SUFFIXES:
         raise ValueError(f"unsupported document format {suffix or '(none)'}")
+    if b"\0" in payload[:4096]:
+        raise ValueError(f"binary {suffix} document")
     contents = payload.decode("utf-8-sig", errors="replace")
     if suffix in {".xml", ".sec", ".html", ".htm"}:
         contents = re.sub(r"<[^>]+>", " ", contents)
@@ -297,13 +389,13 @@ def review_register(data: object, sources: dict[str, bytes | None]) -> dict[str,
             with _open_zip(payload) as archive:
                 payload = archive.read(name)
         suffix = PurePosixPath(name).suffix.lower()
-        if suffix == ".xlsx":
+        if suffix in {".xlsx", ".xlsm"}:
             sheet = text(register["sheet"], "register.sheet") if "sheet" in register else None
             rows = _sheet_rows(payload, sheet)
         elif suffix == ".csv":
             rows = [list(row) for row in csv.reader(io.StringIO(payload.decode("utf-8-sig"), newline=""))]
         else:
-            raise InputError("register must be an XLSX or CSV file")
+            raise InputError("register must be an XLSX, XLSM or CSV file")
     except InputError:
         raise
     except (ValueError, KeyError, OSError, zipfile.BadZipFile, zlib.error, ElementTree.ParseError, csv.Error) as exc:

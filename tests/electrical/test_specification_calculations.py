@@ -416,17 +416,8 @@ class SpecificationCalculationTests(unittest.TestCase):
                 pass
 
         session = FakeSession()
-        result = asyncio.run(Agent(session).run_tool("calculate_photometric_room",
-                            {"input_path": "calc.yaml", "output_path": "result.json"}))
-        self.assertIn("Wrote", result)
-        self.assertIn("avg_maintained_fc", session.output)
         incomplete = room()
         incomplete["input_watts"] = None
-        session.files["calc.yaml"] = yaml.safe_dump(incomplete).encode()
-        result = asyncio.run(Agent(session).run_tool("calculate_photometric_room",
-                            {"input_path": "calc.yaml", "output_path": "result.json"}))
-        self.assertIn("Wrote", result)
-        self.assertEqual(json.loads(session.output)["missing_inputs"], ["input_watts"])
         project = {
             "rooms": [{"calculation": incomplete, "minimum_average_fc": 1, "max_uniformity": 1,
                        "criteria_evidence": "test"}],

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import posixpath
 from typing import Any, Callable
@@ -11,108 +12,6 @@ from engineering.common.validation import InputError
 from harness_tools.definition import tool
 
 TOOLS = [
-    tool(
-        "review_mep_routes",
-        "Screen caller-supplied orthogonal MEP centerlines, or limited candidate axes extracted from selected "
-        "IFC4 flow segments, for geometric connectivity candidates and optional independently "
-        "transcribed drawing-entry proximity with optional source-image observation records and selected IFC "
-        "port topology, optional port-to-axis-endpoint and selected port-face overlap screens, body vertical-envelope comparisons, and analytic plan-distance row coverage "
-        "in IFC mode; or row coverage, elevation bands, "
-        "candidate AABB overlaps and optional CRAH, headroom, separation, PDU and sprinkler screens "
-        "in caller-supplied centerline mode. "
-        "Inferred IFC axes and proximity do not prove joints or connectivity. "
-        "Not a solid-clash, code or complete routing check. See engineering/mechanical/README.md.",
-        ["input_path", "output_path"],
-        input_path={"type": "string", "description": "Path to MEP routing review YAML."},
-        output_path={"type": "string", "description": "Path for partial JSON report."},
-    ),
-    tool(
-        "analyze_cfd_log",
-        "Summarize selected printed OpenFOAM initial residuals and compare a caller-supplied observed "
-        "period with a supplied plume correlation, flagging missing inputs; pseudo-time is not physical time. "
-        "See engineering/mechanical/README.md.",
-        ["input_path", "output_path"],
-        input_path={"type": "string", "description": "Path to CFD log review YAML."},
-        output_path={"type": "string", "description": "Path for partial JSON report."},
-    ),
-    tool(
-        "review_cfd_configuration",
-        "Compare explicit rules with supported top-level scalar OpenFOAM dictionary entries, flagging missing rule inputs. "
-        "Does not inspect the whole case or establish compliance. See engineering/mechanical/README.md.",
-        ["input_path", "output_path"],
-        input_path={"type": "string", "description": "Path to configuration review YAML."},
-        output_path={"type": "string", "description": "Path for partial JSON report."},
-    ),
-    tool(
-        "review_cfd_mesh",
-        "Compare caller-transcribed mesh identity and turbulence treatments, calculate LES plume "
-        "resolution and optional TKE checks, flagging missing band and TKE inputs. "
-        "Does not verify a RANS run or validate physics. "
-        "See engineering/mechanical/README.md.",
-        ["input_path", "output_path"],
-        input_path={"type": "string", "description": "Path to CFD mesh review YAML."},
-        output_path={"type": "string", "description": "Path for partial JSON report."},
-    ),
-    tool(
-        "estimate_cfd_runtime",
-        "Scale a caller-supplied benchmark and separately track required conditions, time-step and "
-        "Courant margins, flagging missing inputs. Reports serial matrix wall time and uncertainty; not a guaranteed cost. "
-        "See engineering/mechanical/README.md.",
-        ["input_path", "output_path"],
-        input_path={"type": "string", "description": "Path to CFD runtime estimate YAML."},
-        output_path={"type": "string", "description": "Path for partial JSON report."},
-    ),
-    tool(
-        "analyze_fire_timeseries",
-        "Interpolate first observed crossings of caller-supplied temperature-rise criteria in a CSV, "
-        "with explicit time and temperature units and source hash. Flags missing criterion inputs; "
-        "does not infer governance from incomplete criteria. No extrapolation or certification. "
-        "See engineering/mechanical/README.md.",
-        ["input_path", "output_path"],
-        input_path={"type": "string", "description": "Path to fire time-series YAML."},
-        output_path={"type": "string", "description": "Path for partial JSON report."},
-    ),
-    tool(
-        "compare_fire_validation",
-        "Compare a supplied simulation prediction with a test value, signed error, RSS uncertainty "
-        "and supplied acceptance criterion; flags missing inputs and leaves dependent comparisons unevaluated. "
-        "A known-component RSS subtotal is not complete uncertainty when components are missing. "
-        "Amendment documentation is caller-asserted, not verified. "
-        "See engineering/mechanical/README.md.",
-        ["input_path", "output_path"],
-        input_path={"type": "string", "description": "Path to validation comparison YAML."},
-        output_path={"type": "string", "description": "Path for partial JSON report."},
-    ),
-    tool(
-        "review_fire_assembly",
-        "Compare caller-transcribed test, model and certification assembly attributes and source references. "
-        "Optionally identify the model scope and a required-attribute list; missing, different or incomparable "
-        "attributes are flagged, and agreement is unverified. "
-        "See engineering/mechanical/README.md.",
-        ["input_path", "output_path"],
-        input_path={"type": "string", "description": "Path to assembly evidence YAML."},
-        output_path={"type": "string", "description": "Path for partial JSON report."},
-    ),
-    tool(
-        "check_cooling_roof_layout",
-        "Check supplied rectangular tower layouts against equipment and framing zones, "
-        "average support load, intake, obstruction, cell and basin clearances. "
-        "Missing inventories, load inputs or clearance criteria are flagged; independent checks still run. "
-        "Read engineering/mechanical/README.md for scope and limitations.",
-        ["input_path", "output_path"],
-        input_path={"type": "string", "description": "Path to roof layout YAML."},
-        output_path={"type": "string", "description": "Path for partial JSON report."},
-    ),
-    tool(
-        "check_cooling_design",
-        "Check coupled full-fan design and one-cell-out cooling conditions, equipment "
-        "flow limits and supplied average roof-support pressures. Missing support inputs "
-        "are flagged without blocking cooling checks. Read engineering/"
-        "mechanical/README.md for inputs and limitations; not design approval.",
-        ["input_path", "output_path"],
-        input_path={"type": "string", "description": "Path to cooling design-check YAML."},
-        output_path={"type": "string", "description": "Path for partial JSON report."},
-    ),
     tool(
         "check_pcw_flush_hydraulics",
         "Screen one caller-reconstructed cooling-water circuit using a selected flow, explicit velocity "
@@ -126,27 +25,6 @@ TOOLS = [
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to flushing hydraulics YAML."},
         output_path={"type": "string", "description": "Path for JSON report."},
-    ),
-    tool(
-        "check_cooling_plant_limits",
-        "Compare annual cooling-plant makeup and peak coincident demand plus separately "
-        "simulated 24-hour design-day makeup and blowdown against supplied limits. "
-        "Missing limits are flagged without blocking other comparisons. "
-        "Read engineering/mechanical/README.md for YAML and limitations. Does not "
-        "establish design compliance.",
-        ["input_path", "output_path"],
-        input_path={"type": "string", "description": "Path to plant limit-check YAML."},
-        output_path={"type": "string", "description": "Path for partial JSON report."},
-    ),
-    tool(
-        "review_equipment_rental",
-        "Apportion caller-supplied equipment daily rates across circuit activities using 24-hour "
-        "calendar days, merging same-circuit overlap and flagging simultaneous cross-circuit use. "
-        "Missing rates or activity times are flagged while independent calculations continue. "
-        "Does not verify schedule completeness or equipment availability. See engineering/mechanical/README.md.",
-        ["input_path", "output_path"],
-        input_path={"type": "string", "description": "Path to rental review YAML."},
-        output_path={"type": "string", "description": "Path for partial JSON report."},
     ),
     tool(
         "calculate_federal_cooling_lcc",
@@ -205,147 +83,97 @@ TOOLS = [
     ),
     tool(
         "calculate_cooling_tower_lcc",
-        "Calculate the present value of explicitly supplied cooling-system alternatives. "
-        "YAML requires study_years, discount_rate (decimal annual rate), dollar_basis "
-        "('real' or 'nominal'), evidence, and alternatives. Each alternative requires "
-        "id, evidence, initial_cost_usd, periods, and events. Each period requires "
-        "start_year, end_year, electricity_kwh, electricity_usd_per_kwh, water_m3, "
-        "water_usd_per_m3, maintenance_usd, other_usd, and evidence; periods must cover "
-        "every year exactly once. Optional wastewater and demand fields can be omitted "
-        "as complete groups to exclude those charges. Partial or null groups are reported "
-        "as missing; known subtotals remain available while complete present value and "
-        "savings are withheld. Optional basic_alternative_id selects an alternative to "
-        "calculate net savings. "
-        "Each event requires year, kind ('investment', 'replacement', "
-        "'disposal', or 'salvage'), amount_usd, and evidence. Initial costs occur at year 0; annual "
-        "costs and events occur at year end. Use verified values in the stated dollar "
-        "basis, with escalation already reflected in periods. This does not size a "
-        "system, verify costs or establish project compliance.",
+        "Calculate present value and net savings (against optional basic_alternative_id) for explicitly "
+        "supplied cooling-system alternatives over study_years at discount_rate in real or nominal dollars. "
+        "Reads YAML with initial_cost_usd (year 0), contiguous annual periods (electricity, water, "
+        "maintenance, other, and optional wastewater/demand groups), and year-end events (investment, "
+        "replacement, disposal, salvage). Partial/null optional groups retain known subtotals while "
+        "withholding complete PV/savings. Does not size equipment or establish compliance. "
+        "See engineering/mechanical/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to evidence-backed life-cycle cost YAML."},
         output_path={"type": "string", "description": "Path for partial JSON report."},
     ),
+    tool(
+        "analyze_airside_psychrometrics_and_duct",
+        "Analyze ASHRAE moist-air psychrometrics and CRAH coil sensible/total capacity, CHW flow and "
+        "N+1 fan-wall affinity power, duct/plenum/radiator/diesel-exhaust static pressure drop, "
+        "raised-floor perforated tile airflow schedules, and Indirect Evaporative Cooler (IEC) weather-bin "
+        "energy and makeup-water demand. See engineering/mechanical/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to air-side HVAC / psychrometrics / duct YAML."},
+        output_path={"type": "string", "description": "Path for JSON report."},
+    ),
+    tool(
+        "size_heat_exchanger_and_hydronic_loop",
+        "Size counterflow/parallel plate heat exchangers (LMTD/e-NTU, PG25/glycol flows, booster heat pump), "
+        "ASHRAE closed-loop bladder expansion tanks and chilled-water ride-through buffer tanks, "
+        "RDHx/coil balancing valve Cv and authority, and pump affinity-law TAB / suction-lift NPSHa. "
+        "See engineering/mechanical/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to plate HX / hydronic / pump YAML."},
+        output_path={"type": "string", "description": "Path for JSON report."},
+    ),
+    tool(
+        "analyze_water_hammer_and_chemistry",
+        "Analyze pipe-riser transient water hammer (Korteweg wave speed, Joukowsky surge pressure, "
+        "critical reflection time, polytropic bladder surge-vessel sizing) and/or cooling-tower water "
+        "chemistry (APHA 2330 B Langelier LSI, Ryznar RSI, and cycles-of-concentration mass balance). "
+        "See engineering/mechanical/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to water-hammer / cooling-chemistry YAML."},
+        output_path={"type": "string", "description": "Path for JSON report."},
+    ),
+    tool(
+        "analyze_acoustics_and_attenuation",
+        "Compute ISO 9613-2 8-octave-band (63-8000 Hz) outdoor acoustic propagation across multiple "
+        "chillers, generators, louvers and cooling towers with geometric divergence, atmospheric absorption, "
+        "Maekawa barrier diffraction, silencer insertion loss, and IEC 61672 A-weighted property-line dBA. "
+        "See engineering/mechanical/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to outdoor acoustics YAML."},
+        output_path={"type": "string", "description": "Path for JSON report."},
+    ),
+    tool(
+        "check_fire_suppression_and_smoke",
+        "Check NFPA 2001 Annex C clean-agent (FK-5-1-12, HFC-227ea, IG-55, IG-541) enclosure hold time "
+        "and agent mass from door-fan ELA, NFPA 72 VESDA aspirating pipe transport time and hole-dilution "
+        "sensitivity, and NFPA 855 battery-room off-gas LFL exhaust ventilation. See engineering/mechanical/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to clean-agent / VESDA / LFL ventilation YAML."},
+        output_path={"type": "string", "description": "Path for JSON report."},
+    ),
+    tool(
+        "check_pipe_expansion_and_vibration",
+        "Check ASME B31.3 / Kellogg pipe thermal growth, U-loop/L-bend leg sizing, guide spacing and "
+        "anchor friction/bending/pressure thrust, and/or ASHRAE SDOF spring-isolator transmissibility, "
+        "static deflection, floor stiffness ratio and inertia-base mass ratio. See engineering/mechanical/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to pipe expansion / vibration isolation YAML."},
+        output_path={"type": "string", "description": "Path for JSON report."},
+    ),
+    tool(
+        "analyze_thermal_stackup_and_condensation",
+        "Check direct-to-chip GPU cold-plate junction thermal-resistance stack-up (with TIM aging and "
+        "parallel flow maldistribution), cylindrical pipe-insulation minimum thickness against ambient "
+        "dew-point condensation, and closed-loop side-stream filtration turnover/decay. "
+        "See engineering/mechanical/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to cold-plate / condensation / filtration YAML."},
+        output_path={"type": "string", "description": "Path for JSON report."},
+    ),
+    tool(
+        "analyze_economizer_cascade_and_ashrae15",
+        "Check multi-zone DOAS/MAU room pressure-cascade leakage balances, water-side economizer (WSE) "
+        "full/integrated/chiller changeover bins, and ASHRAE 15/34 low-GWP A1/A2L refrigerant RCL charge "
+        "limits and machinery-room emergency exhaust. See engineering/mechanical/README.md.",
+        ["input_path", "output_path"],
+        input_path={"type": "string", "description": "Path to pressure-cascade / WSE / ASHRAE 15 YAML."},
+        output_path={"type": "string", "description": "Path for JSON report."},
+    ),
 ]
 
 async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..., str]) -> str:
-    if name == "review_mep_routes":
-      from engineering.common.validation import mapping, text
-
-      raw = await self.session.read_file(args["input_path"])
-      data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
-      source = text(data["ifc_path"], "ifc_path") if "ifc_path" in data else None
-      output = posixpath.normpath(self.path(args["output_path"]))
-      protected = [args["input_path"]] + ([source] if source is not None else [])
-      observation_raw = None
-      image_paths = []
-      if "drawing_observations" in data:
-          if source is None:
-              raise InputError("drawing_observations requires IFC mode")
-          from engineering.common.visual_geometry.drawing_observations import drawing_source_paths
-
-          options = mapping(data["drawing_observations"], "drawing_observations")
-          observation_path = text(options.get("path"), "drawing_observations.path")
-          observation_raw = await self.session.read_file(observation_path)
-          image_paths = drawing_source_paths(yaml.safe_load(observation_raw.decode("utf-8")))
-          if len(image_paths) > 10:
-              raise InputError("drawing_observations supports at most 10 source images")
-          protected.extend([observation_path, *image_paths])
-      if output in {posixpath.normpath(self.path(path)) for path in protected}:
-          raise InputError("output_path must differ from the input and source paths")
-      if source is not None:
-          from engineering.mechanical.mep_ifc_routes import review_ifc_mep_routes
-          images = None
-          if observation_raw is not None:
-              images = {}
-              size = 0
-              for path in image_paths:
-                  image = await self.session.read_file(self.path(path))
-                  size += len(image)
-                  if size > 30_000_000:
-                      raise InputError("drawing observation images exceed the 30 MB combined limit")
-                  images[path] = image
-          report = review_ifc_mep_routes(data, await self.session.read_file(source), observation_raw, images)
-      else:
-          from engineering.mechanical.mep_routing import review_mep_routes
-          report = review_mep_routes(data)
-      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
-      size = await self.session.write_file(args["output_path"], contents)
-      summary = "Checker status: partial; connectivity and clash candidates require independent review.\n"
-      if source is not None and report["port_topology"] is not None:
-          topology = report["port_topology"]
-          summary += (f"Port topology: {len(topology['ports'])} selected ports; "
-                      f"{len(topology['products_without_ports'])} selected products without ports; "
-                      f"{len(topology['connections'])} IFC port pairs.\n")
-          summary += f"Entry-port comparison: {report['entry_port_comparison']['status']}.\n"
-      if source is not None and report["drawing_observation_review"] is not None:
-          summary += f"Drawing observation review: {report['drawing_observation_review']['status']}.\n"
-      if source is not None and "vertical_envelope" in report:
-          summary += f"Vertical envelope comparison: {report['vertical_envelope']['comparison']}.\n"
-      return clip(f"Wrote {size} bytes to {args['output_path']}\n"
-                  f"{summary}{contents}")
-    if name in {"analyze_cfd_log", "review_cfd_configuration", "review_cfd_mesh", "estimate_cfd_runtime"}:
-      from engineering.common.validation import mapping, text
-      from engineering.mechanical.cfd_review import (
-          analyze_cfd_log, estimate_cfd_runtime, review_cfd_configuration, review_cfd_mesh,
-      )
-
-      raw = await self.session.read_file(args["input_path"])
-      data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
-      source_key = {"analyze_cfd_log": "log_path", "review_cfd_configuration": "dictionary_path"}.get(name)
-      protected = [args["input_path"]]
-      source_path = None
-      if source_key is not None:
-          source_path = text(data.get(source_key), source_key)
-          protected.append(source_path)
-      output = posixpath.normpath(self.path(args["output_path"]))
-      if output in {posixpath.normpath(self.path(path)) for path in protected}:
-          raise InputError("output_path must differ from the input and source paths")
-      if name == "analyze_cfd_log":
-          if source_path is None:
-              raise InputError("log_path is required")
-          report = analyze_cfd_log(data, await self.session.read_file(source_path))
-      elif name == "review_cfd_configuration":
-          if source_path is None:
-              raise InputError("dictionary_path is required")
-          report = review_cfd_configuration(data, await self.session.read_file(source_path))
-      elif name == "review_cfd_mesh":
-          report = review_cfd_mesh(data)
-      else:
-          report = estimate_cfd_runtime(data)
-      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
-      size = await self.session.write_file(args["output_path"], contents)
-      return clip(f"Wrote {size} bytes to {args['output_path']}\n"
-                  "Checker status: partial; sources and engineering applicability require review.\n"
-                  f"{contents}")
-    if name in {"analyze_fire_timeseries", "compare_fire_validation", "review_fire_assembly"}:
-      from engineering.common.validation import mapping, text
-      from engineering.mechanical.fire_validation import (
-          analyze_fire_timeseries, compare_fire_validation, review_fire_assembly,
-      )
-
-      raw = await self.session.read_file(args["input_path"])
-      data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
-      protected = [args["input_path"]]
-      if name == "analyze_fire_timeseries":
-          source_path = text(data.get("series_path"), "series_path")
-          protected.append(source_path)
-      output = posixpath.normpath(self.path(args["output_path"]))
-      if output in {posixpath.normpath(self.path(path)) for path in protected}:
-          raise InputError("output_path must differ from the input and source paths")
-      if name == "analyze_fire_timeseries":
-          report = analyze_fire_timeseries(data, await self.session.read_file(source_path))
-      elif name == "compare_fire_validation":
-          report = compare_fire_validation(data)
-      else:
-          report = review_fire_assembly(data)
-      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
-      size = await self.session.write_file(args["output_path"], contents)
-      coverage = (f" Assembly coverage: {report['coverage']['comparison']}; "
-                  f"missing attributes: {report['coverage']['missing_attributes']}.\n"
-                  if name == "review_fire_assembly" else "")
-      return clip(f"Wrote {size} bytes to {args['output_path']}\n"
-                  "Checker status: partial; sources and engineering applicability require review.\n"
-                  f"{coverage}{contents}")
     if name == "calculate_chiller_eir":
       from engineering.common.validation import check_keys, mapping, text
       from engineering.mechanical.hvac.chiller_eir import calculate_chiller_eir
@@ -355,8 +183,10 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
       keys = {"idf_path", "object_name", "leaving_chilled_water_c", "entering_condenser_water_c", "load_w"}
       check_keys(data, keys, keys | {"small_load_w"}, "input")
       idf_path = text(data["idf_path"], "idf_path")
-      idf_bytes = await self.session.read_file(idf_path)
-      report = calculate_chiller_eir(
+      read_bytes = getattr(self, "read_bytes", self.session.read_file)
+      idf_bytes = await read_bytes(idf_path)
+      report = await asyncio.to_thread(
+          calculate_chiller_eir,
           idf_bytes, text(data["object_name"], "object_name"),
           data["leaving_chilled_water_c"], data["entering_condenser_water_c"],
           data["load_w"], small_load_w=data.get("small_load_w"),
@@ -383,8 +213,9 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
       if "chiller_model" in data:
           chiller_data = mapping(data["chiller_model"], "chiller_model")
           chiller_path = text(chiller_data.get("idf_path"), "chiller_model.idf_path")
-          chiller_bytes = await self.session.read_file(chiller_path)
-      report = calculate_york_tower_annual(data, coefficients, chiller_bytes)
+          read_bytes = getattr(self, "read_bytes", self.session.read_file)
+          chiller_bytes = await read_bytes(chiller_path)
+      report = await asyncio.to_thread(calculate_york_tower_annual, data, coefficients, chiller_bytes)
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)
       return clip(
@@ -393,78 +224,17 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
           "Annual scenario analysis only; verify inputs, assumptions and engineering suitability.\n"
           f"{contents}"
       )
-    if name == "check_cooling_roof_layout":
-      from engineering.mechanical.cooling_towers.roof_layout import check_cooling_roof_layout
-
-      if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
-        raise InputError("output_path must differ from input_path")
-      raw = await self.session.read_file(args["input_path"])
-      report = check_cooling_roof_layout(yaml.safe_load(raw.decode("utf-8")))
-      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
-      size = await self.session.write_file(args["output_path"], contents)
-      return clip(
-          f"Wrote {size} bytes to {args['output_path']}\n"
-          "Checker status: partial\n"
-          "Verify sources and all unchecked design requirements.\n"
-          f"{contents}"
-      )
-    if name == "check_cooling_design":
-      from engineering.common.validation import mapping, text
-      from engineering.mechanical.cooling_towers.design_checks import check_cooling_design
-
-      raw = await self.session.read_file(args["input_path"])
-      data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
-      coefficients = await self.session.read_file(text(data.get("coefficient_path"), "coefficient_path"))
-      chiller = await self.session.read_file(text(data.get("chiller_path"), "chiller_path"))
-      report = check_cooling_design(data, coefficients, chiller)
-      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
-      size = await self.session.write_file(args["output_path"], contents)
-      return clip(
-          f"Wrote {size} bytes to {args['output_path']}\n"
-          "Checker status: partial\n"
-          "Verify sources and all unchecked design requirements.\n"
-          f"{contents}"
-      )
-    if name == "review_equipment_rental":
-      from engineering.mechanical.pcw_flushing.equipment_rental import review_equipment_rental
-
-      if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
-        raise InputError("output_path must differ from input_path")
-      raw = await self.session.read_file(args["input_path"])
-      report = review_equipment_rental(yaml.safe_load(raw.decode("utf-8")))
-      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
-      size = await self.session.write_file(args["output_path"], contents)
-      return clip(f"Wrote {size} bytes to {args['output_path']}\nChecker status: partial\n{contents}")
     if name == "check_pcw_flush_hydraulics":
       from engineering.mechanical.pcw_flushing.hydraulics import check_pcw_flush_hydraulics
 
       if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
         raise InputError("output_path must differ from input_path")
       raw = await self.session.read_file(args["input_path"])
-      report = check_pcw_flush_hydraulics(yaml.safe_load(raw.decode("utf-8")))
+      report = await asyncio.to_thread(check_pcw_flush_hydraulics, yaml.safe_load(raw.decode("utf-8")))
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)
       return clip(f"Wrote {size} bytes to {args['output_path']}\nChecker status: {report['status']}\n"
                   f"Hydraulic screen: {report['hydraulic_screen']}\n{contents}")
-    if name == "check_cooling_plant_limits":
-      from engineering.common.validation import mapping, text
-      from engineering.mechanical.cooling_towers.plant_limits import check_cooling_plant_limits
-
-      raw = await self.session.read_file(args["input_path"])
-      data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
-      annual_path = text(data.get("annual_report_path"), "annual_report_path")
-      day_path = text(data.get("design_day_report_path"), "design_day_report_path")
-      annual = json.loads(await self.session.read_file(annual_path))
-      day = json.loads(await self.session.read_file(day_path))
-      report = check_cooling_plant_limits(data, annual, day)
-      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
-      size = await self.session.write_file(args["output_path"], contents)
-      return clip(
-          f"Wrote {size} bytes to {args['output_path']}\n"
-          "Checker status: partial\n"
-          "Verify sources and all unchecked design requirements.\n"
-          f"{contents}"
-      )
     if name == "calculate_federal_cooling_lcc":
       from engineering.common.validation import mapping, sequence, text
       from engineering.mechanical.cooling_towers.federal_cooling_lcc import calculate_federal_cooling_lcc
@@ -492,7 +262,7 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
           path = text(item["annual_report_path"], f"alternatives[{index}].annual_report_path")
           if path not in annual_reports:
               annual_reports[path] = json.loads(await self.session.read_file(path))
-      report = calculate_federal_cooling_lcc(data, workbook, annual_reports)
+      report = await asyncio.to_thread(calculate_federal_cooling_lcc, data, workbook, annual_reports)
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)
       return clip(
@@ -509,7 +279,7 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
       data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
       workbook_path = text(data.get("workbook_path"), "workbook_path")
       workbook = await self.session.read_file(workbook_path)
-      report = calculate_federal_factor_report(data, workbook)
+      report = await asyncio.to_thread(calculate_federal_factor_report, data, workbook)
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)
       return clip(
@@ -526,7 +296,7 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
       data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
       coefficient_path = text(data.get("coefficient_path"), "coefficient_path")
       coefficients = await self.session.read_file(coefficient_path)
-      report = calculate_york_tower_point(data, coefficients)
+      report = await asyncio.to_thread(calculate_york_tower_point, data, coefficients)
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)
       return clip(
@@ -539,7 +309,7 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
       from engineering.mechanical.cooling_towers.cooling_tower_lcc import calculate_cooling_tower_lcc
 
       raw = await self.session.read_file(args["input_path"])
-      report = calculate_cooling_tower_lcc(yaml.safe_load(raw.decode("utf-8")))
+      report = await asyncio.to_thread(calculate_cooling_tower_lcc, yaml.safe_load(raw.decode("utf-8")))
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)
       return clip(
@@ -547,5 +317,41 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
           "Checker status: partial\n"
           "Discounted listed costs only; verify inputs and engineering suitability.\n"
           f"{contents}"
+      )
+    if name in (
+        "analyze_airside_psychrometrics_and_duct",
+        "size_heat_exchanger_and_hydronic_loop",
+        "analyze_water_hammer_and_chemistry",
+        "analyze_acoustics_and_attenuation",
+        "check_fire_suppression_and_smoke",
+        "check_pipe_expansion_and_vibration",
+        "analyze_thermal_stackup_and_condensation",
+        "analyze_economizer_cascade_and_ashrae15",
+    ):
+      if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
+        raise InputError("output_path must differ from input_path")
+      if name == "analyze_airside_psychrometrics_and_duct":
+        from engineering.mechanical.airside_hvac import analyze_airside_psychrometrics_and_duct as calculate
+      elif name == "size_heat_exchanger_and_hydronic_loop":
+        from engineering.mechanical.hydronic_hx import size_heat_exchanger_and_hydronic_loop as calculate
+      elif name == "analyze_water_hammer_and_chemistry":
+        from engineering.mechanical.surge_and_chemistry import analyze_water_hammer_and_chemistry as calculate
+      elif name == "analyze_acoustics_and_attenuation":
+        from engineering.mechanical.acoustics import analyze_acoustics_and_attenuation as calculate
+      elif name == "check_fire_suppression_and_smoke":
+        from engineering.mechanical.fire_suppression import check_fire_suppression_and_smoke as calculate
+      elif name == "check_pipe_expansion_and_vibration":
+        from engineering.mechanical.pipe_stress_vibration import check_pipe_expansion_and_vibration as calculate
+      elif name == "analyze_thermal_stackup_and_condensation":
+        from engineering.mechanical.thermal_stackup import analyze_thermal_stackup_and_condensation as calculate
+      else:
+        from engineering.mechanical.economizer_cascade_ashrae15 import analyze_economizer_cascade_and_ashrae15 as calculate
+      raw = await self.session.read_file(args["input_path"])
+      report = await asyncio.to_thread(calculate, yaml.safe_load(raw.decode("utf-8")))
+      contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
+      size = await self.session.write_file(args["output_path"], contents)
+      return clip(
+          f"Wrote {size} bytes to {args['output_path']}\n"
+          f"Checker status: {report['status']}\n{contents}"
       )
     raise ValueError(f"unregistered mechanical tool: {name}")

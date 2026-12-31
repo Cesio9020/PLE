@@ -28,8 +28,9 @@ MAX_UNCOMPRESSED = 512 * 1024 * 1024
 MAX_READABILITY_MEMBER = 64 * 1024 * 1024
 MAX_READABILITY_CELLS = 500_000
 # EXPRESS validation of a larger model can outlast the caller's time limit.
-MAX_READABILITY_IFC = 5_000_000
-READABLE_FORMATS = {".xlsx", ".dxf", ".pdf", ".json", ".csv", ".ifc"}
+MAX_READABILITY_IFC = 15_000_000
+READABLE_FORMATS = {".xlsx", ".xlsm", ".docx", ".dxf", ".pdf", ".json", ".csv", ".ifc"}
+WORD_DOC_TAG = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}document"
 # "#N/A" is omitted because schedules use it deliberately.
 WORKBOOK_ERRORS = {"#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#NUM!", "#NULL!"}
 JSON_TYPES = {"object", "array", "string", "number", "integer", "boolean", "null"}
@@ -85,43 +86,93 @@ def _bounded_zip(archive: zipfile.ZipFile) -> list[zipfile.ZipInfo]:
     return members
 
 
-def _workbook_errors(payload: bytes) -> tuple[list[str], bool]:
-    """Return cells holding spreadsheet errors and whether every cell was scanned."""
+def _workbook_errors(payload: bytes) -> tuple[list[str], list[str], bool]:
+    """Return cells holding spreadsheet errors, uncached formulas, and whether every cell was scanned."""
+    has_formula_xml = False
     with zipfile.ZipFile(io.BytesIO(payload)) as nested:
-        _bounded_zip(nested)
+        members = _bounded_zip(nested)
+        for item in members:
+            if item.filename.startswith("xl/worksheets/") and item.filename.endswith(".xml"):
+                if b"<f" in nested.read(item):
+                    has_formula_xml = True
+                    break
     workbook = load_workbook(io.BytesIO(payload), read_only=True, data_only=True)
-    found = []
+    formulas_wb = (
+        load_workbook(io.BytesIO(payload), read_only=True, data_only=False)
+        if has_formula_xml else None
+    )
+    found: list[str] = []
+    uncached: list[str] = []
     scanned = 0
     try:
         for sheet in workbook.worksheets:
             sheet.reset_dimensions()
-            for row in sheet.iter_rows():
-                scanned += len(row)
+            f_sheet = formulas_wb[sheet.title] if formulas_wb and sheet.title in formulas_wb.sheetnames else None
+            if f_sheet is not None:
+                f_sheet.reset_dimensions()
+                row_iter = itertools.zip_longest(sheet.iter_rows(), f_sheet.iter_rows(), fillvalue=())
+            else:
+                row_iter = ((row, ()) for row in sheet.iter_rows())
+            for row, f_row in row_iter:
+                scanned += max(len(row), len(f_row))
                 if scanned > MAX_READABILITY_CELLS:
-                    return found, False
+                    return found, uncached, False
                 found.extend(
                     f"{sheet.title}!{cell.coordinate} {cell.value}" for cell in row
                     if cell.data_type == "e" and cell.value in WORKBOOK_ERRORS
                 )
+                if f_row:
+                    for v_cell, f_cell in itertools.zip_longest(row, f_row):
+                        if f_cell is None:
+                            continue
+                        is_f = f_cell.data_type == "f" or (
+                            isinstance(f_cell.value, str) and f_cell.value.startswith("=")
+                        )
+                        if is_f and (
+                            v_cell is None or (v_cell.value is None and v_cell.data_type != "str")
+                        ):
+                            uncached.append(f"{sheet.title}!{getattr(f_cell, 'coordinate', '?')}")
     finally:
         workbook.close()
-    return found, True
+        if formulas_wb is not None:
+            formulas_wb.close()
+    return found, uncached, True
 
 
 def _ifc_errors(name: str, payload: bytes) -> tuple[list[str], bool]:
-    """Return IFC4 schema issues and whether the model was validated."""
+    """Return IFC4 schema, placeholder, and null-geometry issues and whether validated."""
     schema = re.search(rb"FILE_SCHEMA\s*\(\s*\(\s*'([^']+)'", payload[:65536], re.I)
     if len(payload) > MAX_READABILITY_IFC or (schema and schema.group(1).upper() != b"IFC4"):
         return [], False
     from engineering.common.visual_geometry.ifc_geometry import review_ifc_schema
 
     report = review_ifc_schema({"ifc_path": name, "evidence": "final file check"}, payload)
-    if not report["schema_issue_count"]:
-        return [], True
-    return [
-        f"{name}: IFC EXPRESS validation found {report['schema_issue_count']} issue(s): "
-        + "; ".join(report["schema_issues"][:3])[:1000]
-    ], True
+    issues: list[str] = []
+    if report["schema_issue_count"]:
+        issues.append(
+            f"{name}: IFC EXPRESS validation found {report['schema_issue_count']} issue(s): "
+            + "; ".join(report["schema_issues"][:3])[:1000]
+        )
+    if report["placeholder_name_count"]:
+        samples = ", ".join(item["value"] for item in report["placeholder_names"][:3])
+        issues.append(
+            f"{name}: IFC contains {report['placeholder_name_count']} uninterpolated placeholder string(s) "
+            f"such as {samples}"
+        )
+    geom = report["geometry_summary"]
+    if geom["element_count"] > 0 and geom["elements_without_representation"] > 0:
+        samples = ", ".join(geom["missing_representation_ids"][:5])
+        issues.append(
+            f"{name}: {geom['elements_without_representation']} of {geom['element_count']} physical IFC "
+            f"element(s) have null Representation (no geometry), including {samples}"
+        )
+    elif geom["element_count"] == 0 and geom["building_count"] > 0 and geom["buildings_without_representation"] > 0:
+        samples = ", ".join(geom["missing_building_representation_ids"][:5])
+        issues.append(
+            f"{name}: {geom['buildings_without_representation']} of {geom['building_count']} IfcBuilding "
+            f"entit(ies) have null Representation (no geometry), including {samples}"
+        )
+    return issues, True
 
 
 def review_file_readability(name: str, payload: bytes) -> dict[str, list[str]]:
@@ -136,15 +187,30 @@ def review_file_readability(name: str, payload: bytes) -> dict[str, list[str]]:
     if len(payload) > MAX_READABILITY_MEMBER:
         return {"issues": issues, "unchecked": [name]}
     try:
-        if suffix == ".xlsx":
-            errors, complete = _workbook_errors(payload)
+        if suffix in {".xlsx", ".xlsm"}:
+            errors, uncached, complete = _workbook_errors(payload)
             if errors:
                 issues.append(
                     f"{name}: {len(errors)} spreadsheet error value(s), including "
                     + ", ".join(errors[:3])
                 )
+            if uncached:
+                issues.append(
+                    f"{name}: {len(uncached)} formula cell(s) have no cached result (including "
+                    + ", ".join(uncached[:4])
+                    + "), so automated graders read them as null/empty; recalculate with LibreOffice "
+                    "(soffice --headless --convert-to xlsx) or write computed numeric values"
+                )
             if not complete:
                 unchecked.append(name)
+        elif suffix == ".docx":
+            with zipfile.ZipFile(io.BytesIO(payload)) as doc_zip:
+                _bounded_zip(doc_zip)
+                if "word/document.xml" not in doc_zip.namelist():
+                    raise ValueError("missing word/document.xml")
+                root = ElementTree.fromstring(doc_zip.read("word/document.xml"))
+                if root.tag != WORD_DOC_TAG:
+                    raise ValueError("invalid Word document XML root")
         elif suffix == ".dxf":
             # readfile, unlike read, detects the encoding and binary DXF.
             with tempfile.TemporaryDirectory() as directory:
