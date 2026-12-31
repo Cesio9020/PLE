@@ -1392,10 +1392,13 @@ def drop_thinking(
 def marked(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
   """Returns the messages a Chat Completions call sends.
 
-  For Claude, this is a copy whose system prompt and newest message carry
+  For Claude, this is a copy whose system prompt and newest stable message carry
   `cache_control` (2 of Claude's 4 cache breakpoints), so every turn reads the
   conversation so far from the cache instead of paying for all of it again.
-  The stored conversation stays as it is.
+  When the newest message holds ephemeral `view_image` pixels (which
+  `release_view_images()` removes right after the response), the rolling
+  breakpoint is placed on the preceding stable message so the following turn
+  still gets a prefix-cache hit. The stored conversation stays as it is.
 
   Args:
     messages: The conversation so far.
@@ -1403,10 +1406,20 @@ def marked(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
   Returns:
     `messages` itself for other models, or the marked copy for Claude.
   """
-  if not CACHE_MARK:
+  if not CACHE_MARK or not messages:
     return messages
   out = list(messages)
-  for i in {0, len(out) - 1}:
+  last_idx = len(out) - 1
+  last_content = out[last_idx].get("content")
+  if (
+      last_idx >= 2
+      and isinstance(last_content, list)
+      and any(isinstance(p, dict) and p.get("type") == "image_url" for p in last_content)
+  ):
+    targets = {0, last_idx - 1}
+  else:
+    targets = {0, last_idx}
+  for i in targets:
     m, content = out[i], out[i].get("content")
     if isinstance(content, str) and content:
       out[i] = {
@@ -1417,8 +1430,16 @@ def marked(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
               "cache_control": {"type": "ephemeral"},
           }],
       }
-    elif isinstance(content, list):
-      out[i] = dict(m)
+    elif isinstance(content, list) and content:
+      copied = [dict(part) if isinstance(part, dict) else part for part in content]
+      text_indices = [
+          idx for idx, part in enumerate(copied)
+          if isinstance(part, dict) and part.get("type") == "text" and part.get("text")
+      ]
+      if text_indices:
+        t_idx = text_indices[-1]
+        copied[t_idx] = {**copied[t_idx], "cache_control": {"type": "ephemeral"}}
+      out[i] = {**m, "content": copied}
     else:
       out[i] = {**m, "cache_control": {"type": "ephemeral"}}
   return out

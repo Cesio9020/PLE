@@ -1487,6 +1487,44 @@ class FinalVmAuditFixesTests(unittest.TestCase):
                 self.assertIn("Unread project files reminder:", compacted)
                 self.assertIn("Trap.docx", compacted)
 
+        # 5) Claude Opus 5.6 submission.yaml + marked() multimodal cache breakpoint stability
+        import yaml
+
+        sub_cfg = yaml.safe_load(Path("submission.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(sub_cfg["model_api"], "google-cloud/claude-opus-5-6")
+
+        msgs_with_img = [
+            {"role": "system", "content": "sys prompt"},
+            {"role": "user", "content": "task instruction"},
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "view_image", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "Source image E-101.pdf"},
+            {"role": "user", "content": [
+                {"type": "text", "text": "Source image E-101.pdf"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+            ]},
+        ]
+        with patch("harness.CACHE_MARK", True):
+            marked_img = harness.marked(msgs_with_img)
+            # System prompt (0) and stable tool message (3) carry cache_control; ephemeral image message (4) is untouched
+            self.assertEqual(marked_img[0]["content"][0]["cache_control"], {"type": "ephemeral"})
+            self.assertEqual(marked_img[3]["content"][0]["cache_control"], {"type": "ephemeral"})
+            self.assertNotIn("cache_control", marked_img[4]["content"][0])
+            self.assertNotIn("cache_control", marked_img[4]["content"][1])
+            # Original messages list is never mutated
+            self.assertIsInstance(msgs_with_img[3]["content"], str)
+
+            # Text-only list message at the tail gets cache_control on its last text block
+            msgs_text_list = [
+                {"role": "system", "content": "sys prompt"},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "Source image E-101.pdf"},
+                    {"type": "text", "text": "[Image removed from context; call view_image to inspect it again.]"},
+                ]},
+            ]
+            marked_txt = harness.marked(msgs_text_list)
+            self.assertEqual(marked_txt[1]["content"][-1]["cache_control"], {"type": "ephemeral"})
+            self.assertNotIn("cache_control", msgs_text_list[1]["content"][-1])
+
 
 if __name__ == "__main__":
     unittest.main()
