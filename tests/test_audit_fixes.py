@@ -1487,11 +1487,11 @@ class FinalVmAuditFixesTests(unittest.TestCase):
                 self.assertIn("Unread project files reminder:", compacted)
                 self.assertIn("Trap.docx", compacted)
 
-        # 5) Gemini 4 Carbon submission.yaml + marked() multimodal cache breakpoint stability
+        # 5) Gemini 3.8 Flash submission.yaml + marked() multimodal cache breakpoint stability
         import yaml
 
         sub_cfg = yaml.safe_load(Path("submission.yaml").read_text(encoding="utf-8"))
-        self.assertEqual(sub_cfg["model_api"], "google-cloud/gemini-4-carbon")
+        self.assertEqual(sub_cfg["model_api"], "google-cloud/gemini-3.8-flash")
 
         msgs_with_img = [
             {"role": "system", "content": "sys prompt"},
