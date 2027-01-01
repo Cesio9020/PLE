@@ -28,22 +28,41 @@ def _listed(cells: list[str]) -> str:
     return ", ".join(cells[:SHOWN]) + (f" and {len(cells) - SHOWN} more" if len(cells) > SHOWN else "")
 
 
+def _populated_bounds(sheet: Any) -> tuple[int, int]:
+    """Return true populated (max_row, max_col), ignoring empty full-column/full-row style dimensions."""
+    raw_cells = getattr(sheet, "_cells", None)
+    if isinstance(raw_cells, dict):
+        max_r, max_c = 0, 0
+        for (r, c), cell in raw_cells.items():
+            if cell.value is not None:
+                if r > max_r:
+                    max_r = r
+                if c > max_c:
+                    max_c = c
+        return max_r, max_c
+    return int(sheet.max_row or 0), int(sheet.max_column or 0)
+
+
 def workbook_issues(name: str, payload: bytes) -> list[str]:
     """Return likely mistakes in one .xlsx deliverable, each with example cells."""
     formulas = load_workbook(io.BytesIO(payload))
     values = load_workbook(io.BytesIO(payload), data_only=True)
     issues: list[str] = []
-    if sum(sheet.max_row * sheet.max_column for sheet in formulas.worksheets) > MAX_CELLS:
+    bounds = {sheet.title: _populated_bounds(sheet) for sheet in formulas.worksheets}
+    if sum(r * c for r, c in bounds.values()) > MAX_CELLS:
         return []
     unsaved: list[str] = []
     for sheet in formulas.worksheets:
+        max_r, max_c = bounds[sheet.title]
+        if max_r == 0 or max_c == 0:
+            continue
         results = values[sheet.title]
         where = f"{name}, sheet {sheet.title!r}"
         errors, typed, different, textual, mixed, totals = [], [], [], [], [], []
-        for column in range(1, sheet.max_column + 1):
+        for column in range(1, max_c + 1):
             letter = get_column_letter(column)
-            cells = [sheet.cell(row, column).value for row in range(1, sheet.max_row + 1)]
-            result_cells = [results.cell(row, column) for row in range(1, sheet.max_row + 1)]
+            cells = [sheet.cell(row, column).value for row in range(1, max_r + 1)]
+            result_cells = [results.cell(row, column) for row in range(1, max_r + 1)]
             shown = [cell.value for cell in result_cells]
             is_formula = [isinstance(cell, str) and cell.startswith("=") for cell in cells]
             errors += [
@@ -84,12 +103,12 @@ def workbook_issues(name: str, payload: bytes) -> list[str]:
             if measures < 3 or measures < 0.8 * filled:
                 kinds = {}  # a list of different properties, not a column of one quantity
             mixed += [f"column {letter} ({', '.join(sorted(units))})" for units in kinds.values() if len(units) > 1]
-        for row in range(2, sheet.max_row + 1):
-            label = next((sheet.cell(row, column).value for column in range(1, sheet.max_column + 1)
+        for row in range(2, max_r + 1):
+            label = next((sheet.cell(row, column).value for column in range(1, max_c + 1)
                           if isinstance(sheet.cell(row, column).value, str)), None)
             if not label or label.startswith("=") or not TOTAL.match(label):
                 continue
-            for column in range(1, sheet.max_column + 1):
+            for column in range(1, max_c + 1):
                 stated = sheet.cell(row, column).value
                 if not _is_number(stated):
                     continue

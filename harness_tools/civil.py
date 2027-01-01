@@ -166,9 +166,9 @@ TOOLS = [
     tool(
         "check_mat_foundation",
         "Check a rigid rectangular mat or equipment pad foundation for biaxial soil bearing "
-        "(including 2-D cracked-base partial-contact equilibrium), overturning and sliding factors of "
-        "safety, foundation-to-equipment mass ratio, and vertical/rocking natural frequencies against "
-        "operating RPM/Hz resonance bands. See engineering/civil/README.md.",
+        "(including 2-D cracked-base partial-contact equilibrium), groundwater buoyancy uplift, overturning "
+        "and sliding factors of safety, foundation-to-equipment mass ratio, and vertical/rocking natural "
+        "frequencies against operating RPM/Hz resonance bands. See engineering/civil/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to mat foundation YAML."},
         output_path={"type": "string", "description": "Path for JSON report."},
@@ -176,26 +176,28 @@ TOOLS = [
     tool(
         "check_drilled_pier_lateral",
         "Check drilled shaft / pole / caisson lateral embedment per IBC §1807.3.2 (nonconstrained and "
-        "constrained ground surface) and Broms (1964) ultimate lateral capacity and maximum bending moment "
-        "for short/long cohesive or cohesionless piers. See engineering/civil/README.md.",
+        "constrained ground surface), Broms (1964) ultimate lateral capacity and maximum bending moment, "
+        "and/or FHWA GEC-10 axial compression (alpha/beta skin friction + end bearing) and uplift capacity. "
+        "See engineering/civil/README.md.",
         ["input_path", "output_path"],
-        input_path={"type": "string", "description": "Path to drilled pier lateral YAML."},
+        input_path={"type": "string", "description": "Path to drilled pier YAML."},
         output_path={"type": "string", "description": "Path for JSON report."},
     ),
     tool(
         "solve_pipe_network_hydraulics",
-        "Solve steady-state looped or branched pipe-network hydraulics (Hazen-Williams or Darcy-Weisbach) "
-        "for node HGL, residual pressures, pipe flows and velocities, with optional automatic N-1 single-pipe "
-        "break / sectional-valve isolation sweep. See engineering/civil/README.md.",
+        "Solve steady-state looped or branched pipe-network hydraulics (Hazen-Williams or Darcy-Weisbach, "
+        "with optional pump curves, check valves and fluid SG) for node HGL, residual pressures, pipe flows "
+        "and velocities, plus optional N-1 single-pipe break sweep. See engineering/civil/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to pipe network YAML."},
         output_path={"type": "string", "description": "Path for JSON hydraulic report."},
     ),
     tool(
         "analyze_stormwater_and_hydraulics",
-        "Analyze Rational/SCS-CN stormwater runoff, Modified Puls level-pool detention pond routing with "
-        "multi-stage outlets and optional thermal mixing/cooling, Manning open-channel/swale normal depth "
-        "and riprap D50, and FHWA HDS-5 circular culvert headwater. See engineering/civil/README.md.",
+        "Analyze Rational/SCS-CN stormwater runoff (with optional TR-55/Kirpich Tc and IDF curve), "
+        "Modified Puls level-pool detention pond routing with multi-stage outlets and thermal mixing, "
+        "Manning open-channel/swale or circular gravity sewer normal depth and riprap D50, and FHWA HDS-5 "
+        "circular or box culvert headwater. See engineering/civil/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to stormwater / channel / culvert YAML."},
         output_path={"type": "string", "description": "Path for JSON report."},
@@ -269,6 +271,10 @@ TOOLS = [
 ]
 
 async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..., str]) -> str:
+    read_bytes = getattr(self, "read_bytes", self.session.read_file)
+    if "input_path" in args and "output_path" in args:
+      if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
+        raise InputError("output_path must differ from input_path")
     if name in ("review_footing_stress", "review_staged_consolidation", "review_layered_settlement", "review_wall_footing_stability", "review_spillway"):
       from engineering.civil.geotechnical.footing_stress import review_footing_stress
       from engineering.civil.geotechnical.staged_consolidation import review_staged_consolidation
@@ -278,7 +284,7 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
 
       if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
         raise InputError("output_path must differ from input_path")
-      raw = await self.session.read_file(args["input_path"])
+      raw = await read_bytes(args["input_path"])
       checks = {"review_footing_stress": review_footing_stress,
                 "review_staged_consolidation": review_staged_consolidation,
                 "review_layered_settlement": review_layered_settlement,
@@ -295,7 +301,7 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
 
       if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
         raise InputError("output_path must differ from input_path")
-      raw = await self.session.read_file(args["input_path"])
+      raw = await read_bytes(args["input_path"])
       report = await asyncio.to_thread(review_excavation_support, yaml.safe_load(raw.decode("utf-8")))
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)
@@ -306,14 +312,16 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
 
       if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
         raise InputError("output_path must differ from input_path")
-      raw = await self.session.read_file(args["input_path"])
+      raw = await read_bytes(args["input_path"])
       report = await asyncio.to_thread(review_excavation_uplift, yaml.safe_load(raw.decode("utf-8")))
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)
       return clip(f"Wrote {size} bytes to {args['output_path']}\n"
                   "Partial plug-uplift screen; not an excavation authorization.\n" + contents)
     if name == "check_fill_compaction_acceptance":
-      raw = await self.session.read_file(args["input_path"])
+      if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
+        raise InputError("output_path must differ from input_path")
+      raw = await read_bytes(args["input_path"])
       data = yaml.safe_load(raw.decode("utf-8"))
       report = await asyncio.to_thread(calculate_fill_compaction_acceptance, data)
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
@@ -325,7 +333,9 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
           f"{contents}"
       )
     if name == "check_clay_settlement":
-      raw = await self.session.read_file(args["input_path"])
+      if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
+        raise InputError("output_path must differ from input_path")
+      raw = await read_bytes(args["input_path"])
       data = yaml.safe_load(raw.decode("utf-8"))
       report = await asyncio.to_thread(calculate_primary_consolidation, data)
       self.settlement_input_failures = 0
@@ -341,7 +351,9 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
           f"{contents}"
       )
     if name == "check_footing_settlement_review":
-      raw = await self.session.read_file(args["input_path"])
+      if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
+        raise InputError("output_path must differ from input_path")
+      raw = await read_bytes(args["input_path"])
       data = yaml.safe_load(raw.decode("utf-8"))
       report = await asyncio.to_thread(calculate_footing_settlement_review, data)
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
@@ -389,7 +401,7 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
         from engineering.civil.site_transport.route_crossing import check_route_clearance_and_crossing as calculate
       else:
         from engineering.civil.hydraulics.hazard_setbacks import check_process_hazard_setbacks as calculate
-      raw = await self.session.read_file(args["input_path"])
+      raw = await read_bytes(args["input_path"])
       report = await asyncio.to_thread(calculate, yaml.safe_load(raw.decode("utf-8")))
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)

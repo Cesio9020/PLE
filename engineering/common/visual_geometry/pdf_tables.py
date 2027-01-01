@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import io
+import re
 from typing import Any
 
 from pypdf import PdfReader
@@ -12,7 +13,7 @@ import pypdfium2 as pdfium
 import pypdfium2.raw as pdfium_c
 
 from engineering.common.validation import InputError, number, sequence, text
-from engineering.common.visual_geometry.drawing_images import image_box
+from engineering.common.visual_geometry.drawing_images import MAX_VIEW_PX, image_box
 from engineering.common.visual_geometry.drawing_view import PDFIUM
 from engineering.common.visual_geometry.pdf_pages import PAGE_DPI, page_transform
 
@@ -28,12 +29,15 @@ def _extract_word_spans(page: pdfium.PdfPage, size: tuple[int, int], box: list[i
     spans: list[dict[str, Any]] = []
     cur_chars: list[str] = []
     cur_box = [0.0, 0.0, 0.0, 0.0]
+    last_char_box = [0.0, 0.0, 0.0, 0.0]
+    cur_vertical = False
     prev_h = 0.0
 
     def flush() -> None:
-        nonlocal cur_chars
+        nonlocal cur_chars, cur_vertical
         word = "".join(cur_chars).strip()
         cur_chars = []
+        cur_vertical = False
         if not word:
             return
         x0, y0, x1, y1 = cur_box
@@ -43,13 +47,16 @@ def _extract_word_spans(page: pdfium.PdfPage, size: tuple[int, int], box: list[i
             "text": word,
             "x0": x0, "y0": y0, "x1": x1, "y1": y1,
             "ymid": 0.5 * (y0 + y1),
-            "h": max(1.0, y1 - y0),
+            "h": max(1.0, min(x1 - x0, y1 - y0) if (y1 - y0) > 1.8 * max(1.0, x1 - x0) else (y1 - y0)),
         })
 
     try:
         count = text_page.count_chars()
         for idx in range(count):
-            ch = chr(pdfium_c.FPDFText_GetUnicode(text_page, idx))
+            code = pdfium_c.FPDFText_GetUnicode(text_page, idx)
+            if not (0 < code <= 0x10FFFF):
+                continue
+            ch = chr(code)
             if ch in "\r\n\t ":
                 flush()
                 continue
@@ -66,21 +73,44 @@ def _extract_word_spans(page: pdfium.PdfPage, size: tuple[int, int], box: list[i
             x1 = max(p[0] for p in corners)
             y0 = min(p[1] for p in corners)
             y1 = max(p[1] for p in corners)
+            ch_w = max(1.0, x1 - x0)
             ch_h = max(1.0, y1 - y0)
+            ch_scale = max(ch_w, ch_h, prev_h)
             if cur_chars:
-                same_line = abs(0.5 * (y0 + y1) - 0.5 * (cur_box[1] + cur_box[3])) <= max(ch_h, prev_h) * 0.65
-                gap = x0 - cur_box[2]
-                if not same_line or gap > max(ch_h, prev_h) * 0.55 or gap < -max(ch_h, prev_h) * 0.8:
+                lx0, ly0, lx1, ly1 = last_char_box
+                dx_mid = 0.5 * (x0 + x1) - 0.5 * (lx0 + lx1)
+                dy_mid = 0.5 * (y0 + y1) - 0.5 * (ly0 + ly1)
+                same_horiz = (
+                    not cur_vertical
+                    and dx_mid > 0
+                    and abs(dx_mid) >= 0.8 * abs(dy_mid)
+                    and abs(dy_mid) <= ch_scale * 0.65
+                    and -ch_scale * 0.45 <= (x0 - lx1) <= ch_scale * 0.55
+                )
+                v_gap = max(0.0, y0 - ly1, ly0 - y1)
+                x_band_overlap = min(x1, cur_box[2]) >= max(x0, cur_box[0]) - ch_scale * 0.35
+                same_vert = (
+                    (cur_vertical or len(cur_chars) <= 2)
+                    and abs(dy_mid) > abs(dx_mid)
+                    and x_band_overlap
+                    and v_gap <= ch_scale * 0.85
+                )
+                if same_horiz:
+                    pass
+                elif same_vert:
+                    cur_vertical = True
+                else:
                     flush()
             if not cur_chars:
                 cur_box = [x0, y0, x1, y1]
-                prev_h = ch_h
+                prev_h = max(ch_w, ch_h)
             else:
                 cur_box[0] = min(cur_box[0], x0)
                 cur_box[1] = min(cur_box[1], y0)
                 cur_box[2] = max(cur_box[2], x1)
                 cur_box[3] = max(cur_box[3], y1)
-                prev_h = max(prev_h, ch_h)
+                prev_h = max(prev_h, ch_w, ch_h)
+            last_char_box = [x0, y0, x1, y1]
             cur_chars.append(ch)
         flush()
     finally:
@@ -184,6 +214,28 @@ def _rows_to_tables(rows: list[dict[str, Any]], page_num: int, col_gap: float) -
                 if (r["y0"] - block[-1]["y1"]) > max(60.0, prev_h * 4.5):
                     emit()
             block.append(r)
+        elif block and len(r["cells"]) == 1:
+            # Preserve wrapped continuation lines inside an active multi-column table row
+            # when the single cell sits closely beneath the previous row within one column's X-span.
+            c = r["cells"][0]
+            prev = block[-1]
+            prev_h = max(8.0, prev["y1"] - prev["y0"])
+            gap = r["y0"] - prev["y1"]
+            matching = [
+                pc for pc in prev["cells"]
+                if min(c["x1"], pc["x1"]) >= max(c["x0"], pc["x0"]) - col_gap * 0.5
+            ]
+            if 0.0 <= gap <= max(18.0, prev_h * 1.6) and len(matching) == 1:
+                target = matching[0]
+                target["text"] = (target["text"] + " " + c["text"]).strip()
+                target["x0"] = min(target["x0"], c["x0"])
+                target["x1"] = max(target["x1"], c["x1"])
+                target["y1"] = max(target["y1"], c["y1"])
+                prev["y1"] = max(prev["y1"], c["y1"])
+                prev["x0"] = min(prev["x0"], c["x0"])
+                prev["x1"] = max(prev["x1"], c["x1"])
+            else:
+                emit()
         else:
             emit()
     emit()
@@ -214,12 +266,16 @@ def extract_pdf_tables(
 
     tables: list[dict[str, Any]] = []
     raw_lines_by_page: dict[str, list[str]] = {}
+    raw_lines_truncated_pages: list[int] = []
+    likely_scanned_pages: list[int] = []
+    crop_clamped_from: list[int] | None = None
     with PDFIUM:
         try:
             doc = pdfium.PdfDocument(source)
         except pdfium.PdfiumError as exc:
             raise InputError(f"could not open PDF: {exc}") from exc
         try:
+            doc.init_forms()
             page_count = len(doc)
             if pages is None:
                 selected_pages = list(range(1, min(page_count, MAX_PAGES_DEFAULT) + 1))
@@ -237,13 +293,30 @@ def extract_pdf_tables(
             for pnum in selected_pages:
                 page = doc[pnum - 1]
                 w_px, h_px = (max(1, round(side * PAGE_DPI / 72)) for side in page.get_size())
-                box = image_box(crop_px, (w_px, h_px), "crop_px") if crop_px is not None else None
+                req_crop = crop_px
+                if (
+                    isinstance(crop_px, list)
+                    and len(crop_px) == 4
+                    and all(isinstance(v, int) and not isinstance(v, bool) for v in crop_px)
+                    and 0 <= crop_px[0] < w_px
+                    and 0 <= crop_px[1] < h_px
+                    and crop_px[0] < crop_px[2] <= w_px + MAX_VIEW_PX
+                    and crop_px[1] < crop_px[3] <= h_px + MAX_VIEW_PX
+                    and (crop_px[2] > w_px or crop_px[3] > h_px)
+                ):
+                    crop_clamped_from = list(crop_px)
+                    req_crop = [crop_px[0], crop_px[1], min(crop_px[2], w_px), min(crop_px[3], h_px)]
+                box = image_box(req_crop, [w_px, h_px], "crop_px") if req_crop is not None else None
                 spans = _extract_word_spans(page, (w_px, h_px), box)
+                if not spans:
+                    likely_scanned_pages.append(pnum)
                 rows = _spans_to_rows(spans, row_tol, col_gap)
                 page_tables = _rows_to_tables(rows, pnum, col_gap)
                 for tbl in page_tables:
                     tbl["table_index"] = len(tables) + 1
                     tables.append(tbl)
+                if len(rows) > 200:
+                    raw_lines_truncated_pages.append(pnum)
                 raw_lines_by_page[str(pnum)] = [
                     " | ".join(c["text"] for c in r["cells"]) for r in rows[:200]
                 ]
@@ -277,6 +350,8 @@ def extract_pdf_tables(
                             if not isinstance(obj, dict):
                                 continue
                             contents = str(obj.get("/Contents", "") or "").strip()
+                            if not contents and obj.get("/RC"):
+                                contents = " ".join(re.sub(r"<[^>]+>", " ", str(obj.get("/RC") or "")).split())
                             subj = str(obj.get("/Subj", "") or "").strip()
                             author = str(obj.get("/T", "") or "").strip()
                             subtype = str(obj.get("/Subtype", "") or "").lstrip("/")
@@ -290,7 +365,7 @@ def extract_pdf_tables(
         except Exception:
             pass
 
-    return {
+    out_report: dict[str, Any] = {
         "source_path": pdf_path,
         "source_sha256": hashlib.sha256(source).hexdigest(),
         "page_count": page_count,
@@ -303,3 +378,13 @@ def extract_pdf_tables(
         "form_fields": form_fields[:200],
         "raw_lines_by_page": raw_lines_by_page,
     }
+    if raw_lines_truncated_pages:
+        out_report["raw_lines_truncated_pages"] = raw_lines_truncated_pages
+    if crop_clamped_from is not None:
+        out_report["crop_clamped_from"] = crop_clamped_from
+    if likely_scanned_pages:
+        out_report["likely_scanned_pages"] = likely_scanned_pages
+        out_report["warning"] = (
+            f"No vector text found on page(s) {likely_scanned_pages}; likely scanned PDF — use view_image on close crops."
+        )
+    return out_report

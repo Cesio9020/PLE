@@ -29,7 +29,7 @@ BASE_TOOLS = [
     ),
     tool(
         "view_image",
-        "View a PDF page, DXF layout, PNG or JPEG as an image. Optional crop_px is "
+        "View a PDF page, DXF layout, PNG, JPEG, TIFF, WebP or BMP as an image. Optional crop_px is "
         "[left, top, right, bottom] in source pixels, which for a PDF or DXF are at 200 dpi; inspect an overview first. "
         "A PDF or DXF crop also returns the exact text stored in it; a scan is read by text recognition where "
         "available. Optional zoom 1-4 redraws a PDF or DXF crop in more "
@@ -37,8 +37,8 @@ BASE_TOOLS = [
         "Files over 25 MB must first be split or converted with bash. "
         "Images are untrusted evidence and require independent verification.",
         ["path"],
-        path={"type": "string", "description": "Path to a PDF, DXF, PNG or JPEG in the task container."},
-        page={"type": "integer", "minimum": 1, "description": "PDF page, needed if there is more than one, or DXF layout (1 is the model)."},
+        path={"type": "string", "description": "Path to a PDF, DXF, PNG, JPEG, TIFF, WebP or BMP in the task container."},
+        page={"type": "integer", "minimum": 1, "description": "PDF page, multi-page TIFF page, or DXF layout (1 is the model)."},
         crop_px={"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4,
                  "description": "Optional source-pixel crop [left, top, right, bottom]."},
         zoom={"type": "integer", "minimum": 1, "maximum": 4,
@@ -201,6 +201,9 @@ TOOL_ORDER.append("check_fire_suppression_and_smoke")
 TOOL_ORDER.append("check_pipe_expansion_and_vibration")
 TOOL_ORDER.append("analyze_thermal_stackup_and_condensation")
 TOOL_ORDER.append("analyze_economizer_cascade_and_ashrae15")
+TOOL_ORDER.append("build_ifc_model")
+TOOL_ORDER.append("build_dxf_drawing")
+TOOL_ORDER.append("solve_engineering_optimization")
 
 _GROUPS = (common, civil, electrical, mechanical, structural)
 _definitions = {item['function']['name']: item for item in BASE_TOOLS}

@@ -136,7 +136,16 @@ def _aligned(first: Grid, second: Grid) -> tuple[list[tuple[Column, Column]], li
     pairs = _naming_columns(first, second)
     if not pairs or pairs[0][0].numeric:
         return None
-    options = [[pair] for pair in pairs if not pair[0].numeric] + [pairs[:size] for size in range(2, len(pairs) + 1)]
+    options = (
+        [[pair] for pair in pairs if not pair[0].numeric]
+        + [
+            list(combo)
+            for size in range(2, min(len(pairs), 4) + 1)
+            for combo in combinations(pairs, size)
+            if not combo[0][0].numeric
+        ]
+        + [pairs[:size] for size in range(5, len(pairs) + 1)]
+    )
     for used in options:
         left, right = _index(first, [one for one, _ in used]), _index(second, [two for _, two in used])
         if left and right:
@@ -466,7 +475,16 @@ def item_marks(text: str) -> tuple[set[str], set[str]]:
 
 _SUMMARY_KEY_RE = re.compile(r"^(?:(?:sub|grand)?totals?|sum|overall)$")
 _PLACEHOLDER_CELL_RE = re.compile(r"^\s*(?:tbd|to\s+be\s+determined|todo|to\s+do|fixme|placeholder|\?\?\?+)\s*$", re.I)
+_DRAFT_NOTE_RE = re.compile(
+    r"\(\s*wait[, ]\s*"
+    r"|\b(?:FIXME|TODO)\s*[:\-]"
+    r"|\[\s*(?:TODO|TBD|FIXME|INSERT\b|FILL\b|PLACEHOLDER\b)[^\]]*\]"
+    r"|<+\s*(?:TODO|TBD|FIXME|INSERT\b|FILL\b|PLACEHOLDER\b)[^>]*>+",
+    re.I,
+)
 _GRID_COORD_RE = re.compile(r"^[A-Z]{1,2}[-/]?0?\d{1,2}$", re.I)
+_MARK_ID_RE = re.compile(r"^[A-Za-z]{1,6}[-_]?\d{1,4}[A-Za-z0-9\-]*$")
+_PCT_HEADER_RE = re.compile(r"(?:^|[_\s(\[])(?:pct|percent|percentage)(?:$|[_\s)\]])|\(%\)|\[%\]", re.I)
 _PROSE_NUM_RE = re.compile(r"(?<![\w.,/:#-])[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![\w:]|[.,/-]\d)")
 
 COUNT_WORDS = frozenset({"count", "counts", "quantity", "quantities", "number", "total", "sum"})
@@ -1037,3 +1055,325 @@ def missing_prose_totals(documents: list[Document], prose: set[str]) -> list[str
                     "Ensure companion basis/summary narratives report and match the final table totals"
                 )
     return issues[:6]
+
+
+def draft_note_issues(documents: list[Document]) -> list[str]:
+    """Flag internal draft self-talk or unreplaced author notes left inside deliverable tables or prose."""
+    issues: list[str] = []
+    for doc in documents:
+        table_hits: list[str] = []
+        for table in doc.tables:
+            for r_idx, row in enumerate(table.rows[:MAX_ROWS], 1):
+                for cell in row:
+                    if cell in (None, ""):
+                        continue
+                    text = str(cell).strip()
+                    if _DRAFT_NOTE_RE.search(text):
+                        table_hits.append(f"{table.place} row {r_idx}: {text[:70]!r}")
+                        if len(table_hits) >= 4:
+                            break
+                if len(table_hits) >= 4:
+                    break
+        if table_hits:
+            issues.append(
+                f"{doc.name}: internal draft note or unreplaced placeholder found in table cell(s) "
+                f"({'; '.join(table_hits[:3])}) — replace with clean final engineering text"
+            )
+            continue
+        if PurePosixPath(doc.name).suffix.lower() in {".md", ".docx", ".txt"} and doc.text:
+            match = _DRAFT_NOTE_RE.search(doc.text)
+            if match:
+                span_lo = max(0, match.start() - 20)
+                span_hi = min(len(doc.text), match.end() + 40)
+                snippet = " ".join(doc.text[span_lo:span_hi].split())
+                issues.append(
+                    f"{doc.name}: internal draft note or unreplaced placeholder in text ({snippet!r}) — "
+                    "replace with clean final engineering prose"
+                )
+    return issues[:6]
+
+
+def schedule_logic_issues(documents: list[Document]) -> list[str]:
+    """Check finish >= start, duration consistency, and finish-to-start predecessor timing in schedules."""
+    issues: list[str] = []
+    exclude_time = frozenset({
+        "offset", "lag", "pressure", "temperature", "temp", "voltage", "current", "elevation", "station", "cost",
+    })
+    pred_words = frozenset({
+        "predecessor", "predecessors", "depends", "dependency", "dependencies", "prereq", "prerequisites", "after",
+    })
+    id_words = frozenset({"activity", "task", "step", "id", "item", "stage", "operation"})
+    none_tokens = frozenset({"", "NONE", "N/A", "NA", "-", "—", "0", "NIL", "START", "NULL"})
+
+    for grid in grids(documents, 80):
+        if [c.name for c in grid.columns] == LIST_HEADER or grid.rows < 3:
+            continue
+        start_col = next(
+            (c for c in grid.columns if c.numeric and "start" in c.words and not (c.words & exclude_time)),
+            None,
+        )
+        if start_col is None:
+            continue
+        finish_col = next(
+            (
+                c for c in grid.columns
+                if c is not start_col and c.numeric and bool(c.words & {"finish", "end", "completion"})
+                and not (c.words & exclude_time)
+                and (not start_col.unit or not c.unit or UNITS[start_col.unit][0] == UNITS[c.unit][0])
+            ),
+            None,
+        )
+        if finish_col is None:
+            continue
+        f_scale = UNITS[finish_col.unit][1] / UNITS[start_col.unit][1] if start_col.unit and finish_col.unit else 1.0
+        dur_col = next(
+            (
+                c for c in grid.columns
+                if c not in (start_col, finish_col) and c.numeric and bool(c.words & {"duration", "span"})
+                and (not start_col.unit or not c.unit or UNITS[start_col.unit][0] == UNITS[c.unit][0])
+            ),
+            None,
+        )
+        d_scale = (
+            UNITS[dur_col.unit][1] / UNITS[start_col.unit][1]
+            if dur_col is not None and start_col.unit and dur_col.unit else 1.0
+        )
+        pred_col = next((c for c in grid.columns if not c.numeric and bool(c.words & pred_words)), None)
+        id_col = None
+        for cand in grid.columns:
+            if cand.numeric or cand.free or cand is pred_col or not (cand.words & id_words):
+                continue
+            vals = [str(cand.cells[r]).strip().upper() for r in range(grid.rows) if not _is_summary_row(grid, r) and cand.cells[r] not in (None, "")]
+            if len(vals) >= 3 and len(vals) == len(set(vals)):
+                id_col = cand
+                break
+
+        problems: list[str] = []
+        row_times: dict[int, tuple[float, float, str]] = {}
+        by_id: dict[str, tuple[float, float, str]] = {}
+        dur_records: list[tuple[str, float, float, float]] = []
+
+        for r in range(grid.rows):
+            if _is_summary_row(grid, r):
+                continue
+            sm = measure(start_col.cells[r])
+            fm = measure(finish_col.cells[r])
+            if sm is None or fm is None:
+                continue
+            s_val = sm[0]
+            f_val = fm[0] * f_scale
+            label = (
+                str(id_col.cells[r]).strip()
+                if id_col is not None and id_col.cells[r] not in (None, "")
+                else f"row {r + 1}"
+            )
+            row_times[r] = (s_val, f_val, label)
+            if id_col is not None and id_col.cells[r] not in (None, ""):
+                by_id[str(id_col.cells[r]).strip().upper()] = (s_val, f_val, label)
+            tol = max(1e-5, 1e-4 * max(abs(s_val), abs(f_val), 1.0))
+            if f_val < s_val - tol:
+                problems.append(f"{label} finishes at {f_val:g} before start {s_val:g}")
+            if dur_col is not None:
+                dm = measure(dur_col.cells[r])
+                if dm is not None and dm[0] >= 0:
+                    dur_records.append((label, s_val, f_val, dm[0] * d_scale))
+
+        if dur_records:
+            exact_matches = sum(
+                1 for _, s_v, f_v, d_v in dur_records
+                if abs((f_v - s_v) - d_v) <= max(1e-3, 0.01 * max(abs(d_v), 1.0))
+            )
+            strict_exact = len(dur_records) >= 3 and exact_matches >= 0.75 * len(dur_records)
+            for label, s_v, f_v, d_v in dur_records:
+                dtol = max(1e-3, 0.01 * max(abs(d_v), 1.0))
+                span = f_v - s_v
+                if span >= -1e-5 and span < d_v - dtol:
+                    problems.append(f"{label} span ({span:g}) is shorter than duration ({d_v:g})")
+                elif strict_exact and abs(span - d_v) > dtol:
+                    problems.append(f"{label} finish - start ({span:g}) != duration ({d_v:g})")
+
+        if id_col is not None and pred_col is not None and by_id:
+            parsed_preds: list[tuple[int, list[str]]] = []
+            valid_refs = 0
+            for r in row_times:
+                raw_p = str(pred_col.cells[r] or "").strip()
+                if raw_p.upper() in none_tokens:
+                    continue
+                toks = [t.strip() for t in re.split(r"[,;\s]+", raw_p) if t.strip() and t.strip().upper() not in none_tokens]
+                parsed_preds.append((r, toks))
+                valid_refs += sum(1 for t in toks if t.upper() in by_id)
+            for r, toks in parsed_preds:
+                s_val, _, label = row_times[r]
+                own_id = str(id_col.cells[r]).strip().upper()
+                for tok in toks:
+                    utok = tok.upper()
+                    if utok in by_id:
+                        _, p_fin, p_label = by_id[utok]
+                        if utok == own_id:
+                            problems.append(f"{label} lists itself as predecessor")
+                        elif s_val < p_fin - max(1e-5, 1e-4 * max(abs(p_fin), 1.0)):
+                            problems.append(f"{label} starts at {s_val:g} before predecessor {p_label} finishes at {p_fin:g}")
+                    elif valid_refs >= 2 and not re.search(r"(?:FS|SS|FF|SF)\b|[+-]\d", utok, re.I):
+                        problems.append(f"{label} cites unknown predecessor {tok!r}")
+
+        if problems:
+            issues.append(
+                f"{grid.name} schedule logic error(s): " + "; ".join(problems[:SHOWN])
+                + (f"; and {len(problems) - SHOWN} more" if len(problems) > SHOWN else "")
+            )
+    return issues[:6]
+
+
+def percent_scale_anomalies(documents: list[Document]) -> list[str]:
+    """Flag *_pct / (%) numeric columns holding unformatted small fractions (e.g. 0.095 instead of 9.5)."""
+    issues: list[str] = []
+    tiny_pct_subjects = frozenset({
+        "drift", "thd", "slip", "strain", "slope", "grade", "carbon", "sulfur", "moisture", "impurity",
+    })
+    for grid in grids(documents, 80):
+        if [c.name for c in grid.columns] == LIST_HEADER:
+            continue
+        for col in grid.columns:
+            if not col.numeric or col.free or (col.words & tiny_pct_subjects):
+                continue
+            if not _PCT_HEADER_RE.search(col.name):
+                continue
+            if any("%" in str(cell) for cell in col.cells if cell not in (None, "")):
+                continue
+            pos_vals: list[float] = []
+            for r in range(grid.rows):
+                if _is_summary_row(grid, r) or col.cells[r] in (None, ""):
+                    continue
+                m = measure(col.cells[r])
+                if m is not None and m[0] > 0:
+                    pos_vals.append(m[0])
+            if len(pos_vals) >= 2 and all(0.005 <= v < 0.5 for v in pos_vals):
+                sample = pos_vals[0]
+                issues.append(
+                    f"{grid.name}, column {col.name}: values are small decimal fractions ({sample:g}, ...) without '%'. "
+                    f"Confirm whether the schema/formulas expect percentage points ({sample * 100:g}) or decimal fractions ({sample:g})"
+                )
+    return issues[:6]
+
+
+def dxf_schedule_conflicts(documents: list[Document]) -> list[str]:
+    """Flag deliverable DXF drawings that include many item marks from a companion schedule table yet omit others."""
+    dxf_docs = [doc for doc in documents if doc.name.lower().endswith(".dxf") and doc.text.strip()]
+    if not dxf_docs:
+        return []
+    dxf_key_sets: list[tuple[Document, set[str]]] = []
+    for doc in dxf_docs:
+        tokens = {item_key(tok) for tok in re.findall(r"[A-Za-z]{1,6}[-_]?\d{1,4}[A-Za-z0-9\-]*", doc.text)}
+        if len(tokens) >= 3:
+            dxf_key_sets.append((doc, tokens))
+    if not dxf_key_sets:
+        return []
+
+    issues: list[str] = []
+    for grid in grids(documents, 80):
+        if grid.name.lower().split(" (", 1)[0].endswith(".dxf"):
+            continue
+        if [c.name for c in grid.columns] == LIST_HEADER or grid.rows < 4:
+            continue
+        id_col = grid.columns[0]
+        if id_col.numeric or id_col.free:
+            continue
+        marks: dict[str, str] = {}
+        code_like = 0
+        unique = True
+        for r in range(grid.rows):
+            if _is_summary_row(grid, r) or not id_col.keys[r]:
+                continue
+            raw = str(id_col.cells[r]).strip()
+            if id_col.keys[r] in marks:
+                unique = False
+                break
+            marks[id_col.keys[r]] = raw
+            if _MARK_ID_RE.match(raw):
+                code_like += 1
+        if not unique or len(marks) < 4 or code_like < 0.8 * len(marks):
+            continue
+        for doc, dxf_keys in dxf_key_sets:
+            shared = set(marks) & dxf_keys
+            missing = set(marks) - dxf_keys
+            if len(shared) >= max(3, int(0.4 * len(marks))) and 1 <= len(missing) <= int(0.6 * len(marks)):
+                missing_labels = [marks[k] for k in sorted(missing)[:6]]
+                issues.append(
+                    f"{doc.name} contains {len(shared)} of {len(marks)} {id_col.name} mark(s) from {grid.name} "
+                    f"but omits {', '.join(missing_labels)}"
+                    + (f" and {len(missing) - 6} more" if len(missing) > 6 else "")
+                )
+    return issues[:6]
+
+
+_NONFINITE_CELL_RE = re.compile(r"^\s*(?:[+-]?(?:nan|inf|infinity)|#(?:div/0!|num!|value!|ref!|name\?))\s*$", re.I)
+_PASS_VERDICT_RE = re.compile(r"^\s*(?:pass(?:ed|es)?|ok|acceptable|adequate|compliant|satisf(?:ied|actory))\s*$", re.I)
+_DCR_HEADER_RE = re.compile(
+    r"^(?:dcr|u[._]?c|demand[_\s/]+capacity(?:[_\s]+ratio)?|utilization(?:[_\s]+ratio)?|interaction[_\s]+ratio)$",
+    re.I,
+)
+_DCR_PCT_HEADER_RE = re.compile(r"^(?:dcr|utilization)[_\s]*(?:pct|percent|\(%\))$", re.I)
+_FS_ACTUAL_RE = re.compile(r"^(?:fs|fos|factor[_\s]+of[_\s]+safety|safety[_\s]+factor)(?:[_\s]+actual)?$", re.I)
+_FS_REQ_RE = re.compile(r"^(?:min|req|required|target|allowable)[_\s]+(?:fs|fos|factor[_\s]+of[_\s]+safety|safety[_\s]+factor)$", re.I)
+_VERDICT_HEADER_RE = re.compile(r"\b(?:status|pass[_\s/]*fail|result|verdict|compliance|adequacy|check)\b", re.I)
+
+
+def physics_status_contradictions(documents: list[Document]) -> list[str]:
+    """Flag non-finite NaN/Inf table cells and quantitative DCR/FS violations marked PASS/OK."""
+    issues: list[str] = []
+    for grid in grids(documents, 80):
+        if [c.name for c in grid.columns] == LIST_HEADER or grid.rows < 1:
+            continue
+        id_col = grid.columns[0]
+        # 1) Non-finite / spreadsheet-error strings in any table cell
+        bad_nf: list[str] = []
+        for col in grid.columns:
+            for r, cell in enumerate(col.cells):
+                if isinstance(cell, str) and _NONFINITE_CELL_RE.match(cell):
+                    row_lbl = str(id_col.cells[r]).strip() or f"row {r + 1}"
+                    bad_nf.append(f"{row_lbl}.{col.name}={cell.strip()}")
+                elif isinstance(cell, float) and not math.isfinite(cell):
+                    row_lbl = str(id_col.cells[r]).strip() or f"row {r + 1}"
+                    bad_nf.append(f"{row_lbl}.{col.name}={cell}")
+        if bad_nf:
+            issues.append(f"{grid.name} contains non-finite or error value(s): {', '.join(bad_nf[:6])}")
+
+        verdict_cols = [c for c in grid.columns if not c.numeric and _VERDICT_HEADER_RE.search(c.name)]
+        if not verdict_cols:
+            continue
+        v_col = verdict_cols[0]
+        dcr_cols = [c for c in grid.columns if _DCR_HEADER_RE.match(c.name.strip())]
+        dcr_pct_cols = [c for c in grid.columns if _DCR_PCT_HEADER_RE.match(c.name.strip())]
+        fs_cols = [c for c in grid.columns if _FS_ACTUAL_RE.match(c.name.strip())]
+        fs_req_cols = [c for c in grid.columns if _FS_REQ_RE.match(c.name.strip())]
+
+        contradictions: list[str] = []
+        for r in range(grid.rows):
+            if _is_summary_row(grid, r):
+                continue
+            verdict_txt = str(v_col.cells[r] or "").strip()
+            if not _PASS_VERDICT_RE.match(verdict_txt):
+                continue
+            row_lbl = str(id_col.cells[r]).strip() or f"row {r + 1}"
+            for dc in dcr_cols:
+                m = measure(dc.cells[r])
+                if m is not None and "%" not in str(dc.cells[r]) and 1.005 < m[0] < 20.0:
+                    contradictions.append(f"{row_lbl} ({dc.name}={m[0]:g} > 1.0 but {v_col.name}={verdict_txt!r})")
+            for dpc in dcr_pct_cols:
+                m = measure(dpc.cells[r])
+                if m is not None and m[0] > 100.5:
+                    contradictions.append(f"{row_lbl} ({dpc.name}={m[0]:g}% > 100% but {v_col.name}={verdict_txt!r})")
+            if fs_cols and fs_req_cols:
+                m_fs = measure(fs_cols[0].cells[r])
+                m_req = measure(fs_req_cols[0].cells[r])
+                if m_fs is not None and m_req is not None and m_req[0] > 0 and 0 < m_fs[0] < m_req[0] * 0.995:
+                    contradictions.append(
+                        f"{row_lbl} ({fs_cols[0].name}={m_fs[0]:g} < {fs_req_cols[0].name}={m_req[0]:g} "
+                        f"but {v_col.name}={verdict_txt!r})"
+                    )
+        if contradictions:
+            issues.append(
+                f"{grid.name} marks failing demand/safety checks as passing: "
+                + "; ".join(contradictions[:5])
+            )
+    return issues[:8]

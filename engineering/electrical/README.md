@@ -828,6 +828,10 @@ reverse direction reverses the sign.
 Negative calculated tension is rejected because the taut-cable model does not
 describe slack or a controlled descent.
 
+For an exact vertical circular elbow integrating tangential and radial gravity
+forces (Southwire / Rifenburg ODE), use `kind: vertical_bend_exact` with
+`forward_transition` in `horiz_to_up`, `down_to_horiz`, `up_to_horiz`, or
+`horiz_to_down` (and optional top-level `cable_count` in `1..4`, default `3`).
 For an explicitly approximate vertical elbow, use
 `kind: vertical_bend_approx` with `angle_deg`, `radius_in`, `friction` and
 `evidence`, as for a horizontal `bend`. It uses the exponential bend
@@ -919,9 +923,12 @@ requires complete voltage-drop inputs and explicitly rejects incomplete ones.
 ## Arc-flash incident energy and NFPA 70E PPE (IEEE 1584)
 
 `calculate_arc_flash_ieee1584` evaluates bus-by-bus arcing current (100% and
-85% reduced), incident energy ($\text{cal/cm}^2$ and $\text{J/cm}^2$),
+reduced), incident energy ($\text{cal/cm}^2$ and $\text{J/cm}^2$),
 arc-flash boundary ($1.2\text{ cal/cm}^2$), and NFPA 70E PPE categories using
-IEEE 1584-2002 (0.208–15 kV) and Ralph Lee (>15 kV).
+IEEE 1584-2002 (default `edition: "2002"`), IEEE 1584-2018 (`edition: "2018"`
+with `electrode_config` in `VCB`, `VCBB`, `HCB`, `VOA`, `HOA`, optional
+`enclosure_h_mm`/`enclosure_w_mm`/`enclosure_d_mm` Table 6–7 correction factor,
+and `max_arc_duration_s`), and Ralph Lee (>15 kV).
 
 ```yaml
 study_id: AF-HALL-1
@@ -943,7 +950,8 @@ buses:
 `check_harmonics_and_protection` provides `ieee519_harmonics` (PCC voltage &
 current THD/TDD vs. IEEE 519-2022 Tables 1–2, transformer K-factor, passive
 filter sizing & parallel resonance), `relay_coordination` (IEEE C37.112 / IEC
-60255 50/51 TCC CTI sweep + 87T CT mismatch & inrush restraint), and
+60255 50/50ST(LSIG)/51 TCC CTI sweep, 87T CT mismatch & inrush restraint, and
+IEEE C57.13 `ct_saturation` AC & DC-offset burden checks), and
 `spd_cascade` (UL 1449 MCOV, VPR, $I_n$ and SCCR verification).
 
 ```yaml
@@ -972,9 +980,11 @@ spd_cascade:
 ## UPS battery string, DC feeder sizing & UPS/DRUPS TCO
 
 `size_ups_battery_and_dc_feeder` provides `battery_dc_sizing` (IEEE 485/1184
-VRLA/Li-ion string count with aging/temp margins, EOD current, and 2-way DC
-feeder voltage drop to inverter cutoff) and `ups_tco_comparison` (part-load
-efficiency curve, heat rejection, battery replacement schedule, and NPV TCO).
+VRLA/Li-ion string count for constant kW or stepped `duty_cycle_steps`,
+`charger_recharge_hours` charger output sizing, `overcharge_amps_per_string`
+hydrogen evolution, EOD current, and 2-way DC feeder voltage drop to inverter
+cutoff) and `ups_tco_comparison` (part-load efficiency curve, heat rejection,
+battery replacement schedule, and NPV TCO).
 
 ```yaml
 system_id: UPS-A1

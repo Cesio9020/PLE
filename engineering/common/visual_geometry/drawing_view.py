@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from io import BytesIO
+import math
 from threading import Lock
 from typing import Any, NamedTuple
 
@@ -10,11 +11,13 @@ import numpy as np
 from PIL import Image
 
 from engineering.common.validation import InputError
-from engineering.common.visual_geometry.drawing_images import encode_view, image_box, inspect_image, prepare_image_view
+from engineering.common.visual_geometry.drawing_images import (
+    MAX_VIEW_PX, encode_view, flatten_alpha, image_box, open_normalized_image, prepare_image_view_pil,
+)
 from engineering.common.visual_geometry.dxf_pages import dxf_notes, dxf_to_pdf, is_dxf
 from engineering.common.visual_geometry.page_lines import START_RADIUS, TOUCH, shape_notes, trace_line, trace_notes
 from engineering.common.visual_geometry.pdf_pages import (
-    PAGE_DPI, is_pdf, page_gray, page_notes, page_shapes, page_strokes, prepare_page_view,
+    PAGE_DPI, is_pdf, page_gray, page_notes, page_shapes, page_strokes, prepare_page_view_pil,
 )
 from engineering.common.visual_geometry.raster_lines import raster_segments
 from engineering.common.visual_geometry.template_match import (
@@ -51,11 +54,8 @@ def _gray(source: bytes, metadata: dict[str, Any], paged: bool, area: list[int])
     if paged:
         with PDFIUM:
             return page_gray(source, metadata["page"], area)
-    with Image.open(BytesIO(source)) as image:
-        view = image.crop(area).convert("RGBA")
-        background = Image.new("RGBA", view.size, "white")
-        background.alpha_composite(view)
-        return np.asarray(background.convert("L"), dtype=np.float32)
+    image = open_normalized_image(source, page=metadata.get("page"))
+    return np.asarray(flatten_alpha(image.crop(area)).convert("L"), dtype=np.float32)
 
 
 def _scanned_trace(
@@ -124,7 +124,7 @@ def _similar(source: bytes, metadata: dict[str, Any], symbol: object, paged: boo
         entries.append(f"{label} [{x:.0f},{y:.0f}] {score:.2f}" + (f" {note}" if note else ""))
     listed = "; ".join(entries)
     scope = (
-        "It also tried every 15 degrees, sizes from 0.7 to 1.45 times and mirror images; those matches are always listed as "
+        "It also tried every 7.5 degrees, sizes from 0.55 to 1.7 times and mirror images; those matches are always listed as "
         "possible. " if thorough else
         "This area is too large to try other angles and sizes; use crops of about 2000 x 2000 px for that. "
     )
@@ -139,13 +139,16 @@ def _similar(source: bytes, metadata: dict[str, Any], symbol: object, paged: boo
 def drawing_view(
     path: str, source: bytes, page: object = None, crop_px: object = None, zoom: int = 1, grid: bool = False,
     marks_px: object = None, trace_from: object = None, trace_gap_px: float = 0, find_like_px: object = None,
+    clamp_crop: bool = False,
 ) -> DrawingView:
-    return _drawing_view(path, source, page, crop_px, zoom, grid, marks_px, trace_from, trace_gap_px, find_like_px)
+    return _drawing_view(
+        path, source, page, crop_px, zoom, grid, marks_px, trace_from, trace_gap_px, find_like_px, clamp_crop,
+    )
 
 
 def _drawing_view(
     path: str, source: bytes, page: object, crop_px: object, zoom: int, grid: bool,
-    marks_px: object, trace_from: object, trace_gap_px: float, find_like_px: object,
+    marks_px: object, trace_from: object, trace_gap_px: float, find_like_px: object, clamp_crop: bool = False,
 ) -> DrawingView:
     layouts, units, texts = None, "", None
     pdf = source
@@ -158,25 +161,49 @@ def _drawing_view(
     paged = layouts is not None or is_pdf(source)
     if paged:
         with PDFIUM:
-            metadata, clean = prepare_page_view(pdf, page, crop_px, zoom, texts)
+            metadata, clean_image = prepare_page_view_pil(pdf, page, crop_px, zoom, texts, clamp_crop=clamp_crop)
+        clean = encode_view(clean_image)
         notes = (dxf_notes(layouts, metadata["page"], units) if layouts else "") + page_notes(metadata)
-        # Also treat hybrid PDFs (scanned raster image with only a sparse title/stamp text layer) as scans.
-        scan = (not metadata["text_lines"]) or (
-            bool(metadata.get("has_raster_scan")) and len(metadata["text_lines"]) <= 12
+        static_count = metadata.get("static_text_count", len(metadata["text_lines"]))
+        # Treat empty-text scans, hybrid raster+stamp PDFs, and pre-OCR'd invisible-text scans as scans.
+        scan = (
+            (static_count == 0 and not metadata["text_lines"])
+            or (bool(metadata.get("has_raster_scan")) and static_count <= 12)
+            or bool(metadata.get("invisible_ocr_layer"))
         )
     else:
-        if page not in (None, 1):
-            raise InputError("page applies only to PDF and DXF files")
-        inspect_image(source)
-        metadata, clean = prepare_image_view(source, crop_px, zoom)
-        notes, scan = "", True
+        metadata, clean_image = prepare_image_view_pil(source, crop_px, zoom, page=page, clamp_crop=clamp_crop)
+        clean = encode_view(clean_image)
+        notes_parts: list[str] = []
+        if metadata.get("page_count", 1) > 1:
+            notes_parts.append(f"Multi-page image page {metadata['page']} of {metadata['page_count']}.")
+        cbox = metadata["crop_px"]
+        cw, ch = cbox[2] - cbox[0], cbox[3] - cbox[1]
+        reduction = max(cw, ch) / MAX_VIEW_PX
+        if reduction > 1.05:
+            step = MAX_VIEW_PX - 100
+            columns, rows = (max(1, math.ceil((side - 100) / step)) for side in (cw, ch))
+            notes_parts.append(
+                f"This image is reduced {reduction:.1f} times, so small text and symbols are unreliable. "
+                f"Read values from crops of at most {MAX_VIEW_PX} px per side; full coverage takes "
+                f"{columns} x {rows} crops at {step} px steps."
+            )
+        notes = " ".join(notes_parts)
+        scan = True
     size, box = metadata["source_size_px"], metadata["crop_px"]
     drawing = layouts is not None or max(size) >= LARGE_SHEET_PX
     if paged and drawing:
         with PDFIUM:
             shapes = shape_notes(page_shapes(pdf, metadata["page"], box))
         notes += f"\n{shapes}" if shapes else ""
-    detailed = (box[2] - box[0]) <= metadata["view_size_px"][0] * 1.05
+    max_ocr_ratio = 1.35 if (crop_px is not None or not drawing) else 1.05
+    detailed = (box[2] - box[0]) <= metadata["view_size_px"][0] * max_ocr_ratio
+    if scan and not detailed:
+        notes += (
+            "\nNote: this view has no exact vector text (scanned, stroked/SHX lettering, or pre-OCR scan) and "
+            "exceeds full-detail OCR resolution, so automatic OCR/second-reading was skipped; crop <= 1800 px "
+            "per side to transcribe small labels."
+        )
 
     marks: list[Mark] = []
     if marks_px is not None:
@@ -214,8 +241,7 @@ def _drawing_view(
         notes += "\n" + trace_notes(trace, gap, PAGE_DPI, scanned)
     contents = clean
     if grid or marks or trace:
-        with Image.open(BytesIO(clean)) as opened:
-            image = opened.convert("RGB")
+        image = clean_image.convert("RGB")
         if trace:
             image = draw_trace(image, box, trace["segments"])
         if grid:

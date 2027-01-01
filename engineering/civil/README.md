@@ -663,7 +663,8 @@ foundation on an elastic Winkler soil bed for:
 - biaxial bearing pressure (exact full-contact inside the kern, closed-form
   uniaxial uplift, and 40×40 numerical cracked-base equilibrium for biaxial
   partial contact) and minimum contact area,
-- overturning and sliding factors of safety per load case,
+- overturning, sliding, and optional groundwater buoyancy (`submerged_depth_ft`,
+  `min_buoyancy_fs`, and `load_height_above_base_ft`) factors of safety per load case,
 - concrete-to-equipment mass ratio (`W_mat / W_equip_operating`), and
 - uncoupled vertical and rocking rigid-body natural frequencies vs. operating
   RPM/Hz resonance avoidance bands (`dynamic_kz_pci` + `operating_rpm` or
@@ -698,12 +699,14 @@ damping, frost depth, and reinforcement design require independent verification.
 
 ## Drilled pier / shaft lateral embedment (IBC & Broms)
 
-`check_drilled_pier_lateral` provides two lateral foundation blocks (supply at
+`check_drilled_pier_lateral` provides three foundation blocks (supply at
 least one): `ibc_embedment` (IBC §1807.3.2.1 nonconstrained Eq. 18-1 and
 §1807.3.2.2 constrained Eq. 18-2/18-3 embedment depth with automatic depth
-iteration for $S_1$ at $d/3$ or $S_3$ at $d$) and `broms_lateral` (Broms 1964
+iteration for $S_1$ at $d/3$ or $S_3$ at $d$), `broms_lateral` (Broms 1964
 ultimate lateral capacity and max moment for short/long cohesive clay or
-cohesionless sand piers, free- or fixed-head).
+cohesionless sand piers, free- or fixed-head), and `axial_capacity` (FHWA
+GEC-10 $\alpha$- and $\beta$-method layered axial skin friction, end bearing,
+and buoyant uplift capacity).
 
 ```yaml
 pier_id: SCR-P1
@@ -737,6 +740,9 @@ friction/end bearing, and RC shaft reinforcement require separate verification.
 Darcy-Weisbach pipe networks for node HGL, residual pressures, pipe flows, and
 velocities, and optionally runs an automatic **N-1 single-pipe break**
 (closed sectional valve) contingency sweep (`run_n_minus_1_breaks: true`).
+Optional `fluid_sg` scales gauge pressures for brine/glycol, and pipes accept
+optional `check_valve: true` and 3-point booster/fire-pump curves
+(`pump_shutoff_head_ft`, `pump_design_flow_gpm`, `pump_design_head_ft`).
 
 ```yaml
 network_id: FIRE-LOOP-1
@@ -763,11 +769,13 @@ Transient surge, dynamic fire-pump head curves, and PRVs require separate review
 ## Stormwater runoff, detention/thermal routing, swales & culverts
 
 `analyze_stormwater_and_hydraulics` provides four blocks (supply at least one):
-`runoff` (Rational $Q = C i A$ and SCS/NRCS Curve Number), `detention_routing`
+`runoff` (Rational $Q = C i A$ with optional NRCS TR-55/Kirpich
+`time_of_concentration` + `idf_curve`, and SCS/NRCS Curve Number), `detention_routing`
 (Modified Puls level-pool routing through a stage-storage table with orifice,
 weir and V-notch outlets plus optional thermal mixing/cooling), `open_channel`
-(Manning's normal depth, velocity, Froude, shear stress and Isbash/Shields
-riprap $D_{50}$), and `culvert` (FHWA HDS-5 circular inlet vs. outlet control).
+(Manning's trapezoidal/swale or partially-full `circular` gravity sewer normal
+depth, velocity, Froude, shear stress and Isbash/Shields riprap $D_{50}$), and
+`culvert` (FHWA HDS-5 circular or rectangular `box` culvert inlet vs. outlet control).
 
 ```yaml
 site_id: POND-SWALE-1
@@ -908,7 +916,11 @@ crane_pad:
 
 `check_mse_wall` checks external static and Mononobe-Okabe seismic
 stability (sliding, overturning, eccentricity, Meyerhof uniform bearing) plus
-layer-by-layer internal geogrid/steel-strip rupture and pullout resistance.
+layer-by-layer internal geogrid/steel-strip rupture and pullout resistance,
+including optional clogged-drain hydrostatic water height (`water_height_ft`),
+FHWA GEC-11 2:1 strip surcharges (`strip_surcharges`), and obstruction splay
+coverage ratios (`coverage_ratio` or per-layer `obstruction_width_ft` +
+`panel_width_ft`).
 
 ```yaml
 wall_id: MSE-1

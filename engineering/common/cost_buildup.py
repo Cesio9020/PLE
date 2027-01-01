@@ -169,9 +169,13 @@ def calculate_cost_buildup(data: object) -> dict[str, Any]:
                  **{item["id"]: value for item, value in zip(items, running)}}.get(name)
         if found is None:
             raise InputError(f"stated_totals.{name} is not project, an item or a step")
+        base_tol = (
+            0.51 if places == 0
+            else (0.015 if (places is not None and places >= 2) or abs(found) < 5.0 else 0.51)
+        )
         comparisons.append({
             "name": name, "stated": stated, "calculated": found, "difference": stated - found,
-            "agrees": abs(stated - found) <= max(0.51, 1e-6 * abs(found)),
+            "agrees": abs(stated - found) <= max(base_tol, 1e-6 * abs(found)),
         })
     return {
         "status": "partial", "currency": data.get("currency"), "evidence": general_evidence, "missing_evidence": missing,

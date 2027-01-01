@@ -16,6 +16,14 @@ from openpyxl.utils.cell import column_index_from_string
 from engineering.common.validation import InputError, check_keys, mapping, number, sequence, signed_number, text
 
 
+def _labels_match(actual: object, expected: str) -> bool:
+    if actual == expected:
+        return True
+    if isinstance(actual, str):
+        return " ".join(actual.split()) == " ".join(expected.split())
+    return False
+
+
 def workbook_claim_paths(data: object) -> list[str]:
     data = mapping(data, "input")
     entries = sequence(data.get("workbook_claims", []), "workbook_claims")
@@ -64,8 +72,13 @@ def review_source_claims(data: object, workbook_sources: dict[str, bytes] | None
         member = item.get("archive_member")
         if member is not None:
             member = text(member, "workbook claim archive_member")
-            if "/" in member or "\\" in member or not member.endswith(".xlsx"):
-                raise InputError("workbook claim archive_member must be a root-level XLSX filename")
+            if (
+                "\\" in member
+                or member.startswith("/")
+                or any(part in ("", ".", "..") for part in member.split("/"))
+                or not member.lower().endswith((".xlsx", ".xlsm"))
+            ):
+                raise InputError("workbook claim archive_member must be a root-level or clean relative XLSX/XLSM filename")
         if (path, member) not in selections:
             selections.append((path, member))
     if len(selections) > 10:
@@ -74,8 +87,8 @@ def review_source_claims(data: object, workbook_sources: dict[str, bytes] | None
         if path not in sources or not isinstance(sources[path], bytes):
             raise InputError(f"workbook bytes not supplied: {path}")
         source = sources[path]
-        if len(source) > 10_000_000:
-            raise InputError(f"{path}: workbook or archive exceeds 10 MB")
+        if len(source) > 25_000_000:
+            raise InputError(f"{path}: workbook or archive exceeds 25 MB")
         try:
             workbook_source = source
             if member is not None:
@@ -85,8 +98,8 @@ def review_source_claims(data: object, workbook_sources: dict[str, bytes] | None
                             or len({item.filename for item in members}) != len(members)):
                         raise ValueError("archive exceeds limits or contains duplicate members")
                     info = archive.getinfo(member)
-                    if info.file_size > 10_000_000:
-                        raise ValueError("workbook exceeds 10 MB")
+                    if info.file_size > 25_000_000:
+                        raise ValueError("workbook exceeds 25 MB")
                     workbook_source = archive.read(info)
             with zipfile.ZipFile(BytesIO(workbook_source)) as archive:
                 members = archive.infolist()
@@ -94,6 +107,7 @@ def review_source_claims(data: object, workbook_sources: dict[str, bytes] | None
                         or len({item.filename for item in members}) != len(members)):
                     raise ValueError("workbook archive exceeds limits or contains duplicate members")
             workbook = load_workbook(BytesIO(workbook_source), read_only=True, data_only=False)
+            workbook_vals = load_workbook(BytesIO(workbook_source), read_only=True, data_only=True)
             try:
                 for raw in sequence(data["workbook_claims"], "workbook_claims"):
                     item = mapping(raw, "workbook claim")
@@ -128,11 +142,29 @@ def review_source_claims(data: object, workbook_sources: dict[str, bytes] | None
                         record["status"] = "missing_sheet"
                     else:
                         ws = workbook[sheet]
-                        label_value, value_cell = ws[label_cell].value, ws[cell]
-                        if label_value != expected_label:
+                        ws_vals = workbook_vals[sheet]
+                        label_value = ws[label_cell].value
+                        if not _labels_match(label_value, expected_label) and _labels_match(ws_vals[label_cell].value, expected_label):
+                            label_value = ws_vals[label_cell].value
+                        value_cell = ws[cell]
+                        if not _labels_match(label_value, expected_label):
                             record["status"] = "label_mismatch"
                         elif value_cell.data_type == "f":
-                            record["status"] = "formula_not_evaluated"
+                            cached_val = ws_vals[cell].value
+                            if cached_val is None:
+                                record["status"] = "formula_not_evaluated"
+                            else:
+                                try:
+                                    value = signed_number(cached_val, "workbook claim cached value")
+                                except InputError:
+                                    record["status"] = "formula_not_evaluated"
+                                else:
+                                    record.update(status="read_unverified", value=value, from_formula_cache=True)
+                                    claims[parameter].append({
+                                        "value": value, "unit": unit, "source_file": path,
+                                        "locator": f"{member}:{sheet}!{cell}" if member else f"{sheet}!{cell}",
+                                        "revision": revision,
+                                    })
                         else:
                             try:
                                 value = signed_number(value_cell.value, "workbook claim value")
@@ -150,6 +182,7 @@ def review_source_claims(data: object, workbook_sources: dict[str, bytes] | None
                     workbook_results.append(record)
             finally:
                 workbook.close()
+                workbook_vals.close()
         except InputError:
             raise
         except (ValueError, KeyError, OSError, EOFError, RuntimeError, NotImplementedError,
@@ -176,8 +209,8 @@ def review_source_claims(data: object, workbook_sources: dict[str, bytes] | None
         if not valid_tolerance:
             raise InputError(f"{label}.tolerance must be a finite nonnegative number")
         operator = text(item.get("operator", "equals"), f"{label}.operator")
-        if operator not in ("equals", "at_most"):
-            raise InputError(f"{label}.operator must be equals or at_most")
+        if operator not in ("equals", "at_most", "at_least"):
+            raise InputError(f"{label}.operator must be equals, at_most or at_least")
         requirements[parameter] = {
             "value": signed_number(item["value"], f"{label}.value"),
             "unit": text(item["unit"], f"{label}.unit"),
@@ -211,9 +244,12 @@ def review_source_claims(data: object, workbook_sources: dict[str, bytes] | None
                     difference = claim["value"] - requirement["value"]
                     if not math.isfinite(difference):
                         raise InputError("claim difference is outside the supported numeric range")
-                    within_limit = (abs(difference) <= requirement["tolerance"]
-                                    if requirement["operator"] == "equals"
-                                    else difference <= requirement["tolerance"])
+                    if requirement["operator"] == "equals":
+                        within_limit = abs(difference) <= requirement["tolerance"]
+                    elif requirement["operator"] == "at_most":
+                        within_limit = difference <= requirement["tolerance"]
+                    else:
+                        within_limit = difference >= -requirement["tolerance"]
                     comparison = "within_tolerance_unverified" if within_limit else "differs_from_requirement"
                 comparisons.append({
                     "claim": claim,

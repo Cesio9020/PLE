@@ -30,6 +30,18 @@ class DiffResult(NamedTuple):
     summary: str
 
 
+_IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp", ".bmp"})
+
+
+def _is_image_bytes(raw: bytes) -> bool:
+    return (
+        raw.startswith(b"\x89PNG\r\n\x1a\n")
+        or raw.startswith(b"\xff\xd8\xff")
+        or raw.startswith((b"II*\x00", b"MM\x00*", b"BM"))
+        or (raw[:4] == b"RIFF" and raw[8:12] == b"WEBP")
+    )
+
+
 def _detect_kind(path_a: str, path_b: str, bytes_a: bytes, bytes_b: bytes) -> str:
     ext_a = PurePosixPath(path_a).suffix.lower()
     ext_b = PurePosixPath(path_b).suffix.lower()
@@ -37,6 +49,8 @@ def _detect_kind(path_a: str, path_b: str, bytes_a: bytes, bytes_b: bytes) -> st
         return "pdf"
     if ext_a == ".pdf" or ext_b == ".pdf":
         return "pdf"
+    if ext_a in _IMAGE_EXTENSIONS or ext_b in _IMAGE_EXTENSIONS or (_is_image_bytes(bytes_a) and _is_image_bytes(bytes_b)):
+        return "image"
     if ext_a == ".ifc" or ext_b == ".ifc" or (
         bytes_a.lstrip().startswith(b"ISO-10303-21;") and bytes_b.lstrip().startswith(b"ISO-10303-21;")
     ):
@@ -52,20 +66,11 @@ def _detect_kind(path_a: str, path_b: str, bytes_a: bytes, bytes_b: bytes) -> st
     return "text"
 
 
-def _diff_pdf(
-    path_a: str, bytes_a: bytes, path_b: str, bytes_b: bytes,
-    page_a: int, page_b: int, crop_px: list[int] | None, render_visual: bool, max_changes: int,
-) -> DiffResult:
-    from engineering.common.visual_geometry.drawing_view import PDFIUM
-    from engineering.common.visual_geometry.pdf_pages import prepare_page_view
-
-    with PDFIUM:
-        meta_a, png_a = prepare_page_view(bytes_a, page_number=page_a, crop_px=crop_px, zoom=1)
-        meta_b, png_b = prepare_page_view(bytes_b, page_number=page_b, crop_px=crop_px, zoom=1)
-
-    with Image.open(io.BytesIO(png_a)) as ia, Image.open(io.BytesIO(png_b)) as ib:
-        ga = np.asarray(ia.convert("L"), dtype=np.int16)
-        gb = np.asarray(ib.convert("L"), dtype=np.int16)
+def _compute_visual_diff(
+    ga: np.ndarray, gb: np.ndarray, box_a: list[int], view_size_a: list[int],
+    header_prefix: str, render_visual: bool,
+) -> tuple[dict[str, Any], bytes | None]:
+    from engineering.common.visual_geometry.drawing_images import encode_view
 
     h = max(ga.shape[0], gb.shape[0])
     w = max(ga.shape[1], gb.shape[1])
@@ -83,7 +88,6 @@ def _diff_pdf(
     added_px = diff & (gb < ga)
     unchanged_ink = (~diff) & (ga < 235)
 
-    # Cluster changed pixels into coarse source-pixel bounding boxes.
     cell = 24
     gh = (h + cell - 1) // cell
     gw = (w + cell - 1) // cell
@@ -92,9 +96,8 @@ def _diff_pdf(
     if len(ys):
         coarse[ys // cell, xs // cell] = True
     labeled, n_regions = cc_label(coarse)
-    box_a = meta_a["crop_px"]
-    scale_x = (box_a[2] - box_a[0]) / max(1, meta_a["view_size_px"][0])
-    scale_y = (box_a[3] - box_a[1]) / max(1, meta_a["view_size_px"][1])
+    scale_x = (box_a[2] - box_a[0]) / max(1, view_size_a[0])
+    scale_y = (box_a[3] - box_a[1]) / max(1, view_size_a[1])
     regions: list[dict[str, Any]] = []
     for rid in range(1, n_regions + 1):
         ry, rx = np.nonzero(labeled == rid)
@@ -106,6 +109,103 @@ def _diff_pdf(
         y1 = min(box_a[3], box_a[1] + int((ry.max() + 1) * cell * scale_y))
         regions.append({"crop_px": [x0, y0, x1, y1], "cells": int(len(ry))})
     regions.sort(key=lambda r: -r["cells"])
+
+    visual_bytes: bytes | None = None
+    if render_visual:
+        banner_h = 34
+        rgb = np.full((h + banner_h, w, 3), 255, dtype=np.uint8)
+        canvas = rgb[banner_h:]
+        canvas[unchanged_ink] = (172, 176, 182)
+        canvas[removed_px] = (220, 42, 42)
+        canvas[added_px] = (28, 96, 224)
+        img = Image.fromarray(rgb, mode="RGB")
+        draw = ImageDraw.Draw(img)
+        draw.rectangle([0, 0, w, banner_h - 1], fill=(244, 246, 250), outline=(204, 210, 218))
+        header = (
+            f"{header_prefix} | "
+            f"RED=removed ({int(removed_px.sum())} px)  BLUE=added ({int(added_px.sum())} px)  GRAY=unchanged"
+        )
+        draw.text((10, 9), header[:140], fill=(30, 38, 52), font=ImageFont.load_default())
+        visual_bytes = encode_view(img)
+
+    changed_frac = float(diff.sum()) / max(1, h * w)
+    metrics = {
+        "identical_pixels": int(diff.sum()) == 0,
+        "changed_pixel_count": int(diff.sum()),
+        "removed_pixel_count": int(removed_px.sum()),
+        "added_pixel_count": int(added_px.sum()),
+        "changed_pixel_fraction": round(changed_frac, 6),
+        "changed_region_count": len(regions),
+        "changed_regions": regions[:30],
+    }
+    return metrics, visual_bytes
+
+
+def _diff_image(
+    path_a: str, bytes_a: bytes, path_b: str, bytes_b: bytes,
+    page_a: int, page_b: int, crop_px: list[int] | None, render_visual: bool,
+) -> DiffResult:
+    from engineering.common.visual_geometry.drawing_images import (
+        MAX_VIEW_PX, _load_verified_image, flatten_alpha, image_box,
+    )
+
+    def load_gray(raw: bytes, pnum: int) -> tuple[dict[str, Any], np.ndarray]:
+        info, normalized = _load_verified_image(raw, page=pnum)
+        w, h = info["source_size_px"]
+        box = image_box(crop_px if crop_px is not None else [0, 0, w, h], [w, h], "crop_px")
+        rgb = flatten_alpha(normalized.crop(tuple(box)))
+        rgb.thumbnail((MAX_VIEW_PX, MAX_VIEW_PX), Image.Resampling.LANCZOS)
+        return {**info, "crop_px": box, "view_size_px": list(rgb.size)}, np.asarray(rgb.convert("L"), dtype=np.int16)
+
+    meta_a, ga = load_gray(bytes_a, page_a)
+    meta_b, gb = load_gray(bytes_b, page_b)
+    header = f"IMAGE DIFF: {PurePosixPath(path_a).name} -> {PurePosixPath(path_b).name}"
+    metrics, visual = _compute_visual_diff(ga, gb, meta_a["crop_px"], meta_a["view_size_px"], header, render_visual)
+    report = {
+        "kind": "image",
+        "path_a": path_a, "sha256_a": meta_a["sha256"], "source_size_a": meta_a["source_size_px"],
+        "path_b": path_b, "sha256_b": meta_b["sha256"], "source_size_b": meta_b["source_size_px"],
+        **metrics,
+    }
+    summary = (
+        f"Image diff ({path_a} -> {path_b}): "
+        f"{metrics['changed_pixel_count']} changed px ({metrics['changed_pixel_fraction'] * 100:.2f}%), "
+        f"{metrics['changed_region_count']} changed region(s)."
+    )
+    return DiffResult(report=report, visual_png=visual, summary=summary)
+
+
+def _diff_pdf(
+    path_a: str, bytes_a: bytes, path_b: str, bytes_b: bytes,
+    page_a: int, page_b: int, crop_px: list[int] | None, render_visual: bool, max_changes: int,
+) -> DiffResult:
+    import pypdfium2 as pdfium
+    from engineering.common.visual_geometry.drawing_images import MAX_VIEW_PX
+    from engineering.common.visual_geometry.drawing_view import PDFIUM
+    from engineering.common.visual_geometry.pdf_pages import _open_page, _render, prepare_page_view
+
+    def lossless_gray(raw: bytes, pnum: int, box: list[int]) -> np.ndarray:
+        with pdfium.PdfDocument(raw) as doc:
+            page, _, _ = _open_page(doc, pnum)
+            longest = max(box[2] - box[0], box[3] - box[1])
+            img = _render(page, box, min(1.0, MAX_VIEW_PX / max(1, longest)))
+            img.thumbnail((MAX_VIEW_PX, MAX_VIEW_PX))
+            return np.asarray(img.convert("L"), dtype=np.int16)
+
+    with PDFIUM:
+        meta_a, png_a = prepare_page_view(bytes_a, page_number=page_a, crop_px=crop_px, zoom=1)
+        meta_b, png_b = prepare_page_view(bytes_b, page_number=page_b, crop_px=crop_px, zoom=1)
+        # Re-render losslessly if encode_view fell back to JPEG so compression artifacts never fake diffs.
+        if png_a.startswith(b"\xff\xd8"):
+            ga = lossless_gray(bytes_a, page_a, meta_a["crop_px"])
+        else:
+            with Image.open(io.BytesIO(png_a)) as ia:
+                ga = np.asarray(ia.convert("L"), dtype=np.int16)
+        if png_b.startswith(b"\xff\xd8"):
+            gb = lossless_gray(bytes_b, page_b, meta_b["crop_px"])
+        else:
+            with Image.open(io.BytesIO(png_b)) as ib:
+                gb = np.asarray(ib.convert("L"), dtype=np.int16)
 
     # Stored text diff
     lines_a = [ln[2] for ln in meta_a.get("text_lines", [])]
@@ -119,38 +219,15 @@ def _diff_pdf(
         if tag in ("replace", "insert"):
             added_text.extend(lines_b[j1:j2])
 
-    visual_png: bytes | None = None
-    if render_visual:
-        banner_h = 34
-        rgb = np.full((h + banner_h, w, 3), 255, dtype=np.uint8)
-        canvas = rgb[banner_h:]
-        canvas[unchanged_ink] = (172, 176, 182)
-        canvas[removed_px] = (220, 42, 42)
-        canvas[added_px] = (28, 96, 224)
-        img = Image.fromarray(rgb, mode="RGB")
-        draw = ImageDraw.Draw(img)
-        draw.rectangle([0, 0, w, banner_h - 1], fill=(244, 246, 250), outline=(204, 210, 218))
-        header = (
-            f"PDF DIFF: {PurePosixPath(path_a).name} p.{page_a} -> {PurePosixPath(path_b).name} p.{page_b} | "
-            f"RED=removed ({int(removed_px.sum())} px)  BLUE=added ({int(added_px.sum())} px)  GRAY=unchanged"
-        )
-        draw.text((10, 9), header[:140], fill=(30, 38, 52), font=ImageFont.load_default())
-        buf = io.BytesIO()
-        img.save(buf, format="PNG", optimize=True)
-        visual_png = buf.getvalue()
-
-    changed_frac = float(diff.sum()) / max(1, h * w)
+    header = f"PDF DIFF: {PurePosixPath(path_a).name} p.{page_a} -> {PurePosixPath(path_b).name} p.{page_b}"
+    metrics, visual_png = _compute_visual_diff(
+        ga, gb, meta_a["crop_px"], meta_a["view_size_px"], header, render_visual,
+    )
     report = {
         "kind": "pdf",
         "path_a": path_a, "page_a": page_a, "sha256_a": hashlib.sha256(bytes_a).hexdigest(),
         "path_b": path_b, "page_b": page_b, "sha256_b": hashlib.sha256(bytes_b).hexdigest(),
-        "identical_pixels": int(diff.sum()) == 0,
-        "changed_pixel_count": int(diff.sum()),
-        "removed_pixel_count": int(removed_px.sum()),
-        "added_pixel_count": int(added_px.sum()),
-        "changed_pixel_fraction": round(changed_frac, 6),
-        "changed_region_count": len(regions),
-        "changed_regions": regions[:30],
+        **metrics,
         "removed_text_count": len(removed_text),
         "added_text_count": len(added_text),
         "removed_text": removed_text[:max_changes],
@@ -158,8 +235,8 @@ def _diff_pdf(
     }
     summary = (
         f"PDF diff ({path_a} p.{page_a} -> {path_b} p.{page_b}): "
-        f"{report['changed_pixel_count']} changed px ({changed_frac * 100:.2f}%), "
-        f"{len(regions)} changed region(s), "
+        f"{metrics['changed_pixel_count']} changed px ({metrics['changed_pixel_fraction'] * 100:.2f}%), "
+        f"{metrics['changed_region_count']} changed region(s), "
         f"-{len(removed_text)}/+{len(added_text)} stored text lines."
     )
     return DiffResult(report=report, visual_png=visual_png, summary=summary)
@@ -537,6 +614,8 @@ def diff_engineering_files(
     kind = _detect_kind(path_a, path_b, bytes_a, bytes_b)
     if kind == "pdf":
         return _diff_pdf(path_a, bytes_a, path_b, bytes_b, page_a, p_b, crop_px, render_visual, max_changes)
+    if kind == "image":
+        return _diff_image(path_a, bytes_a, path_b, bytes_b, page_a, p_b, crop_px, render_visual)
     if kind == "ifc":
         return _diff_ifc(path_a, bytes_a, path_b, bytes_b, tol_mm, max_changes)
     if kind == "xlsx":

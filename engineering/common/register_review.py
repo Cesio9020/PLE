@@ -147,6 +147,8 @@ def _pdf_extra_text(reader: Any, pages_read: int) -> list[str]:
                     continue
                 subj = str(obj.get("/Subj", "") or "").strip()
                 contents = str(obj.get("/Contents", "") or "").strip()
+                if not contents and obj.get("/RC"):
+                    contents = " ".join(re.sub(r"<[^>]+>", " ", str(obj.get("/RC") or "")).split())
                 if subj or contents:
                     extras.append(f"{subj}: {contents}" if (subj and contents and subj != contents) else (contents or subj))
         except Exception:  # pylint: disable=broad-exception-caught
@@ -167,6 +169,8 @@ def _document_text(path: str, payload: bytes) -> tuple[str, str | None]:
     suffix = PurePosixPath(path).suffix.lower()
     if suffix == ".pdf":
         reader = PdfReader(io.BytesIO(payload))
+        if reader.is_encrypted:
+            raise ValueError("PDF is encrypted")
         pages = [page.extract_text() or "" for _, page in zip(range(MAX_PDF_PAGES), reader.pages)]
         extras = _pdf_extra_text(reader, len(pages))
         blank = sum(not page.strip() for page in pages)
@@ -237,8 +241,10 @@ def _document_text(path: str, payload: bytes) -> tuple[str, str | None]:
             body = re.sub(r"<[^>]+>", " ", body)
         return "\n".join([*hdrs, body]), None
     if suffix == ".dxf":
-        raw = payload.decode("utf-8", errors="replace").splitlines()
-        return "\n".join(val for code, val in zip(raw[::2], raw[1::2]) if code.strip() == "1"), None
+        from engineering.common.document_search import _extract_dxf_segments
+
+        segs, _ = _extract_dxf_segments(payload)
+        return "\n".join(val for _, val in segs), None
     if suffix == "":
         if not payload or len(payload) > MAX_EXTENSIONLESS_BYTES or b"\0" in payload[:4096]:
             raise ValueError("unsupported binary or empty extensionless document")
@@ -400,13 +406,22 @@ def review_register(data: object, sources: dict[str, bytes | None]) -> dict[str,
         raise
     except (ValueError, KeyError, OSError, zipfile.BadZipFile, zlib.error, ElementTree.ParseError, csv.Error) as exc:
         raise InputError(f"register could not be read: {exc}") from exc
-    header = [_tokens(str(value)) if value is not None else "" for value in (rows[0] if rows else [])]
-    indices = {}
-    for key, column in columns.items():
-        if header.count(_tokens(column)) != 1:
-            raise InputError(f"register row 1 must contain the column {column!r} exactly once")
-        indices[key] = header.index(_tokens(column))
-    if len(rows) - 1 > MAX_ROWS:
+    header_row_idx = 0
+    indices: dict[str, int] = {}
+    for cand_idx in range(min(5, len(rows))):
+        cand_header = [_tokens(str(value)) if value is not None else "" for value in rows[cand_idx]]
+        if all(cand_header.count(_tokens(column)) == 1 for column in columns.values()):
+            header_row_idx = cand_idx
+            indices = {key: cand_header.index(_tokens(column)) for key, column in columns.items()}
+            break
+    if not indices:
+        header = [_tokens(str(value)) if value is not None else "" for value in (rows[0] if rows else [])]
+        for key, column in columns.items():
+            if header.count(_tokens(column)) != 1:
+                raise InputError(f"register row 1 must contain the column {column!r} exactly once")
+            indices[key] = header.index(_tokens(column))
+    data_rows = rows[header_row_idx + 1:]
+    if len(data_rows) > MAX_ROWS:
         raise InputError(f"register exceeds {MAX_ROWS} rows")
 
     documents = []
@@ -441,7 +456,7 @@ def review_register(data: object, sources: dict[str, bytes | None]) -> dict[str,
         return "" if value is None else str(value).strip()
 
     results = []
-    for number, row in enumerate(rows[1:], 2):
+    for number, row in enumerate(data_rows, header_row_idx + 2):
         if not any(value is not None and str(value).strip() for value in row):
             continue
         cited, clause = cell(row, "document_column"), cell(row, "clause_column")

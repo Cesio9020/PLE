@@ -11,17 +11,105 @@ from engineering.common.validation import InputError, check_keys, mapping, numbe
 
 
 def _runoff(spec: dict[str, Any]) -> dict[str, Any]:
-    """Rational method (Q = C*i*A) and/or SCS/NRCS Curve Number runoff depth & volume."""
-    allowed = {"method", "C_rational", "intensity_in_per_hr", "area_acres", "CN", "rainfall_P_in", "ia_ratio", "evidence"}
+    """Rational method (Q = C*i*A, with optional TR-55/Kirpich Tc & IDF curve) and/or SCS/NRCS Curve Number runoff."""
+    allowed = {
+        "method", "C_rational", "intensity_in_per_hr", "area_acres",
+        "time_of_concentration", "idf_curve",
+        "CN", "rainfall_P_in", "ia_ratio", "evidence",
+    }
     check_keys(spec, {"area_acres"}, allowed, "runoff")
     area_ac = number(spec["area_acres"], "runoff.area_acres")
     out: dict[str, Any] = {"area_acres": area_ac}
-    if "C_rational" in spec and "intensity_in_per_hr" in spec:
+
+    tc_min_calc: float | None = None
+    if "time_of_concentration" in spec:
+        tc_spec = mapping(spec["time_of_concentration"], "runoff.time_of_concentration")
+        check_keys(
+            tc_spec, set(),
+            {"sheet_flow", "shallow_concentrated", "channel_flow", "kirpich", "min_tc_min"},
+            "runoff.time_of_concentration",
+        )
+        t_hr_total = 0.0
+        comp_min: dict[str, float] = {}
+        if "sheet_flow" in tc_spec:
+            sf = mapping(tc_spec["sheet_flow"], "time_of_concentration.sheet_flow")
+            check_keys(sf, {"length_ft", "manning_n", "p2_2yr_24hr_in", "slope_ft_per_ft"},
+                       {"length_ft", "manning_n", "p2_2yr_24hr_in", "slope_ft_per_ft"}, "sheet_flow")
+            L_s = number(sf["length_ft"], "sheet_flow.length_ft")
+            n_s = number(sf["manning_n"], "sheet_flow.manning_n")
+            p2 = number(sf["p2_2yr_24hr_in"], "sheet_flow.p2_2yr_24hr_in")
+            s_s = number(sf["slope_ft_per_ft"], "sheet_flow.slope_ft_per_ft")
+            tt_hr = (0.007 * ((n_s * L_s) ** 0.8)) / ((p2 ** 0.5) * (s_s ** 0.4))
+            t_hr_total += tt_hr
+            comp_min["sheet_flow_min"] = round(tt_hr * 60.0, 2)
+        if "shallow_concentrated" in tc_spec:
+            sc = mapping(tc_spec["shallow_concentrated"], "time_of_concentration.shallow_concentrated")
+            check_keys(sc, {"length_ft", "slope_ft_per_ft"},
+                       {"length_ft", "slope_ft_per_ft", "surface"}, "shallow_concentrated")
+            L_sc = number(sc["length_ft"], "shallow_concentrated.length_ft")
+            s_sc = number(sc["slope_ft_per_ft"], "shallow_concentrated.slope_ft_per_ft")
+            surf = text(sc.get("surface", "unpaved"), "shallow_concentrated.surface").lower()
+            if surf not in ("paved", "unpaved"):
+                raise InputError("shallow_concentrated.surface must be paved or unpaved")
+            v_sc = (20.3282 if surf == "paved" else 16.1345) * math.sqrt(s_sc)
+            tt_hr = L_sc / (3600.0 * v_sc)
+            t_hr_total += tt_hr
+            comp_min["shallow_concentrated_min"] = round(tt_hr * 60.0, 2)
+        if "channel_flow" in tc_spec:
+            cf = mapping(tc_spec["channel_flow"], "time_of_concentration.channel_flow")
+            check_keys(cf, {"length_ft"},
+                       {"length_ft", "velocity_fps", "hydraulic_radius_ft", "slope_ft_per_ft", "manning_n"}, "channel_flow")
+            L_cf = number(cf["length_ft"], "channel_flow.length_ft")
+            if "velocity_fps" in cf:
+                v_cf = number(cf["velocity_fps"], "channel_flow.velocity_fps")
+            elif all(k in cf for k in ("hydraulic_radius_ft", "slope_ft_per_ft", "manning_n")):
+                r_cf = number(cf["hydraulic_radius_ft"], "channel_flow.hydraulic_radius_ft")
+                s_cf = number(cf["slope_ft_per_ft"], "channel_flow.slope_ft_per_ft")
+                n_cf = number(cf["manning_n"], "channel_flow.manning_n")
+                v_cf = (1.486 / n_cf) * (r_cf ** (2.0 / 3.0)) * math.sqrt(s_cf)
+            else:
+                raise InputError("channel_flow requires velocity_fps or (hydraulic_radius_ft, slope_ft_per_ft, manning_n)")
+            tt_hr = L_cf / (3600.0 * v_cf)
+            t_hr_total += tt_hr
+            comp_min["channel_flow_min"] = round(tt_hr * 60.0, 2)
+        if "kirpich" in tc_spec:
+            kp = mapping(tc_spec["kirpich"], "time_of_concentration.kirpich")
+            check_keys(kp, {"length_ft", "slope_ft_per_ft"}, {"length_ft", "slope_ft_per_ft"}, "kirpich")
+            L_k = number(kp["length_ft"], "kirpich.length_ft")
+            s_k = number(kp["slope_ft_per_ft"], "kirpich.slope_ft_per_ft")
+            t_k_min = 0.0078 * (L_k ** 0.77) * (s_k ** (-0.385))
+            t_hr_total += t_k_min / 60.0
+            comp_min["kirpich_min"] = round(t_k_min, 2)
+        if not comp_min:
+            raise InputError("time_of_concentration requires at least one of sheet_flow, shallow_concentrated, channel_flow or kirpich")
+        min_tc = number(tc_spec.get("min_tc_min", 5.0), "time_of_concentration.min_tc_min", allow_zero=True)
+        raw_tc_min = t_hr_total * 60.0
+        tc_min_calc = max(min_tc, raw_tc_min)
+        out["time_of_concentration"] = {
+            **comp_min,
+            "raw_tc_min": round(raw_tc_min, 2),
+            "design_tc_min": round(tc_min_calc, 2),
+        }
+
+    i_auto: float | None = None
+    if "idf_curve" in spec:
+        idf = mapping(spec["idf_curve"], "runoff.idf_curve")
+        check_keys(idf, {"a", "b", "c"}, {"a", "b", "c", "tc_min"}, "runoff.idf_curve")
+        tc_use = number(idf["tc_min"], "idf_curve.tc_min") if "tc_min" in idf else tc_min_calc
+        if tc_use is None:
+            raise InputError("idf_curve requires time_of_concentration or idf_curve.tc_min")
+        a_idf = number(idf["a"], "idf_curve.a")
+        b_idf = number(idf["b"], "idf_curve.b", allow_zero=True)
+        c_idf = number(idf["c"], "idf_curve.c")
+        i_auto = a_idf / ((tc_use + b_idf) ** c_idf)
+        out["idf_intensity_in_per_hr"] = round(i_auto, 3)
+
+    if "C_rational" in spec and ("intensity_in_per_hr" in spec or i_auto is not None):
         C = number(spec["C_rational"], "runoff.C_rational")
-        i_hr = number(spec["intensity_in_per_hr"], "runoff.intensity_in_per_hr", allow_zero=True)
+        i_hr = number(spec["intensity_in_per_hr"], "runoff.intensity_in_per_hr", allow_zero=True) if "intensity_in_per_hr" in spec else float(i_auto)
         # 1 ac-in/hr = 1.00833 cfs (standard Rational method uses Q = C * i * A)
         Q_cfs = C * i_hr * area_ac
-        out["rational"] = {"C": C, "i_in_per_hr": i_hr, "Q_peak_cfs": round(Q_cfs, 3)}
+        out["rational"] = {"C": C, "i_in_per_hr": round(i_hr, 3), "Q_peak_cfs": round(Q_cfs, 3)}
     if "CN" in spec and "rainfall_P_in" in spec:
         CN = number(spec["CN"], "runoff.CN")
         if CN > 100.0:
@@ -261,16 +349,96 @@ def _detention_routing(spec: dict[str, Any]) -> dict[str, Any]:
 
 
 def _open_channel(spec: dict[str, Any]) -> dict[str, Any]:
-    """Manning's open-channel / swale normal depth, velocity, Froude, shear stress & optional riprap D50."""
+    """Manning's open-channel / swale OR partially-full circular gravity sewer normal depth, velocity, Froude & riprap."""
     req = {"flow_cfs", "slope_ft_per_ft", "manning_n"}
     opt = {
+        "shape", "diameter_in", "max_y_over_D",
         "bottom_width_ft", "side_slope_z", "channel_depth_ft", "min_freeboard_ft",
-        "max_velocity_fps", "max_shear_psf", "riprap_sg", "evidence",
+        "max_velocity_fps", "min_velocity_fps", "max_shear_psf", "riprap_sg", "evidence",
     }
     check_keys(spec, req, req | opt, "open_channel")
     Q = number(spec["flow_cfs"], "open_channel.flow_cfs")
     S = number(spec["slope_ft_per_ft"], "open_channel.slope_ft_per_ft")
     n = number(spec["manning_n"], "open_channel.manning_n")
+    shape = text(spec.get("shape", "circular" if "diameter_in" in spec else "trapezoidal"), "open_channel.shape").lower()
+    if shape not in ("trapezoidal", "circular"):
+        raise InputError("open_channel.shape must be trapezoidal or circular")
+
+    if shape == "circular":
+        if "diameter_in" not in spec:
+            raise InputError("circular open_channel requires diameter_in")
+        D = number(spec["diameter_in"], "open_channel.diameter_in") / 12.0
+        A_full = 0.25 * math.pi * (D ** 2)
+        R_full = D / 4.0
+        Q_full = (1.486 / n) * A_full * (R_full ** (2.0 / 3.0)) * math.sqrt(S)
+
+        def _circ_geom(y_val: float) -> tuple[float, float, float]:
+            ratio = max(1e-7, min(1.0 - 1e-7, y_val / D))
+            theta = 2.0 * math.acos(1.0 - 2.0 * ratio)
+            area_c = (D ** 2) * (theta - math.sin(theta)) / 8.0
+            perim_c = 0.5 * D * theta
+            top_c = D * math.sin(0.5 * theta)
+            return area_c, perim_c, top_c
+
+        def _q_circ(y_val: float) -> float:
+            ac, pc, _ = _circ_geom(y_val)
+            return (1.486 / n) * ac * ((ac / pc) ** (2.0 / 3.0)) * math.sqrt(S)
+
+        y_peak = 0.93818 * D
+        Q_peak_cap = _q_circ(y_peak)
+        max_yd = number(spec.get("max_y_over_D", 1.0), "open_channel.max_y_over_D")
+        if Q > Q_peak_cap:
+            V_surch = Q / A_full
+            out_s: dict[str, Any] = {
+                "shape": "circular",
+                "diameter_in": round(D * 12.0, 2),
+                "Q_full_cfs": round(Q_full, 3),
+                "Q_max_gravity_cfs": round(Q_peak_cap, 3),
+                "Q_over_Q_full": round(Q / Q_full, 4),
+                "surcharged_exceeds_gravity_capacity": True,
+                "normal_depth_ft": None,
+                "y_over_D": None,
+                "velocity_fps": round(V_surch, 3),
+                "capacity_status": "fail",
+            }
+            return out_s
+
+        lo, hi = 1e-6 * D, y_peak
+        for _ in range(80):
+            mid = 0.5 * (lo + hi)
+            if _q_circ(mid) < Q:
+                lo = mid
+            else:
+                hi = mid
+        y_n = 0.5 * (lo + hi)
+        A, P, T = _circ_geom(y_n)
+        R = A / P
+        D_hyd = A / max(T, 1e-6)
+        V = Q / A
+        Fr = V / math.sqrt(32.174 * D_hyd)
+        tau_psf = 62.4 * R * S
+        min_v = number(spec.get("min_velocity_fps", 2.0), "open_channel.min_velocity_fps", allow_zero=True)
+        out_c: dict[str, Any] = {
+            "shape": "circular",
+            "diameter_in": round(D * 12.0, 2),
+            "Q_full_cfs": round(Q_full, 3),
+            "Q_over_Q_full": round(Q / Q_full, 4),
+            "surcharged_exceeds_gravity_capacity": False,
+            "normal_depth_ft": round(y_n, 4),
+            "y_over_D": round(y_n / D, 4),
+            "flow_area_ft2": round(A, 3),
+            "hydraulic_radius_ft": round(R, 4),
+            "velocity_fps": round(V, 3),
+            "self_cleansing_status": "pass" if V >= min_v else "fail_low_velocity",
+            "froude_number": round(Fr, 3),
+            "flow_regime": "supercritical" if Fr > 1.0 else "subcritical",
+            "bed_shear_stress_psf": round(tau_psf, 3),
+            "capacity_status": "pass" if (Q <= Q_full and (y_n / D) <= max_yd) else "fail",
+        }
+        if "max_velocity_fps" in spec:
+            out_c["velocity_status"] = "pass" if V <= number(spec["max_velocity_fps"], "open_channel.max_velocity_fps") else "fail"
+        return out_c
+
     b = number(spec.get("bottom_width_ft", 0.0), "open_channel.bottom_width_ft", allow_zero=True)
     z = number(spec.get("side_slope_z", 3.0), "open_channel.side_slope_z", allow_zero=True)
     if b <= 0 and z <= 0:
@@ -334,28 +502,52 @@ def _open_channel(spec: dict[str, Any]) -> dict[str, Any]:
 
 
 def _culvert(spec: dict[str, Any]) -> dict[str, Any]:
-    """FHWA HDS-5 circular culvert inlet- vs outlet-control headwater screening."""
-    req = {"flow_cfs", "diameter_in", "length_ft", "slope_ft_per_ft"}
-    opt = {"manning_n", "Ke_entrance", "tailwater_ft", "max_headwater_ft", "count", "evidence"}
+    """FHWA HDS-5 circular or rectangular box culvert inlet- vs outlet-control headwater screening."""
+    req = {"flow_cfs", "length_ft", "slope_ft_per_ft"}
+    opt = {
+        "shape", "diameter_in", "span_ft", "rise_ft",
+        "manning_n", "Ke_entrance", "tailwater_ft", "max_headwater_ft", "count", "evidence",
+    }
     check_keys(spec, req, req | opt, "culvert")
     Q_tot = number(spec["flow_cfs"], "culvert.flow_cfs")
     cnt = number(spec.get("count", 1.0), "culvert.count")
     Q = Q_tot / cnt
-    D_ft = number(spec["diameter_in"], "culvert.diameter_in") / 12.0
     L = number(spec["length_ft"], "culvert.length_ft")
     S = number(spec["slope_ft_per_ft"], "culvert.slope_ft_per_ft", allow_zero=True)
     n = number(spec.get("manning_n", 0.013), "culvert.manning_n")
     Ke = number(spec.get("Ke_entrance", 0.5), "culvert.Ke_entrance", allow_zero=True)
     TW = number(spec.get("tailwater_ft", 0.0), "culvert.tailwater_ft", allow_zero=True)
 
-    A = 0.25 * math.pi * (D_ft ** 2)
-    R_full = D_ft / 4.0
-    V_full = Q / A
-    hv = (V_full ** 2) / (2.0 * 32.174)
-
-    # Inlet control submerged orifice approximation (Cd = 0.62 for square-edge headwall, 0.72 grooved)
-    Cd_in = 0.62 if Ke >= 0.4 else 0.72
-    HW_inlet = ((Q / (Cd_in * A)) ** 2) / (2.0 * 32.174) + 0.5 * D_ft
+    shape_raw = text(spec.get("shape", "box" if ("span_ft" in spec or "rise_ft" in spec) else "circular"), "culvert.shape").lower()
+    if shape_raw not in ("circular", "pipe", "box", "rectangular"):
+        raise InputError("culvert.shape must be circular or box")
+    is_box = ("span_ft" in spec or "rise_ft" in spec or shape_raw in ("box", "rectangular"))
+    if is_box:
+        if "span_ft" not in spec or "rise_ft" not in spec:
+            raise InputError("box culvert requires both span_ft and rise_ft")
+        B_ft = number(spec["span_ft"], "culvert.span_ft")
+        D_ft = number(spec["rise_ft"], "culvert.rise_ft")
+        A = B_ft * D_ft
+        R_full = A / (2.0 * (B_ft + D_ft))
+        V_full = Q / A
+        hv = (V_full ** 2) / (2.0 * 32.174)
+        Cd_in = 0.62 if Ke >= 0.4 else 0.72
+        hw_orifice = ((Q / (Cd_in * A)) ** 2) / (2.0 * 32.174) + 0.5 * D_ft
+        # Unsubmerged broad-crested weir control (Cw ≈ 3.0) with velocity head when HW/D < 1.2
+        hw_weir = ((Q / (3.0 * B_ft)) ** (2.0 / 3.0))
+        HW_inlet = hw_weir if hw_weir < 1.0 * D_ft else hw_orifice
+        shape_out = "box"
+    else:
+        if "diameter_in" not in spec:
+            raise InputError("culvert requires diameter_in (circular) or span_ft + rise_ft (box)")
+        D_ft = number(spec["diameter_in"], "culvert.diameter_in") / 12.0
+        A = 0.25 * math.pi * (D_ft ** 2)
+        R_full = D_ft / 4.0
+        V_full = Q / A
+        hv = (V_full ** 2) / (2.0 * 32.174)
+        Cd_in = 0.62 if Ke >= 0.4 else 0.72
+        HW_inlet = ((Q / (Cd_in * A)) ** 2) / (2.0 * 32.174) + 0.5 * D_ft
+        shape_out = "circular"
 
     # Outlet control (FHWA HDS-5 Eq. 4): HW_o = max(TW, 0.85*D) + (1 + Ke + 29*n^2*L/R^(4/3)) * V^2/(2g) - L*S
     hf_factor = (29.0 * (n ** 2) * L) / (R_full ** (4.0 / 3.0))
@@ -366,6 +558,7 @@ def _culvert(spec: dict[str, Any]) -> dict[str, Any]:
     HW_gov = max(HW_inlet, HW_outlet)
     ctrl = "inlet_control" if HW_inlet >= HW_outlet else "outlet_control"
     out: dict[str, Any] = {
+        "shape": shape_out,
         "flow_per_barrel_cfs": round(Q, 3),
         "full_flow_velocity_fps": round(V_full, 3),
         "HW_inlet_ft": round(HW_inlet, 3),

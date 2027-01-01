@@ -13,7 +13,7 @@ import ifcopenshell.util.element
 import ifcopenshell.util.unit
 import numpy as np
 
-from engineering.common.validation import InputError, number, sequence, text
+from engineering.common.validation import InputError, mapping, number, sequence, text
 
 MAX_IFC_BYTES = 25_000_000
 DEFAULT_CLASSES = ("IfcDistributionElement",)
@@ -49,6 +49,107 @@ def _unit_name(model: ifcopenshell.file) -> str:
     prefix = getattr(unit, "Prefix", None) or ""
     name = getattr(unit, "Name", None) or unit.is_a()
     return f"{prefix}{name}".lower()
+
+
+def _mesh_sample_points(verts: np.ndarray, tris: np.ndarray, max_pts: int = 96) -> np.ndarray:
+    """Sample mesh vertices plus interior points along long triangle edges so long spans have dense query points."""
+    pts_list = [verts]
+    if len(tris):
+        for a, b in ((0, 1), (1, 2), (2, 0)):
+            p0, p1 = tris[:, a, :], tris[:, b, :]
+            lengths = np.linalg.norm(p1 - p0, axis=1)
+            long_mask = lengths > 0.5
+            if np.any(long_mask):
+                lp0, lp1 = p0[long_mask], p1[long_mask]
+                for frac in (0.25, 0.5, 0.75):
+                    pts_list.append(lp0 + frac * (lp1 - lp0))
+    all_pts = np.concatenate(pts_list, axis=0)
+    if len(all_pts) > max_pts:
+        stride = max(1, len(all_pts) // max_pts)
+        all_pts = all_pts[::stride][:max_pts]
+    return all_pts
+
+
+def _points_to_triangles_min_dist(pts: np.ndarray, tris: np.ndarray) -> float:
+    """Exact 3D Euclidean minimum distance from K query points (K, D) to T triangles (T, 3, D)."""
+    if not len(pts) or not len(tris):
+        return math.inf
+    p = pts[:, None, :]          # (K, 1, D)
+    a = tris[None, :, 0, :]      # (1, T, D)
+    b = tris[None, :, 1, :]
+    c = tris[None, :, 2, :]
+    ab = b - a
+    ac = c - a
+    ap = p - a
+    d1 = np.sum(ab * ap, axis=2)
+    d2 = np.sum(ac * ap, axis=2)
+
+    bp = p - b
+    d3 = np.sum(ab * bp, axis=2)
+    d4 = np.sum(ac * bp, axis=2)
+
+    cp = p - c
+    d5 = np.sum(ab * cp, axis=2)
+    d6 = np.sum(ac * cp, axis=2)
+
+    vc = d1 * d4 - d3 * d2
+    vb = d5 * d2 - d1 * d6
+    va = d3 * d6 - d5 * d4
+
+    # Default: face interior barycentric projection (for degenerate 0-area triangles, e.g. vertical faces in 2D XY,
+    # fall back to minimum distance across all three edges AB, BC, CA).
+    area_den = va + vb + vc
+    degen = np.abs(area_den) <= 1e-18
+    denom = np.where(~degen, area_den, 1.0)
+    v_face = (vb / denom)[:, :, None]
+    w_face = (vc / denom)[:, :, None]
+    closest = a + ab * v_face + ac * w_face
+
+    if np.any(degen):
+        def _seg_closest(s0: np.ndarray, s1: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            sv = s1 - s0
+            sl2 = np.sum(sv * sv, axis=2)
+            t = np.where(sl2 > 1e-18, np.sum((p - s0) * sv, axis=2) / np.where(sl2 > 1e-18, sl2, 1.0), 0.0)
+            t = np.clip(t, 0.0, 1.0)
+            cp_seg = s0 + sv * t[:, :, None]
+            return cp_seg, np.sum((p - cp_seg) ** 2, axis=2)
+
+        c_ab, d_ab = _seg_closest(a, b)
+        c_bc, d_bc = _seg_closest(b, c)
+        c_ca, d_ca = _seg_closest(c, a)
+        best_c = np.where((d_bc < d_ab)[:, :, None], c_bc, c_ab)
+        best_d = np.minimum(d_ab, d_bc)
+        best_c = np.where((d_ca < best_d)[:, :, None], c_ca, best_c)
+        closest = np.where(degen[:, :, None], best_c, closest)
+
+    # Edge BC
+    m_bc = (va <= 0.0) & ((d4 - d3) >= 0.0) & ((d5 - d6) >= 0.0)
+    bc_den = np.where(((d4 - d3) + (d5 - d6)) > 1e-18, (d4 - d3) + (d5 - d6), 1.0)
+    w_bc = ((d4 - d3) / bc_den)[:, :, None]
+    closest = np.where(m_bc[:, :, None], b + w_bc * (c - b), closest)
+
+    # Edge AC
+    m_ac = (vb <= 0.0) & (d2 >= 0.0) & (d6 <= 0.0)
+    ac_den = np.where((d2 - d6) > 1e-18, d2 - d6, 1.0)
+    w_ac = (d2 / ac_den)[:, :, None]
+    closest = np.where(m_ac[:, :, None], a + w_ac * ac, closest)
+
+    # Edge AB
+    m_ab = (vc <= 0.0) & (d1 >= 0.0) & (d3 <= 0.0)
+    ab_den = np.where((d1 - d3) > 1e-18, d1 - d3, 1.0)
+    v_ab = (d1 / ab_den)[:, :, None]
+    closest = np.where(m_ab[:, :, None], a + v_ab * ab, closest)
+
+    # Vertex regions C, B, A
+    m_c = (d6 >= 0.0) & (d5 <= d6)
+    closest = np.where(m_c[:, :, None], c, closest)
+    m_b = (d3 >= 0.0) & (d4 <= d3)
+    closest = np.where(m_b[:, :, None], b, closest)
+    m_a = (d1 <= 0.0) & (d2 <= 0.0)
+    closest = np.where(m_a[:, :, None], a, closest)
+
+    diff = p - closest
+    return float(np.sqrt(np.min(np.sum(diff * diff, axis=2))))
 
 
 def _principal_axis_metrics(verts: np.ndarray) -> dict[str, Any]:
@@ -115,11 +216,15 @@ def check_ifc_connectivity(
     min_slope_pct: float | None = None,
     max_slope_pct: float | None = None,
     forbidden_z_band_m: list[float] | None = None,
+    target_classes: list[str] | None = None,
+    target_points_m: list[dict[str, Any]] | None = None,
+    max_reach_mm: float = 2500.0,
     max_elements: int = 2000,
 ) -> dict[str, Any]:
-    """Audit 3D IFC element connectivity, disconnected islands, open ends, slopes, elevations and property sets."""
+    """Audit 3D IFC element connectivity, disconnected islands, open ends, slopes, elevations, target reach and property sets."""
     ifc_path = text(ifc_path, "ifc_path")
     gap_mm = number(gap_tolerance_mm, "gap_tolerance_mm", allow_zero=True)
+    reach_mm = number(max_reach_mm, "max_reach_mm", allow_zero=False)
     if not isinstance(use_solid_distance, bool):
         raise InputError("use_solid_distance must be a boolean")
     if isinstance(max_elements, bool) or not isinstance(max_elements, int) or not 1 <= max_elements <= HARD_MAX_ELEMENTS:
@@ -152,12 +257,28 @@ def check_ifc_connectivity(
         [text(v, "required_psets item") for v in sequence(required_psets, "required_psets")]
         if required_psets is not None else []
     )
+    tgt_classes: list[str] = (
+        [text(v, "target_classes item") for v in sequence(target_classes, "target_classes")]
+        if target_classes is not None else []
+    )
+    tgt_points: list[tuple[str, np.ndarray]] = []
+    if target_points_m is not None:
+        for idx_p, raw_pt in enumerate(sequence(target_points_m, "target_points_m")):
+            pt_obj = mapping(raw_pt, f"target_points_m[{idx_p}]")
+            pt_name = text(pt_obj.get("name", f"point_{idx_p + 1}"), f"target_points_m[{idx_p}].name")
+            coords = sequence(pt_obj.get("xyz_m"), f"target_points_m[{idx_p}].xyz_m")
+            if len(coords) not in (2, 3) or any(
+                isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v))
+                for v in coords
+            ):
+                raise InputError(f"target_points_m[{idx_p}].xyz_m must be [x, y] or [x, y, z] in meters")
+            tgt_points.append((pt_name, np.array([float(v) for v in coords], dtype=float)))
 
     model = _read_ifc(source)
     schema = str(model.schema)
     unit = _unit_name(model)
     known_schema = ifcopenshell.schema_by_name(schema)
-    for cls in classes:
+    for cls in (*classes, *tgt_classes):
         try:
             known_schema.declaration_by_name(cls)
         except RuntimeError as exc:
@@ -201,6 +322,8 @@ def check_ifc_connectivity(
     pset_coverage: Counter[str] = Counter()
     element_psets: dict[str, dict[str, dict[str, Any]]] = {}
 
+    network_meshes: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+
     with IFC_GEOM_LOCK:
         for el in selected:
             gid = el.GlobalId or f"#{el.id()}"
@@ -228,6 +351,12 @@ def check_ifc_connectivity(
                         hi = verts.max(axis=0)
                         center = 0.5 * (lo + hi)
                         axis_metrics = _principal_axis_metrics(verts)
+                        if tgt_classes or tgt_points:
+                            faces = np.asarray(shape.geometry.faces, dtype=int).reshape(-1, 3)
+                            if len(faces) > 2048:
+                                faces = faces[::max(1, len(faces) // 2048)][:2048]
+                            tris = verts[faces] if len(faces) else np.empty((0, 3, 3), dtype=float)
+                            network_meshes[gid] = (_mesh_sample_points(verts, tris, max_pts=160), tris)
                         entities_by_gid[gid] = el
                         shapes.append(shape)
                     else:
@@ -373,9 +502,10 @@ def check_ifc_connectivity(
         for gid in sorted(adj) if len(adj[gid]) == 1
     ]
 
-    # Slope analysis on linear elements
+    # Slope analysis on linear elements (vertical risers/drops >= 75 deg reported separately from horizontal grade outliers)
     linear_segments: list[dict[str, Any]] = []
     slope_outliers: list[dict[str, Any]] = []
+    vertical_risers: list[dict[str, Any]] = []
     for gid in sorted(info):
         m = info[gid]["metrics"]
         if m is None:
@@ -391,8 +521,11 @@ def check_ifc_connectivity(
         }
         linear_segments.append(row)
         sp = m["slope_pct"]
-        if (min_slope_pct is not None and (sp is None or sp < min_slope_pct)) or (
-            max_slope_pct is not None and (sp is None or sp > max_slope_pct)
+        if sp is None or m["slope_deg"] >= 75.0:
+            vertical_risers.append(row)
+            continue
+        if (min_slope_pct is not None and sp < min_slope_pct) or (
+            max_slope_pct is not None and sp > max_slope_pct
         ):
             slope_outliers.append(row)
 
@@ -455,6 +588,106 @@ def check_ifc_connectivity(
         for cls_name, vals in sorted(class_z_bounds.items())
     }
 
+    # Optional 3D consumer / service-entry reach audit
+    reach_audit: dict[str, Any] | None = None
+    if tgt_classes or tgt_points:
+        reach_m = reach_mm / 1000.0
+        net_items = [
+            (gid, info[gid]["lo"], info[gid]["hi"], network_meshes.get(gid))
+            for gid in sorted(info)
+            if info[gid]["lo"] is not None and info[gid]["hi"] is not None
+        ]
+
+        def _nearest_network_dist_m(
+            t_lo: np.ndarray, t_hi: np.ndarray,
+            t_pts: np.ndarray | None, t_tris: np.ndarray | None,
+            two_d: bool = False,
+        ) -> tuple[float, str]:
+            best_d = math.inf
+            best_id = ""
+            axes = 2 if two_d else 3
+            for ngid, nlo, nhi, nmesh in net_items:
+                gaps = [max(0.0, float(t_lo[a] - nhi[a]), float(nlo[a] - t_hi[a])) for a in range(axes)]
+                aabb_d = math.sqrt(sum(g * g for g in gaps))
+                if aabb_d >= best_d:
+                    continue
+                d_val = aabb_d
+                if nmesh is not None and t_pts is not None and len(t_pts):
+                    n_pts, n_tris = nmesh
+                    cand_dists: list[float] = []
+                    if len(n_tris):
+                        cand_dists.append(_points_to_triangles_min_dist(t_pts[:, :axes], n_tris[:, :, :axes]))
+                    if t_tris is not None and len(t_tris) and len(n_pts):
+                        cand_dists.append(_points_to_triangles_min_dist(n_pts[:, :axes], t_tris[:, :, :axes]))
+                    if cand_dists:
+                        d_val = max(aabb_d, min(cand_dists))
+                if d_val < best_d:
+                    best_d = d_val
+                    best_id = ngid
+            return best_d, best_id
+
+        target_results: list[dict[str, Any]] = []
+        unreached: list[dict[str, Any]] = []
+        seen_tgt_steps: set[int] = set(seen_steps)
+        with IFC_GEOM_LOCK:
+            for tcls in tgt_classes:
+                for tel in model.by_type(tcls):
+                    if tel.id() in seen_tgt_steps or tel.Representation is None:
+                        continue
+                    seen_tgt_steps.add(tel.id())
+                    tgid = tel.GlobalId or f"#{tel.id()}"
+                    tname = tel.Name or tgid
+                    try:
+                        tshape = ifcopenshell.geom.create_shape(settings, tel)
+                        tverts = np.asarray(tshape.geometry.verts, dtype=float).reshape(-1, 3)
+                        if not len(tverts) or not np.all(np.isfinite(tverts)):
+                            continue
+                        tfaces = np.asarray(tshape.geometry.faces, dtype=int).reshape(-1, 3)
+                    except RuntimeError:
+                        continue
+                    if len(tfaces) > 1024:
+                        tfaces = tfaces[::max(1, len(tfaces) // 1024)][:1024]
+                    ttris = tverts[tfaces] if len(tfaces) else np.empty((0, 3, 3), dtype=float)
+                    tpts = _mesh_sample_points(tverts, ttris, max_pts=96)
+                    tlo, thi = tverts.min(axis=0), tverts.max(axis=0)
+                    dist_m, near_id = _nearest_network_dist_m(tlo, thi, tpts, ttris, two_d=False)
+                    rec = {
+                        "target": tname,
+                        "id": tgid,
+                        "kind": tel.is_a(),
+                        "distance_mm": round(dist_m * 1000.0, 1) if math.isfinite(dist_m) else None,
+                        "nearest_element_id": near_id or None,
+                        "reached": bool(dist_m <= reach_m),
+                    }
+                    target_results.append(rec)
+                    if not rec["reached"]:
+                        unreached.append(rec)
+
+        for pt_name, coords in tgt_points:
+            two_d = len(coords) == 2
+            pt3 = np.array([coords[0], coords[1], 0.0 if two_d else coords[2]], dtype=float)
+            dist_m, near_id = _nearest_network_dist_m(pt3, pt3, pt3.reshape(1, 3), None, two_d=two_d)
+            rec = {
+                "target": pt_name,
+                "kind": "point_2d" if two_d else "point_3d",
+                "xyz_m": [round(float(v), 4) for v in coords],
+                "distance_mm": round(dist_m * 1000.0, 1) if math.isfinite(dist_m) else None,
+                "nearest_element_id": near_id or None,
+                "reached": bool(dist_m <= reach_m),
+            }
+            target_results.append(rec)
+            if not rec["reached"]:
+                unreached.append(rec)
+
+        reach_audit = {
+            "max_reach_mm": reach_mm,
+            "target_count": len(target_results),
+            "reached_count": len(target_results) - len(unreached),
+            "unreached_count": len(unreached),
+            "unreached_targets": unreached[:MAX_REPORTED],
+            "targets": target_results[:MAX_REPORTED],
+        }
+
     return {
         "source_path": ifc_path,
         "source_sha256": hashlib.sha256(source).hexdigest(),
@@ -472,6 +705,7 @@ def check_ifc_connectivity(
         "z_band_violation_count": len(z_band_violations) if z_band is not None else None,
         "z_band_violations_by_class": dict(z_band_by_class) if z_band is not None else None,
         "z_band_violations": z_band_violations[:MAX_REPORTED] if z_band is not None else None,
+        "reach_audit": reach_audit,
         "port_or_rel_connection_count": len(explicit_edges),
         "geometric_connection_count": len(geom_edges),
         "component_count": len(components),
@@ -481,6 +715,7 @@ def check_ifc_connectivity(
         "open_end_count": len(open_ends),
         "open_ends": open_ends[:MAX_REPORTED],
         "linear_segment_count": len(linear_segments),
+        "vertical_riser_count": len(vertical_risers),
         "slope_outlier_count": len(slope_outliers) if (min_slope_pct is not None or max_slope_pct is not None) else None,
         "slope_outliers": slope_outliers[:MAX_REPORTED] if (min_slope_pct is not None or max_slope_pct is not None) else None,
         "linear_segments_sample": linear_segments[:50],

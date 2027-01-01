@@ -136,10 +136,17 @@ def _extract_docx_segments(payload: bytes) -> tuple[list[tuple[str, str]], dict[
                     who = f"{author}, {date[:10]}" if date else author
                     segments.append((f"comment #{cid} ({who})", txt))
 
+        embedded_images = sorted(
+            n for n in names
+            if n.startswith("word/media/") and not n.endswith("/")
+        )
+
     meta = {
         "paragraphs_indexed": len(segments),
         "annotation_or_comment_count": comments_count,
         "tracked_deletions_count": deletions_count,
+        "embedded_image_count": len(embedded_images),
+        "embedded_images": embedded_images[:50],
         "first_heading_or_subject": first_heading,
     }
     return segments, meta
@@ -177,6 +184,11 @@ def _extract_xlsx_segments(payload: bytes) -> tuple[list[tuple[str, str]], dict[
             except ET.ParseError:
                 pass
 
+        embedded_images = sorted(
+            n for n in zip_names
+            if (n.startswith("xl/media/") or n.startswith("xl/charts/")) and not n.endswith("/")
+        )
+
     wb = load_workbook(io.BytesIO(payload), read_only=True, data_only=True)
     segments: list[tuple[str, str]] = []
     sheet_names: list[str] = []
@@ -207,6 +219,8 @@ def _extract_xlsx_segments(payload: bytes) -> tuple[list[tuple[str, str]], dict[
         "sheets": sheet_names,
         "hidden_sheets": hidden_sheets,
         "annotation_or_comment_count": len(raw_comments),
+        "embedded_image_count": len(embedded_images),
+        "embedded_images": embedded_images[:50],
         "first_heading_or_subject": ", ".join(sheet_names[:8]),
     }
     return segments, meta
@@ -245,6 +259,8 @@ def _extract_pdf_segments(payload: bytes) -> tuple[list[tuple[str, str]], dict[s
                     continue
                 subtype = str(obj.get("/Subtype", ""))
                 contents = str(obj.get("/Contents", "") or "").strip()
+                if not contents and obj.get("/RC"):
+                    contents = " ".join(re.sub(r"<[^>]+>", " ", str(obj.get("/RC") or "")).split())
                 subj = str(obj.get("/Subj", "") or "").strip()
                 author = str(obj.get("/T", "") or "").strip()
                 if contents or subj:
@@ -306,12 +322,76 @@ def _extract_eml_segments(payload: bytes) -> tuple[list[tuple[str, str]], dict[s
     return segments, meta
 
 
+def _decode_dxf_codes(val: str) -> str:
+    """Decode common AutoCAD %% control sequences into searchable Unicode symbols."""
+    return (
+        re.sub(r"%%c", "\u00d8", val, flags=re.I)
+        .replace("%%d", "\u00b0").replace("%%D", "\u00b0")
+        .replace("%%p", "\u00b1").replace("%%P", "\u00b1")
+    )
+
+
 def _extract_dxf_segments(payload: bytes) -> tuple[list[tuple[str, str]], dict[str, Any]]:
-    raw = payload.decode("utf-8", "replace").splitlines()
-    segments = []
-    for idx in range(0, len(raw) - 1, 2):
-        if raw[idx].strip() == "1" and raw[idx + 1].strip():
-            segments.append((f"dxf line {idx + 2}", raw[idx + 1].strip()))
+    """Extract TEXT, full multi-chunk MTEXT, MLEADER, DIMENSION and INSERT ATTRIB strings via ezdxf."""
+    segments: list[tuple[str, str]] = []
+    try:
+        from pathlib import Path
+        import tempfile
+        from ezdxf import recover
+        from ezdxf.tools.text import plain_mtext
+
+        with tempfile.TemporaryDirectory() as folder:
+            p = Path(folder, "doc.dxf")
+            p.write_bytes(payload)
+            doc, _ = recover.readfile(p)
+        for layout_name in doc.layouts.names_in_taborder():
+            space = doc.layouts.get(layout_name)
+            for entity in space:
+                dt = entity.dxftype()
+                lyr = getattr(entity.dxf, "layer", "0") or "0"
+                if dt == "TEXT":
+                    txt = _decode_dxf_codes(" ".join((entity.dxf.text or "").split()))
+                    if txt:
+                        segments.append((f"{layout_name}/{lyr} TEXT", txt))
+                elif dt == "MTEXT":
+                    try:
+                        raw_m = entity.plain_text()
+                    except Exception:
+                        raw_m = getattr(entity, "text", "") or ""
+                    txt = _decode_dxf_codes(" ".join(raw_m.split()))
+                    if txt:
+                        segments.append((f"{layout_name}/{lyr} MTEXT", txt))
+                elif dt in ("MLEADER", "MULTILEADER"):
+                    ctx = getattr(entity, "context", None)
+                    mt = getattr(ctx, "mtext", None) if ctx is not None else None
+                    raw_ml = getattr(mt, "default_content", "") if mt is not None else ""
+                    txt = _decode_dxf_codes(" ".join(plain_mtext(raw_ml).split())) if raw_ml else ""
+                    if txt:
+                        segments.append((f"{layout_name}/{lyr} MLEADER", txt))
+                elif dt == "DIMENSION":
+                    ov = (entity.dxf.text or "").strip()
+                    if ov and ov != "<>":
+                        segments.append((f"{layout_name}/{lyr} DIMENSION", _decode_dxf_codes(" ".join(ov.split()))))
+                    else:
+                        try:
+                            meas = entity.get_measurement()
+                            if isinstance(meas, (int, float)):
+                                segments.append((f"{layout_name}/{lyr} DIMENSION", f"{meas:.4g}"))
+                        except Exception:
+                            pass
+                elif dt == "INSERT":
+                    bname = getattr(entity.dxf, "name", "")
+                    for att in getattr(entity, "attribs", ()) or ():
+                        tag = (getattr(att.dxf, "tag", "") or "").strip()
+                        val = _decode_dxf_codes(" ".join((getattr(att.dxf, "text", "") or "").split()))
+                        if val:
+                            segments.append((f"{layout_name}/{lyr} INSERT {bname}.{tag}", val))
+    except Exception:
+        # Fallback to raw ASCII group-code scan (1, 3, 304) if ezdxf fails.
+        raw = payload.decode("utf-8", "replace").splitlines()
+        for idx in range(0, len(raw) - 1, 2):
+            if raw[idx].strip() in ("1", "3", "304") and raw[idx + 1].strip():
+                segments.append((f"dxf line {idx + 2}", _decode_dxf_codes(raw[idx + 1].strip())))
     meta = {
         "text_entities": len(segments),
         "annotation_or_comment_count": 0,
@@ -476,6 +556,10 @@ def search_project_documents(
         result["documents_with_hidden_sheets"] = [
             {"path": d["path"], "hidden_sheets": d["hidden_sheets"]}
             for d in inventory if d.get("hidden_sheets")
+        ]
+        result["documents_with_embedded_images"] = [
+            {"path": d["path"], "count": d["embedded_image_count"], "images": d["embedded_images"]}
+            for d in inventory if d.get("embedded_image_count", 0) > 0
         ]
     else:
         result["query"] = query

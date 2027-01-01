@@ -29,6 +29,32 @@ def _colebrook_f(re: float, eps_over_d: float) -> float:
     return 1.0 / (inv_sf ** 2)
 
 
+def _pipe_headloss_ft(
+    q_gpm: float,
+    length_ft: float,
+    diam_in: float,
+    method: str,
+    c_hw: float,
+    roughness_in: float,
+    k_minor: float,
+    nu_ft2_s: float,
+) -> float:
+    """Unsigned pipe friction + minor head loss (ft) for flow magnitude q_gpm >= 0."""
+    if q_gpm <= 1e-12:
+        return 0.0
+    q_cfs = q_gpm * _GPM_TO_CFS
+    d_ft = diam_in / 12.0
+    area = 0.25 * math.pi * (d_ft ** 2)
+    v = q_cfs / area
+    h_min = k_minor * (v ** 2) / (2.0 * 32.174)
+    if method == "hazen_williams":
+        r_hw = 4.727 * length_ft / ((c_hw ** 1.852) * (d_ft ** 4.8704))
+        return r_hw * (q_cfs ** 1.852) + h_min
+    re = v * d_ft / nu_ft2_s
+    f = _colebrook_f(re, roughness_in / diam_in)
+    return f * (length_ft / d_ft) * (v ** 2) / (2.0 * 32.174) + h_min
+
+
 def _pipe_flow_gpm(
     dh_ft: float,
     length_ft: float,
@@ -38,8 +64,39 @@ def _pipe_flow_gpm(
     roughness_in: float,
     k_minor: float,
     nu_ft2_s: float,
+    check_valve: bool = False,
+    pump_h0_ft: float | None = None,
+    pump_a_coeff: float = 0.0,
 ) -> float:
-    """Solve signed flow Q (gpm) in a single pipe for given head drop dh_ft = H_u - H_v."""
+    """Solve signed flow Q (gpm) in a single pipe (with optional pump curve H_0 - a*Q^2 and check valve)."""
+    if pump_h0_ft is not None:
+        avail_h = dh_ft + pump_h0_ft
+        if avail_h <= 1e-12:
+            if check_valve:
+                return 0.0
+            # Reverse flow against pump shutoff when no check valve is installed
+            return -_pipe_flow_gpm(-avail_h, length_ft, diam_in, method, c_hw, roughness_in, k_minor, nu_ft2_s)
+        # Monotonic solve of _pipe_headloss_ft(Q) + pump_a_coeff * Q^2 = avail_h for Q > 0
+        q_hi = math.sqrt(avail_h / pump_a_coeff) if pump_a_coeff > 1e-18 else max(
+            10.0,
+            _pipe_flow_gpm(avail_h, length_ft, diam_in, method, c_hw, roughness_in, k_minor, nu_ft2_s),
+        )
+        while _pipe_headloss_ft(q_hi, length_ft, diam_in, method, c_hw, roughness_in, k_minor, nu_ft2_s) + pump_a_coeff * (q_hi ** 2) < avail_h:
+            q_hi *= 2.0
+        q_lo = 0.0
+        for _ in range(42):
+            q_mid = 0.5 * (q_lo + q_hi)
+            val = _pipe_headloss_ft(q_mid, length_ft, diam_in, method, c_hw, roughness_in, k_minor, nu_ft2_s) + pump_a_coeff * (q_mid ** 2)
+            if val < avail_h:
+                q_lo = q_mid
+            else:
+                q_hi = q_mid
+            if (q_hi - q_lo) <= 1e-9 * max(1.0, q_mid):
+                break
+        return 0.5 * (q_lo + q_hi)
+
+    if check_valve and dh_ft <= 0.0:
+        return 0.0
     if abs(dh_ft) < 1e-12:
         return 0.0
     sgn = 1.0 if dh_ft > 0 else -1.0
@@ -85,6 +142,7 @@ def _solve_scenario(
     closed_pipes: set[str],
     method: str,
     nu_ft2_s: float,
+    fluid_sg: float,
     min_residual_psi: float | None,
     max_velocity_fps: float | None,
 ) -> dict[str, Any]:
@@ -114,9 +172,10 @@ def _solve_scenario(
     solve_var_ids = [nid for nid in var_ids if nid in visited]
     var_index = {nid: idx for idx, nid in enumerate(solve_var_ids)}
 
-    # Initial guess: average fixed head minus small offset
+    # Initial guess: average fixed head (+ half pump shutoff if pumps exist so check-valved pumps start active)
     mean_h0 = sum(n["fixed_head_ft"] for n in fixed_nodes.values()) / len(fixed_nodes)
-    x0 = np.full(len(solve_var_ids), mean_h0 - 5.0, dtype=float)
+    max_pump_h0 = max((p["pump_h0_ft"] or 0.0 for p in active_pipes), default=0.0)
+    x0 = np.full(len(solve_var_ids), mean_h0 + (0.5 * max_pump_h0 if max_pump_h0 > 0 else -5.0), dtype=float)
 
     def node_head(nid: str, x: np.ndarray) -> float:
         if nid in fixed_nodes:
@@ -135,6 +194,9 @@ def _solve_scenario(
             q = _pipe_flow_gpm(
                 dh, p["length_ft"], p["diameter_in"], method,
                 p["C_hw"], p["roughness_in"], p["K_minor"], nu_ft2_s,
+                check_valve=p["check_valve"],
+                pump_h0_ft=p["pump_h0_ft"],
+                pump_a_coeff=p["pump_a_coeff"],
             )
             if u in var_index:
                 bal[var_index[u]] -= q
@@ -144,7 +206,7 @@ def _solve_scenario(
 
     max_imb = 0.0
     if solve_var_ids:
-        sol = least_squares(residuals, x0, ftol=1e-10, xtol=1e-10, gtol=1e-10, max_nfev=400)
+        sol = least_squares(residuals, x0, ftol=1e-10, xtol=1e-10, gtol=1e-10, max_nfev=600)
         heads_vec = sol.x
         max_imb = float(np.max(np.abs(sol.fun))) if sol.fun.size else 0.0
     else:
@@ -162,7 +224,7 @@ def _solve_scenario(
             }
             continue
         hgl = node_head(nid, heads_vec)
-        press = (hgl - n["elevation_ft"]) / _PSI_TO_FT
+        press = (hgl - n["elevation_ft"]) * fluid_sg / _PSI_TO_FT
         if nid not in fixed_nodes and press < min_press:
             min_press = press
             min_press_node = nid
@@ -188,22 +250,33 @@ def _solve_scenario(
         q = _pipe_flow_gpm(
             dh, p["length_ft"], p["diameter_in"], method,
             p["C_hw"], p["roughness_in"], p["K_minor"], nu_ft2_s,
+            check_valve=p["check_valve"],
+            pump_h0_ft=p["pump_h0_ft"],
+            pump_a_coeff=p["pump_a_coeff"],
         )
         d_ft = p["diameter_in"] / 12.0
         vel = abs(q * _GPM_TO_CFS) / (0.25 * math.pi * (d_ft ** 2))
         if vel > max_vel:
             max_vel = vel
             max_vel_pipe = p["id"]
-        pipe_out.append({
+        hl_ft = _pipe_headloss_ft(
+            abs(q), p["length_ft"], p["diameter_in"], method,
+            p["C_hw"], p["roughness_in"], p["K_minor"], nu_ft2_s,
+        )
+        p_rec: dict[str, Any] = {
             "id": p["id"],
             "from_node": p["from_node"],
             "to_node": p["to_node"],
             "closed": False,
             "flow_gpm": round(q, 2),
             "velocity_fps": round(vel, 3),
-            "headloss_ft": round(abs(dh), 3),
-            "headloss_psi": round(abs(dh) / _PSI_TO_FT, 3),
-        })
+            "headloss_ft": round(hl_ft, 3),
+            "headloss_psi": round(hl_ft * fluid_sg / _PSI_TO_FT, 3),
+        }
+        if p["pump_h0_ft"] is not None:
+            p_head = max(0.0, p["pump_h0_ft"] - p["pump_a_coeff"] * (q ** 2)) if q > 0 else p["pump_h0_ft"]
+            p_rec["pump_head_added_ft"] = round(p_head, 3)
+        pipe_out.append(p_rec)
 
     # Compute source inflows
     source_supply_gpm: dict[str, float] = {}
@@ -249,7 +322,7 @@ def solve_pipe_network_hydraulics(data: object) -> dict[str, Any]:
     req = {"evidence", "nodes", "pipes"}
     opt = {
         "network_id", "method", "default_C_hw", "default_roughness_in",
-        "kinematic_viscosity_ft2_s", "min_residual_pressure_psi", "max_velocity_fps",
+        "kinematic_viscosity_ft2_s", "fluid_sg", "min_residual_pressure_psi", "max_velocity_fps",
         "closed_pipes", "run_n_minus_1_breaks", "break_pipe_ids",
     }
     check_keys(data, req, req | opt, "input")
@@ -261,6 +334,7 @@ def solve_pipe_network_hydraulics(data: object) -> dict[str, Any]:
     def_c = number(data.get("default_C_hw", 120.0), "default_C_hw")
     def_eps = number(data.get("default_roughness_in", 0.0018), "default_roughness_in", allow_zero=True)
     nu = number(data.get("kinematic_viscosity_ft2_s", 1.217e-5), "kinematic_viscosity_ft2_s")
+    fluid_sg = number(data.get("fluid_sg", 1.0), "fluid_sg")
     min_p = number(data["min_residual_pressure_psi"], "min_residual_pressure_psi", allow_zero=True) if "min_residual_pressure_psi" in data else None
     max_v = number(data["max_velocity_fps"], "max_velocity_fps") if "max_velocity_fps" in data else None
 
@@ -282,7 +356,7 @@ def solve_pipe_network_hydraulics(data: object) -> dict[str, Any]:
         if "fixed_head_ft" in item and item["fixed_head_ft"] is not None:
             fh = signed_number(item["fixed_head_ft"], f"{lbl}.fixed_head_ft")
         elif "fixed_pressure_psi" in item and item["fixed_pressure_psi"] is not None:
-            fh = elev + signed_number(item["fixed_pressure_psi"], f"{lbl}.fixed_pressure_psi") * _PSI_TO_FT
+            fh = elev + signed_number(item["fixed_pressure_psi"], f"{lbl}.fixed_pressure_psi") * _PSI_TO_FT / fluid_sg
         nodes[nid] = {"elevation_ft": elev, "demand_gpm": dem, "fixed_head_ft": fh}
 
     pipes: list[dict[str, Any]] = []
@@ -292,7 +366,8 @@ def solve_pipe_network_hydraulics(data: object) -> dict[str, Any]:
         item = mapping(raw, lbl)
         check_keys(
             item, {"id", "from_node", "to_node", "length_ft", "diameter_in"},
-            {"id", "from_node", "to_node", "length_ft", "diameter_in", "C_hw", "roughness_in", "K_minor"},
+            {"id", "from_node", "to_node", "length_ft", "diameter_in", "C_hw", "roughness_in", "K_minor",
+             "check_valve", "pump_shutoff_head_ft", "pump_design_flow_gpm", "pump_design_head_ft"},
             lbl,
         )
         pid = text(item["id"], f"{lbl}.id")
@@ -305,6 +380,22 @@ def solve_pipe_network_hydraulics(data: object) -> dict[str, Any]:
             raise InputError(f"{lbl} references unknown node ({u} -> {v})")
         if u == v:
             raise InputError(f"{lbl} cannot connect node {u} to itself")
+        pump_keys = ("pump_shutoff_head_ft", "pump_design_flow_gpm", "pump_design_head_ft")
+        has_pump = any(k in item and item[k] is not None for k in pump_keys)
+        pump_h0 = None
+        pump_a = 0.0
+        if has_pump:
+            if not all(k in item and item[k] is not None for k in pump_keys):
+                raise InputError(f"{lbl} pump requires pump_shutoff_head_ft, pump_design_flow_gpm and pump_design_head_ft")
+            pump_h0 = number(item["pump_shutoff_head_ft"], f"{lbl}.pump_shutoff_head_ft")
+            q_des = number(item["pump_design_flow_gpm"], f"{lbl}.pump_design_flow_gpm")
+            h_des = number(item["pump_design_head_ft"], f"{lbl}.pump_design_head_ft", allow_zero=True)
+            if pump_h0 <= h_des:
+                raise InputError(f"{lbl}.pump_shutoff_head_ft must exceed pump_design_head_ft")
+            pump_a = (pump_h0 - h_des) / (q_des ** 2)
+        cv_raw = item.get("check_valve", has_pump)
+        if not isinstance(cv_raw, bool):
+            raise InputError(f"{lbl}.check_valve must be a boolean")
         pipes.append({
             "id": pid, "from_node": u, "to_node": v,
             "length_ft": number(item["length_ft"], f"{lbl}.length_ft"),
@@ -312,10 +403,13 @@ def solve_pipe_network_hydraulics(data: object) -> dict[str, Any]:
             "C_hw": number(item.get("C_hw", def_c), f"{lbl}.C_hw"),
             "roughness_in": number(item.get("roughness_in", def_eps), f"{lbl}.roughness_in", allow_zero=True),
             "K_minor": number(item.get("K_minor", 0.0), f"{lbl}.K_minor", allow_zero=True),
+            "check_valve": cv_raw,
+            "pump_h0_ft": pump_h0,
+            "pump_a_coeff": pump_a,
         })
 
     base_closed = set(text(x, "closed_pipes item") for x in sequence(data.get("closed_pipes", []), "closed_pipes"))
-    base_res = _solve_scenario(nodes, pipes, base_closed, method, nu, min_p, max_v)
+    base_res = _solve_scenario(nodes, pipes, base_closed, method, nu, fluid_sg, min_p, max_v)
 
     n1_results = None
     run_n1 = data.get("run_n_minus_1_breaks", False)
@@ -333,7 +427,7 @@ def solve_pipe_network_hydraulics(data: object) -> dict[str, Any]:
         for pid in target_ids:
             if pid not in seen_pipes:
                 raise InputError(f"break_pipe_ids references unknown pipe: {pid}")
-            sc = _solve_scenario(nodes, pipes, base_closed | {pid}, method, nu, min_p, max_v)
+            sc = _solve_scenario(nodes, pipes, base_closed | {pid}, method, nu, fluid_sg, min_p, max_v)
             p_min = sc["min_residual_pressure_psi"]
             if p_min is not None and p_min < worst_p:
                 worst_p = p_min

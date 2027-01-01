@@ -12,21 +12,50 @@ import ezdxf
 from engineering.common.validation import InputError, check_keys, mapping, number, sequence, text
 
 
-def read_feet_dxf(source_bytes: bytes) -> Any:
+_INSUNITS_TO_FT: dict[int, tuple[str, float]] = {
+    1: ("inches", 1.0 / 12.0),
+    2: ("feet", 1.0),
+    4: ("millimeters", 1.0 / 304.8),
+    5: ("centimeters", 1.0 / 30.48),
+    6: ("meters", 1.0 / 0.3048),
+}
+_ANNOTATION_DXFTYPES = {"TEXT", "MTEXT", "DIMENSION", "LEADER", "MLEADER", "POINT"}
+
+
+def read_feet_dxf(
+    source_bytes: bytes,
+    *,
+    allow_unit_conversion: bool = False,
+    unit_scale_to_ft: float | None = None,
+) -> tuple[Any, float, str]:
     try:
         source_text = source_bytes.decode("utf-8-sig")
         document = ezdxf.read(StringIO(source_text))
     except (UnicodeDecodeError, ezdxf.DXFError, ValueError, IndexError) as exc:
         raise InputError(f"could not read UTF-8 text DXF: {exc}") from exc
-    if document.header.get("$INSUNITS", 0) != 2:
-        raise InputError("DXF $INSUNITS must explicitly specify feet")
-    return document
+    insunits = int(document.header.get("$INSUNITS", 0))
+    if not allow_unit_conversion:
+        if insunits != 2:
+            raise InputError("DXF $INSUNITS must explicitly specify feet")
+        return document, 1.0, "feet"
+    if unit_scale_to_ft is not None:
+        return document, unit_scale_to_ft, f"custom_scale_insunits_{insunits}"
+    if insunits not in _INSUNITS_TO_FT:
+        raise InputError(
+            f"DXF $INSUNITS={insunits} has no automatic feet conversion; supply unit_scale_to_ft with allow_unit_conversion: true"
+        )
+    uname, scale = _INSUNITS_TO_FT[insunits]
+    return document, scale, uname
 
 
-def open_route_points(matches: list[Any], layer: str) -> list[Any]:
-    if len(matches) != 1 or matches[0].dxftype() != "LWPOLYLINE":
+def open_route_points(matches: list[Any], layer: str, *, allow_layer_annotations: bool = False) -> tuple[Any, list[Any]]:
+    filtered = (
+        [m for m in matches if m.dxftype() not in _ANNOTATION_DXFTYPES]
+        if allow_layer_annotations else matches
+    )
+    if len(filtered) != 1 or filtered[0].dxftype() != "LWPOLYLINE":
         raise InputError(f"layer {layer!r} must contain exactly one modelspace LWPOLYLINE and no other entities")
-    entity = matches[0]
+    entity = filtered[0]
     if entity.closed or tuple(entity.dxf.extrusion) != (0.0, 0.0, 1.0):
         raise InputError(f"layer {layer!r} must contain an open, unrotated LWPOLYLINE")
     points = list(entity.get_points("xyb"))
@@ -34,7 +63,7 @@ def open_route_points(matches: list[Any], layer: str) -> list[Any]:
         raise InputError(f"layer {layer!r} must contain 2 to 10000 vertices")
     if any(not all(math.isfinite(float(value)) for value in point) or point[2] != 0 for point in points):
         raise InputError(f"layer {layer!r} contains a non-finite vertex or curved segment")
-    return points
+    return entity, points
 
 
 def measure_dxf_routes(data: object, source_bytes: bytes) -> dict[str, Any]:
@@ -42,8 +71,16 @@ def measure_dxf_routes(data: object, source_bytes: bytes) -> dict[str, Any]:
     fields = {
         "source_path", "source_evidence", "termination_allowance_each_ft",
         "allowance_evidence", "routes",
+        "allow_unit_conversion", "unit_scale_to_ft", "allow_layer_annotations",
     }
     check_keys(data, {"source_path", "source_evidence", "routes"}, fields, "input")
+    allow_conv = data.get("allow_unit_conversion", False)
+    if not isinstance(allow_conv, bool):
+        raise InputError("allow_unit_conversion must be a boolean")
+    allow_annot = data.get("allow_layer_annotations", False)
+    if not isinstance(allow_annot, bool):
+        raise InputError("allow_layer_annotations must be a boolean")
+    u_scale = number(data["unit_scale_to_ft"], "unit_scale_to_ft") if data.get("unit_scale_to_ft") is not None else None
     path = text(data["source_path"], "source_path")
     source_evidence = text(data["source_evidence"], "source_evidence")
     allowance = (number(data["termination_allowance_each_ft"], "termination_allowance_each_ft", allow_zero=True)
@@ -82,7 +119,9 @@ def measure_dxf_routes(data: object, source_bytes: bytes) -> dict[str, Any]:
                                   if route.get("vertical_evidence") is not None else None),
         })
 
-    document = read_feet_dxf(source_bytes)
+    document, scale_ft, unit_name = read_feet_dxf(
+        source_bytes, allow_unit_conversion=allow_conv, unit_scale_to_ft=u_scale,
+    )
 
     entities: dict[str, list[Any]] = {layer: [] for layer in layers}
     for entity in document.modelspace():
@@ -93,16 +132,17 @@ def measure_dxf_routes(data: object, source_bytes: bytes) -> dict[str, Any]:
     results = []
     for route in selections:
         matches = entities[route["layer"].casefold()]
-        points = open_route_points(matches, route["layer"])
-        entity = matches[0]
+        entity, points = open_route_points(matches, route["layer"], allow_layer_annotations=allow_annot)
         segments = []
         for start, end in zip(points, points[1:]):
-            length = math.hypot(float(end[0] - start[0]), float(end[1] - start[1]))
+            sx, sy = float(start[0]) * scale_ft, float(start[1]) * scale_ft
+            ex, ey = float(end[0]) * scale_ft, float(end[1]) * scale_ft
+            length = math.hypot(ex - sx, ey - sy)
             if not math.isfinite(length):
                 raise InputError(f"layer {route['layer']!r} has a segment outside the supported numeric range")
             segments.append({
-                "start_xy_ft": [float(start[0]), float(start[1])],
-                "end_xy_ft": [float(end[0]), float(end[1])],
+                "start_xy_ft": [sx, sy],
+                "end_xy_ft": [ex, ey],
                 "length_ft": length,
             })
         try:
@@ -119,15 +159,20 @@ def measure_dxf_routes(data: object, source_bytes: bytes) -> dict[str, Any]:
             "horizontal_ft": horizontal, "termination_allowance_total_ft": allowance_total,
             "unrounded_length_ft": total, "length_ft_rounded_up": math.ceil(total) if total is not None else None,
         })
-    return {
+    out_dict: dict[str, Any] = {
         "status": "partial", "source_path": path, "source_evidence": source_evidence,
         "sha256": sha256(source_bytes).hexdigest(),
         "termination_allowance_each_ft": allowance, "allowance_evidence": allowance_evidence,
         "routes": results, "missing_inputs": missing_inputs,
         "limitations": (
             "Measures one explicitly selected open straight-segment modelspace LWPOLYLINE per layer "
-            "in a UTF-8 text DXF with feet units. Diagonal segments are measured as drawn. "
+            "in a UTF-8 text DXF with feet units (or explicit unit conversion when allow_unit_conversion is true). "
+            "Diagonal segments are measured as drawn. "
             "Vertical lengths and allowances are caller supplied; route selection, completeness, "
             "drawing scale, applicability, and engineering compliance are not verified."
         ),
     }
+    if allow_conv:
+        out_dict["dxf_units"] = unit_name
+        out_dict["unit_scale_to_ft"] = scale_ft
+    return out_dict

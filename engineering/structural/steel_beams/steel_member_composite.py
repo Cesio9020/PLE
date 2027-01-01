@@ -9,9 +9,9 @@ from engineering.common.validation import InputError, check_keys, mapping, numbe
 
 
 def _column_compression(spec: dict[str, Any]) -> dict[str, Any]:
-    """AISC 360 Ch. E3 flexural buckling capacity."""
+    """AISC 360 Ch. E3/E4/E7 flexural, torsional, and slender-element buckling capacity."""
     req = {"Ag_in2", "Fy_ksi", "rx_in", "ry_in", "Lx_ft", "Ly_ft"}
-    opt = {"E_ksi", "Kx", "Ky", "basis", "phi_c", "omega_c", "evidence"}
+    opt = {"E_ksi", "Kx", "Ky", "Q_slender", "Fe_torsional_ksi", "basis", "phi_c", "omega_c", "evidence"}
     check_keys(spec, req, req | opt, "compression")
     Ag = number(spec["Ag_in2"], "compression.Ag_in2")
     Fy = number(spec["Fy_ksi"], "compression.Fy_ksi")
@@ -22,6 +22,10 @@ def _column_compression(spec: dict[str, Any]) -> dict[str, Any]:
     Ly_in = number(spec["Ly_ft"], "compression.Ly_ft") * 12.0
     Kx = number(spec.get("Kx", 1.0), "compression.Kx")
     Ky = number(spec.get("Ky", 1.0), "compression.Ky")
+    Q_sl = number(spec.get("Q_slender", 1.0), "compression.Q_slender")
+    if Q_sl > 1.0:
+        raise InputError("compression.Q_slender must be <= 1.0")
+    Fe_tor = number(spec["Fe_torsional_ksi"], "compression.Fe_torsional_ksi") if "Fe_torsional_ksi" in spec else None
     basis = text(spec.get("basis", "LRFD"), "compression.basis").upper()
     if basis not in ("LRFD", "ASD"):
         raise InputError("compression.basis must be LRFD or ASD")
@@ -32,17 +36,22 @@ def _column_compression(spec: dict[str, Any]) -> dict[str, Any]:
     klr_y = Ky * Ly_in / ry
     klr = max(klr_x, klr_y)
     governing_axis = "x" if klr_x >= klr_y else "y"
-    Fe = (math.pi ** 2) * E / (klr ** 2)
-    ratio = Fy / Fe
+    Fe_flex = (math.pi ** 2) * E / (klr ** 2)
+    if Fe_tor is not None and Fe_tor < Fe_flex:
+        Fe = Fe_tor
+        governing_axis = "torsional_E4"
+    else:
+        Fe = Fe_flex
+    ratio = (Q_sl * Fy) / Fe
     if ratio <= 2.25:
-        Fcr = (0.658 ** ratio) * Fy
-        buckling_mode = "inelastic_flexural_buckling"
+        Fcr = Q_sl * (0.658 ** ratio) * Fy
+        buckling_mode = "inelastic_flexural_buckling" if Fe == Fe_flex else "inelastic_torsional_buckling"
     else:
         Fcr = 0.877 * Fe
-        buckling_mode = "elastic_flexural_buckling"
+        buckling_mode = "elastic_flexural_buckling" if Fe == Fe_flex else "elastic_torsional_buckling"
     Pn = Fcr * Ag
     Pc = phi_c * Pn if basis == "LRFD" else Pn / omega_c
-    return {
+    out: dict[str, Any] = {
         "basis": basis,
         "kl_r_x": round(klr_x, 3),
         "kl_r_y": round(klr_y, 3),
@@ -54,6 +63,187 @@ def _column_compression(spec: dict[str, Any]) -> dict[str, Any]:
         "buckling_mode": buckling_mode,
         "Pn_kip": round(Pn, 3),
         "Pc_kip": round(Pc, 3),
+    }
+    if Q_sl < 1.0:
+        out["Q_slender"] = round(Q_sl, 4)
+    return out
+
+
+def _beam_flexure_ltb(spec: dict[str, Any]) -> dict[str, Any]:
+    """AISC 360 Ch. F2 doubly-symmetric compact I-beam flexural & Lateral-Torsional Buckling capacity."""
+    req = {"Fy_ksi", "Zx_in3", "Sx_in3", "ry_in", "rts_in", "J_in4", "ho_in", "Lb_ft"}
+    opt = {"E_ksi", "Cb", "c_factor", "basis", "phi_b", "omega_b", "Mu_kip_ft", "evidence"}
+    check_keys(spec, req, req | opt, "beam_flexure_ltb")
+    Fy = number(spec["Fy_ksi"], "beam_flexure_ltb.Fy_ksi")
+    E = number(spec.get("E_ksi", 29000.0), "beam_flexure_ltb.E_ksi")
+    Zx = number(spec["Zx_in3"], "beam_flexure_ltb.Zx_in3")
+    Sx = number(spec["Sx_in3"], "beam_flexure_ltb.Sx_in3")
+    ry = number(spec["ry_in"], "beam_flexure_ltb.ry_in")
+    rts = number(spec["rts_in"], "beam_flexure_ltb.rts_in")
+    J = number(spec["J_in4"], "beam_flexure_ltb.J_in4")
+    ho = number(spec["ho_in"], "beam_flexure_ltb.ho_in")
+    Lb_ft = number(spec["Lb_ft"], "beam_flexure_ltb.Lb_ft", allow_zero=True)
+    Lb_in = Lb_ft * 12.0
+    Cb = number(spec.get("Cb", 1.0), "beam_flexure_ltb.Cb")
+    c_fac = number(spec.get("c_factor", 1.0), "beam_flexure_ltb.c_factor")
+    basis = text(spec.get("basis", "LRFD"), "beam_flexure_ltb.basis").upper()
+    if basis not in ("LRFD", "ASD"):
+        raise InputError("beam_flexure_ltb.basis must be LRFD or ASD")
+    phi_b = number(spec.get("phi_b", 0.90), "beam_flexure_ltb.phi_b")
+    omega_b = number(spec.get("omega_b", 1.67), "beam_flexure_ltb.omega_b")
+
+    Mp_in = Fy * Zx
+    Lp_in = 1.76 * ry * math.sqrt(E / Fy)
+    jc_sxho = (J * c_fac) / (Sx * ho)
+    fy_ratio = (0.7 * Fy) / E
+    Lr_in = 1.95 * rts * (E / (0.7 * Fy)) * math.sqrt(jc_sxho + math.sqrt((jc_sxho ** 2) + 6.76 * (fy_ratio ** 2)))
+
+    if Lb_in <= Lp_in:
+        Mn_in = Mp_in
+        zone = "plastic_no_ltb"
+        Fcr_ltb = None
+    elif Lb_in <= Lr_in:
+        mr_in = 0.7 * Fy * Sx
+        Mn_in = min(Mp_in, Cb * (Mp_in - (Mp_in - mr_in) * ((Lb_in - Lp_in) / (Lr_in - Lp_in))))
+        zone = "inelastic_ltb"
+        Fcr_ltb = None
+    else:
+        sl_rts = Lb_in / rts
+        Fcr_ltb = ((Cb * (math.pi ** 2) * E) / (sl_rts ** 2)) * math.sqrt(1.0 + 0.078 * jc_sxho * (sl_rts ** 2))
+        Mn_in = min(Mp_in, Fcr_ltb * Sx)
+        zone = "elastic_ltb"
+
+    Mp_ft = Mp_in / 12.0
+    Mn_ft = Mn_in / 12.0
+    Mc_ft = (phi_b * Mn_ft) if basis == "LRFD" else (Mn_ft / omega_b)
+    out: dict[str, Any] = {
+        "basis": basis,
+        "Lb_ft": Lb_ft,
+        "Lp_ft": round(Lp_in / 12.0, 3),
+        "Lr_ft": round(Lr_in / 12.0, 3),
+        "Cb": Cb,
+        "ltb_zone": zone,
+        "Mp_kip_ft": round(Mp_ft, 3),
+        "Mn_kip_ft": round(Mn_ft, 3),
+        "Mc_kip_ft": round(Mc_ft, 3),
+    }
+    if Fcr_ltb is not None:
+        out["Fcr_ltb_ksi"] = round(Fcr_ltb, 3)
+    if "Mu_kip_ft" in spec and spec["Mu_kip_ft"] is not None:
+        Mu = abs(signed_number(spec["Mu_kip_ft"], "beam_flexure_ltb.Mu_kip_ft"))
+        dcr = Mu / Mc_ft
+        out["Mu_kip_ft"] = Mu
+        out["flexure_dcr"] = round(dcr, 4)
+        out["status"] = "pass" if dcr <= 1.0 else "fail"
+    return out
+
+
+def _multi_story_seismic(spec: dict[str, Any]) -> dict[str, Any]:
+    """ASCE 7 §12.8 ELF multi-story vertical distribution Fx, story shear Vx, overturning Mx & P-Delta theta_x."""
+    req = {"SDS", "R", "Ie", "stories"}
+    opt = {"SD1", "T_s", "Cs_override", "Cd", "drift_limit_ratio", "beta_shear_ratio", "evidence"}
+    check_keys(spec, req, req | opt, "multi_story_seismic")
+    sds = number(spec["SDS"], "multi_story_seismic.SDS")
+    r_fac = number(spec["R"], "multi_story_seismic.R")
+    ie = number(spec["Ie"], "multi_story_seismic.Ie")
+    t_per = number(spec.get("T_s", 0.5), "multi_story_seismic.T_s")
+    cd = number(spec.get("Cd", r_fac), "multi_story_seismic.Cd")
+    drift_lim_ratio = number(spec.get("drift_limit_ratio", 0.020), "multi_story_seismic.drift_limit_ratio")
+    beta_sh = number(spec.get("beta_shear_ratio", 1.0), "multi_story_seismic.beta_shear_ratio")
+
+    if "Cs_override" in spec and spec["Cs_override"] is not None:
+        cs = number(spec["Cs_override"], "multi_story_seismic.Cs_override")
+    else:
+        cs = sds / (r_fac / ie)
+        if "SD1" in spec and spec["SD1"] is not None:
+            sd1 = number(spec["SD1"], "multi_story_seismic.SD1")
+            cs = min(cs, sd1 / (t_per * (r_fac / ie)))
+        cs_min = max(0.044 * sds * ie, 0.01)
+        cs = max(cs, cs_min)
+
+    if t_per <= 0.5:
+        k_exp = 1.0
+    elif t_per >= 2.5:
+        k_exp = 2.0
+    else:
+        k_exp = 1.0 + 0.5 * (t_per - 0.5)
+
+    raw_stories = sequence(spec["stories"], "multi_story_seismic.stories")
+    if not raw_stories:
+        raise InputError("multi_story_seismic.stories must not be empty")
+    parsed: list[dict[str, Any]] = []
+    for idx, raw in enumerate(raw_stories):
+        lbl = f"stories[{idx}]"
+        item = mapping(raw, lbl)
+        check_keys(
+            item,
+            {"id", "height_hx_ft", "weight_wx_kip"},
+            {"id", "height_hx_ft", "weight_wx_kip", "story_stiffness_k_kip_per_in", "total_gravity_Px_kip"},
+            lbl,
+        )
+        parsed.append({
+            "id": text(item["id"], f"{lbl}.id"),
+            "hx_ft": number(item["height_hx_ft"], f"{lbl}.height_hx_ft"),
+            "wx_kip": number(item["weight_wx_kip"], f"{lbl}.weight_wx_kip"),
+            "k_kip_in": number(item["story_stiffness_k_kip_per_in"], f"{lbl}.story_stiffness_k_kip_per_in")
+            if item.get("story_stiffness_k_kip_per_in") is not None else None,
+            "px_kip": number(item["total_gravity_Px_kip"], f"{lbl}.total_gravity_Px_kip")
+            if item.get("total_gravity_Px_kip") is not None else None,
+        })
+    parsed.sort(key=lambda s: s["hx_ft"])
+    for i in range(1, len(parsed)):
+        if parsed[i]["hx_ft"] <= parsed[i - 1]["hx_ft"]:
+            raise InputError("multi_story_seismic.stories must have strictly increasing height_hx_ft")
+
+    w_tot = sum(s["wx_kip"] for s in parsed)
+    v_base = cs * w_tot
+    whk_list = [s["wx_kip"] * (s["hx_ft"] ** k_exp) for s in parsed]
+    sum_whk = sum(whk_list)
+    fx_list = [v_base * (whk / sum_whk) for whk in whk_list]
+    theta_max = min(0.5 / max(beta_sh * cd, 1e-6), 0.25)
+
+    story_rows: list[dict[str, Any]] = []
+    for i, s in enumerate(parsed):
+        hsx_ft = s["hx_ft"] - (parsed[i - 1]["hx_ft"] if i > 0 else 0.0)
+        hsx_in = hsx_ft * 12.0
+        vx = sum(fx_list[j] for j in range(i, len(parsed)))
+        h_below = parsed[i - 1]["hx_ft"] if i > 0 else 0.0
+        mot_below = sum(fx_list[j] * (parsed[j]["hx_ft"] - h_below) for j in range(i, len(parsed)))
+        px_grav = s["px_kip"] if s["px_kip"] is not None else sum(parsed[j]["wx_kip"] for j in range(i, len(parsed)))
+        rec: dict[str, Any] = {
+            "id": s["id"],
+            "height_hx_ft": s["hx_ft"],
+            "story_height_hsx_ft": round(hsx_ft, 3),
+            "Cvx": round(whk_list[i] / sum_whk, 5),
+            "Fx_kip": round(fx_list[i], 3),
+            "story_shear_Vx_kip": round(vx, 3),
+            "overturning_moment_below_kip_ft": round(mot_below, 2),
+        }
+        if s["k_kip_in"] is not None and vx > 0.0:
+            delta_xe_in = vx / s["k_kip_in"]
+            delta_x_in = cd * delta_xe_in / ie
+            allow_in = drift_lim_ratio * hsx_in
+            theta_x = (px_grav * delta_x_in * ie) / (vx * hsx_in * cd)
+            rec["design_story_drift_in"] = round(delta_x_in, 4)
+            rec["allowable_drift_in"] = round(allow_in, 4)
+            rec["drift_status"] = "pass" if delta_x_in <= allow_in else "fail"
+            rec["p_delta_theta"] = round(theta_x, 4)
+            rec["p_delta_amplification_ad"] = round(1.0 / max(1.0 - theta_x, 1e-6), 4) if theta_x > 0.10 else 1.0
+            rec["p_delta_status"] = (
+                "pass_neglect" if theta_x <= 0.10
+                else ("amplify_forces_and_drifts" if theta_x <= theta_max else "fail_unstable_exceeds_theta_max")
+            )
+        story_rows.append(rec)
+
+    base_mot = sum(fx_list[j] * parsed[j]["hx_ft"] for j in range(len(parsed)))
+    return {
+        "Cs": round(cs, 5),
+        "k_exponent": round(k_exp, 3),
+        "total_seismic_weight_kip": round(w_tot, 2),
+        "base_shear_V_kip": round(v_base, 3),
+        "base_overturning_moment_kip_ft": round(base_mot, 2),
+        "theta_max": round(theta_max, 4),
+        "stories": story_rows,
     }
 
 
@@ -511,21 +701,28 @@ def _monorail_hoist(spec: dict[str, Any]) -> dict[str, Any]:
 
 
 def check_steel_member_and_composite(data: object) -> dict[str, Any]:
-    """Screen steel column/beam-column (AISC 360 Ch. E/H), composite beam (Ch. I), J10 web loads, or monorail hoist."""
+    """Screen steel column/beam-column (AISC 360 Ch. E/F2/H), composite beam (Ch. I), J10 web, monorail, or multi-story ELF."""
     data = mapping(data, "input")
     allowed = {
-        "member_id", "evidence", "compression", "Pt_kip", "Mcx_kip_ft", "Mcy_kip_ft",
+        "member_id", "evidence", "compression", "beam_flexure_ltb", "Pt_kip", "Mcx_kip_ft", "Mcy_kip_ft",
         "Vc_kip", "load_cases", "composite_beam", "web_concentrated_load", "monorail_hoist",
+        "multi_story_seismic",
     }
     check_keys(data, {"evidence"}, allowed, "input")
-    if not any(k in data for k in ("compression", "load_cases", "composite_beam", "web_concentrated_load", "monorail_hoist")):
+    active_blocks = (
+        "compression", "beam_flexure_ltb", "load_cases", "composite_beam",
+        "web_concentrated_load", "monorail_hoist", "multi_story_seismic",
+    )
+    if not any(k in data for k in active_blocks):
         raise InputError(
-            "provide at least one of compression, load_cases, composite_beam, web_concentrated_load or monorail_hoist"
+            "provide at least one of compression, beam_flexure_ltb, load_cases, composite_beam, "
+            "web_concentrated_load, monorail_hoist or multi_story_seismic"
         )
     evidence = text(data["evidence"], "evidence")
     member_id = text(data.get("member_id", "member"), "member_id")
 
     comp_res = _column_compression(mapping(data["compression"], "compression")) if "compression" in data else None
+    ltb_res = _beam_flexure_ltb(mapping(data["beam_flexure_ltb"], "beam_flexure_ltb")) if "beam_flexure_ltb" in data else None
     Pc = comp_res["Pc_kip"] if comp_res is not None else None
     Pt = number(data["Pt_kip"], "Pt_kip") if "Pt_kip" in data else None
     Mcx = number(data["Mcx_kip_ft"], "Mcx_kip_ft") if "Mcx_kip_ft" in data else None
@@ -533,6 +730,8 @@ def check_steel_member_and_composite(data: object) -> dict[str, Any]:
     Vc = number(data["Vc_kip"], "Vc_kip") if "Vc_kip" in data else None
 
     comp_beam_res = _composite_beam(mapping(data["composite_beam"], "composite_beam")) if "composite_beam" in data else None
+    if Mcx is None and ltb_res is not None:
+        Mcx = ltb_res["Mc_kip_ft"]
     if Mcx is None and comp_beam_res is not None:
         Mcx = comp_beam_res["phi_Mn_kip_ft"]
 
@@ -548,8 +747,12 @@ def check_steel_member_and_composite(data: object) -> dict[str, Any]:
         _monorail_hoist(mapping(data["monorail_hoist"], "monorail_hoist"))
         if "monorail_hoist" in data else None
     )
+    elf_res = (
+        _multi_story_seismic(mapping(data["multi_story_seismic"], "multi_story_seismic"))
+        if "multi_story_seismic" in data else None
+    )
 
-    return {
+    out: dict[str, Any] = {
         "status": "partial",
         "member_id": member_id,
         "evidence": evidence,
@@ -559,9 +762,15 @@ def check_steel_member_and_composite(data: object) -> dict[str, Any]:
         "web_concentrated_load": web_res,
         "monorail_hoist": mono_res,
         "limitations": (
-            "Applies AISC 360 Ch. E3 flexural buckling (non-slender compact elements), Ch. H1-1a/H1-1b axial-flexure "
-            "interaction, Ch. I3.2 positive-moment composite beam strength and I_LB deflection, Ch. J10 web local "
-            "yielding/crippling/flange local bending, and ASCE 7 §4.9 / AISC DG 7 / Appendix 3 monorail hoist checks. "
-            "Verify compactness, unbraced length/LTB, web sidesway/compression buckling, deck rib factors and connections."
+            "Applies AISC 360 Ch. E3/E4/E7 flexural/torsional buckling, Ch. F2 doubly-symmetric I-beam LTB, "
+            "Ch. H1-1a/H1-1b axial-flexure interaction, Ch. I3.2 positive-moment composite beam strength and I_LB "
+            "deflection, Ch. J10 web local yielding/crippling/flange local bending, ASCE 7 §4.9 / AISC DG 7 / "
+            "Appendix 3 monorail hoist checks, and ASCE 7 §12.8 multi-story ELF & P-Delta screening. "
+            "Verify compactness, web sidesway/compression buckling, deck rib factors and connections."
         ),
     }
+    if ltb_res is not None:
+        out["beam_flexure_ltb"] = ltb_res
+    if elf_res is not None:
+        out["multi_story_seismic"] = elf_res
+    return out

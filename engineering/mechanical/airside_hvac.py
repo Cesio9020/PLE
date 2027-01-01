@@ -116,6 +116,7 @@ def _psychrometrics_and_coil(spec: dict[str, Any]) -> dict[str, Any]:
     qt_kw = qt_btuh / 3412.142
     shr = qs_btuh / qt_btuh if abs(qt_btuh) > 1e-6 else 1.0
 
+    cond_lb_hr = max(0.0, m_dot_lb_hr * (st_in["W_lb_per_lb"] - st_out["W_lb_per_lb"]))
     out: dict[str, Any] = {
         "altitude_ft": alt, "patm_psia": round(p_atm, 3), "density_ratio": round(rho_ratio, 4),
         "entering_air": st_in, "leaving_air": st_out,
@@ -125,6 +126,8 @@ def _psychrometrics_and_coil(spec: dict[str, Any]) -> dict[str, Any]:
         "total_capacity_kw": round(qt_kw, 2),
         "total_capacity_tons": round(qt_btuh / 12000.0, 2),
         "sensible_heat_ratio": round(shr, 4),
+        "condensate_removal_lb_per_hr": round(cond_lb_hr, 2),
+        "condensate_removal_gph": round(cond_lb_hr / 8.337, 3),
     }
     if "required_sensible_kw" in spec:
         req_kw = number(spec["required_sensible_kw"], "required_sensible_kw")
@@ -383,14 +386,102 @@ def _iec_weather_bin(spec: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _vault_and_spot_ventilation(spec: dict[str, Any]) -> dict[str, Any]:
+    """Switchgear/transformer vault sensible heat ventilation, louver free/gross area & spot-cooler heat balance."""
+    req = {"heat_loss_kw"}
+    opt = {
+        "max_temp_rise_C", "max_temp_rise_F", "air_density_kg_m3", "air_cp_kj_kg_K",
+        "max_louver_free_velocity_fpm", "louver_free_area_pct", "screen_derating_factor",
+        "provided_louver_gross_area_ft2",
+        "spot_cooler_mode", "spot_cooler_cop", "corridor_temp_diff_C", "exhaust_m3_s_per_kw_rejected",
+        "evidence",
+    }
+    check_keys(spec, req, req | opt, "vault_and_spot_ventilation")
+    q_kw = number(spec["heat_loss_kw"], "vault_and_spot_ventilation.heat_loss_kw")
+    if "max_temp_rise_C" in spec:
+        dt_c = number(spec["max_temp_rise_C"], "vault_and_spot_ventilation.max_temp_rise_C")
+    elif "max_temp_rise_F" in spec:
+        dt_c = number(spec["max_temp_rise_F"], "vault_and_spot_ventilation.max_temp_rise_F") * 5.0 / 9.0
+    else:
+        dt_c = 10.0
+    rho = number(spec.get("air_density_kg_m3", 1.204), "vault_and_spot_ventilation.air_density_kg_m3")
+    cp = number(spec.get("air_cp_kj_kg_K", 1.006), "vault_and_spot_ventilation.air_cp_kj_kg_K")
+
+    q_m3_s = q_kw / (rho * cp * dt_c)
+    q_cfm = q_m3_s * 2118.88
+    v_free_fpm = number(spec.get("max_louver_free_velocity_fpm", 500.0), "max_louver_free_velocity_fpm")
+    fa_pct = number(spec.get("louver_free_area_pct", 50.0), "louver_free_area_pct")
+    if fa_pct > 100.0:
+        raise InputError("louver_free_area_pct must be <= 100")
+    scr_fac = number(spec.get("screen_derating_factor", 1.0), "screen_derating_factor")
+    if scr_fac > 1.0:
+        raise InputError("screen_derating_factor must be <= 1.0")
+
+    free_area_ft2 = q_cfm / v_free_fpm
+    gross_area_ft2 = free_area_ft2 / ((fa_pct / 100.0) * scr_fac)
+    out: dict[str, Any] = {
+        "heat_loss_kw": q_kw,
+        "design_temp_rise_C": round(dt_c, 2),
+        "design_temp_rise_F": round(dt_c * 1.8, 2),
+        "required_airflow_m3_s": round(q_m3_s, 3),
+        "required_airflow_cfm": round(q_cfm, 1),
+        "min_louver_free_area_ft2": round(free_area_ft2, 2),
+        "min_louver_free_area_m2": round(free_area_ft2 * 0.092903, 3),
+        "min_louver_gross_area_ft2": round(gross_area_ft2, 2),
+        "min_louver_gross_area_m2": round(gross_area_ft2 * 0.092903, 3),
+    }
+    if "provided_louver_gross_area_ft2" in spec:
+        prov_g = number(spec["provided_louver_gross_area_ft2"], "provided_louver_gross_area_ft2")
+        act_v_fpm = q_cfm / (prov_g * (fa_pct / 100.0) * scr_fac)
+        out["provided_louver_gross_area_ft2"] = prov_g
+        out["actual_free_area_velocity_fpm"] = round(act_v_fpm, 1)
+        out["louver_status"] = "pass" if prov_g >= gross_area_ft2 else "fail_undersized"
+
+    if "spot_cooler_mode" in spec:
+        mode = text(spec["spot_cooler_mode"], "spot_cooler_mode").lower()
+        if mode not in ("water_cooled", "ducted_single_hose", "ducted_dual_hose"):
+            raise InputError("spot_cooler_mode must be water_cooled, ducted_single_hose or ducted_dual_hose")
+        cop = number(spec.get("spot_cooler_cop", 3.0), "spot_cooler_cop")
+        dt_corr = signed_number(spec.get("corridor_temp_diff_C", 0.0), "corridor_temp_diff_C")
+        exh_fac = number(spec.get("exhaust_m3_s_per_kw_rejected", 0.055), "exhaust_m3_s_per_kw_rejected")
+        if mode == "ducted_single_hose" and dt_corr > 0.0:
+            # Single-hose exhaust depressurizes room and pulls warm corridor makeup air into the room
+            inf_gain_per_kw_rej = rho * cp * exh_fac * dt_corr
+            denom = 1.0 - inf_gain_per_kw_rej * (1.0 + 1.0 / cop)
+            if denom <= 0.05:
+                raise InputError("single-hose infiltration heat penalty exceeds spot-cooler net capacity")
+            q_cool_req = q_kw / denom
+        else:
+            q_cool_req = q_kw
+        w_elec_kw = q_cool_req / cop
+        q_rej_kw = q_cool_req + w_elec_kw
+        out["spot_cooler"] = {
+            "mode": mode,
+            "required_gross_cooling_kw": round(q_cool_req, 2),
+            "required_gross_cooling_tons": round(q_cool_req / 3.51685, 2),
+            "compressor_electric_kw": round(w_elec_kw, 2),
+            "condenser_heat_rejected_kw": round(q_rej_kw, 2),
+            "condenser_water_gpm_at_10F_rise": round((q_rej_kw * 3412.142) / (500.4 * 10.0), 2) if mode == "water_cooled" else 0.0,
+            "condenser_exhaust_cfm": round(q_rej_kw * exh_fac * 2118.88, 1) if mode != "water_cooled" else 0.0,
+        }
+    return out
+
+
 def analyze_airside_psychrometrics_and_duct(data: object) -> dict[str, Any]:
-    """Screen ASHRAE psychrometrics/CRAH coils, duct/exhaust static drops, raised-floor tiles, and/or IEC weather bins."""
+    """Screen ASHRAE psychrometrics/CRAH coils, duct/exhaust static drops, floor tiles, IEC bins & vault ventilation."""
     data = mapping(data, "input")
-    allowed = {"system_id", "evidence", "psychrometrics_and_coil", "duct_and_exhaust_pressure", "floor_tile_schedule", "iec_weather_bin"}
+    allowed = {
+        "system_id", "evidence", "psychrometrics_and_coil", "duct_and_exhaust_pressure",
+        "floor_tile_schedule", "iec_weather_bin", "vault_and_spot_ventilation",
+    }
     check_keys(data, {"evidence"}, allowed, "input")
-    if not any(k in data for k in ("psychrometrics_and_coil", "duct_and_exhaust_pressure", "floor_tile_schedule", "iec_weather_bin")):
-        raise InputError("provide at least one of psychrometrics_and_coil, duct_and_exhaust_pressure, floor_tile_schedule or iec_weather_bin")
-    return {
+    blocks = (
+        "psychrometrics_and_coil", "duct_and_exhaust_pressure", "floor_tile_schedule",
+        "iec_weather_bin", "vault_and_spot_ventilation",
+    )
+    if not any(k in data for k in blocks):
+        raise InputError(f"provide at least one of {', '.join(blocks)}")
+    out: dict[str, Any] = {
         "status": "partial",
         "system_id": text(data.get("system_id", "airside_hvac"), "system_id"),
         "evidence": text(data["evidence"], "evidence"),
@@ -400,7 +491,13 @@ def analyze_airside_psychrometrics_and_duct(data: object) -> dict[str, Any]:
         "iec_weather_bin": _iec_weather_bin(mapping(data["iec_weather_bin"], "iec_weather_bin")) if "iec_weather_bin" in data else None,
         "limitations": (
             "Applies ASHRAE moist-air psychrometrics, Huebscher/Darcy duct static losses, orifice raised-floor "
-            "tile flow, and steady-state IEC bin dispatch. 3-D underfloor recirculation/bypass CFD, coil row "
-            "wetted-surface UA curves, and OEM fan-curve surge limits require separate verification."
+            "tile flow, steady-state IEC bin dispatch, and sensible vault/louver heat balance. 3-D underfloor "
+            "recirculation/bypass CFD, coil row wetted-surface UA curves, and OEM fan-curve surge limits "
+            "require separate verification."
         ),
     }
+    if "vault_and_spot_ventilation" in data:
+        out["vault_and_spot_ventilation"] = _vault_and_spot_ventilation(
+            mapping(data["vault_and_spot_ventilation"], "vault_and_spot_ventilation")
+        )
+    return out

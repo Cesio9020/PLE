@@ -25,7 +25,9 @@ def _pipe_thermal_expansion(spec: dict[str, Any]) -> dict[str, Any]:
         "material", "alpha_per_C", "E_mpa", "allowable_stress_SA_mpa",
         "loop_type", "loop_width_to_height_ratio", "provided_leg_length_m",
         "operating_pressure_bar", "wall_thickness_mm", "pipe_plus_fluid_kg_per_m",
-        "shoe_friction_mu", "expansion_joint_eff_area_cm2", "evidence",
+        "shoe_friction_mu", "expansion_joint_eff_area_cm2",
+        "station_from_anchor_m", "shoe_length_mm", "min_shoe_seat_margin_mm",
+        "nearest_gusset_clearance_mm", "evidence",
     }
     check_keys(spec, req, req | opt, "pipe_thermal_expansion")
     L_m = number(spec["pipe_length_m"], "pipe_thermal_expansion.pipe_length_m")
@@ -121,6 +123,27 @@ def _pipe_thermal_expansion(spec: dict[str, Any]) -> dict[str, Any]:
             "total_anchor_thrust_kN": round(f_fric_kn + f_bend_kn + f_press_kn, 2),
             "total_anchor_thrust_kip": round((f_fric_kn + f_bend_kn + f_press_kn) * 0.224809, 2),
         }
+
+    if "shoe_length_mm" in spec or "nearest_gusset_clearance_mm" in spec:
+        x_sta = number(spec.get("station_from_anchor_m", 0.5 * L_m), "station_from_anchor_m", allow_zero=True)
+        d_sta_mm = alpha * (x_sta * 1000.0) * dt_c
+        shoe_chk: dict[str, Any] = {
+            "station_from_anchor_m": x_sta,
+            "station_thermal_travel_mm": round(d_sta_mm, 2),
+        }
+        if "shoe_length_mm" in spec:
+            s_len = number(spec["shoe_length_mm"], "shoe_length_mm")
+            min_seat = number(spec.get("min_shoe_seat_margin_mm", 25.0), "min_shoe_seat_margin_mm", allow_zero=True)
+            # Centered cold installation leaves 0.5 * shoe_length_mm travel to beam edge (or full shoe_length - min_seat if offset-preset)
+            rem_seat = 0.5 * s_len - d_sta_mm
+            shoe_chk["remaining_centered_seat_mm"] = round(rem_seat, 2)
+            shoe_chk["shoe_seating_status"] = "pass" if rem_seat >= min_seat else "fail_unseating_risk"
+        if "nearest_gusset_clearance_mm" in spec:
+            g_clr = number(spec["nearest_gusset_clearance_mm"], "nearest_gusset_clearance_mm", allow_zero=True)
+            rem_clr = g_clr - d_sta_mm
+            shoe_chk["remaining_gusset_clearance_mm"] = round(rem_clr, 2)
+            shoe_chk["gusset_clash_status"] = "pass" if rem_clr > 0.0 else "fail_clash"
+        out["shoe_and_clearance_audit"] = shoe_chk
     return out
 
 
@@ -129,7 +152,9 @@ def _vibration_isolation(spec: dict[str, Any]) -> dict[str, Any]:
     req = {"operating_rpm", "static_deflection_in"}
     opt = {
         "damping_ratio", "target_isolation_pct", "floor_static_deflection_in",
-        "equipment_weight_lb", "inertia_base_weight_lb", "min_mass_ratio", "evidence",
+        "equipment_weight_lb", "inertia_base_weight_lb", "min_mass_ratio",
+        "flex_connector_live_length_in", "flex_max_lateral_offset_in", "expected_lateral_offset_in",
+        "evidence",
     }
     check_keys(spec, req, req | opt, "vibration_isolation")
     rpm = number(spec["operating_rpm"], "vibration_isolation.operating_rpm")
@@ -174,6 +199,19 @@ def _vibration_isolation(spec: dict[str, Any]) -> dict[str, Any]:
         min_mr = number(spec.get("min_mass_ratio", 1.5), "min_mass_ratio")
         out["inertia_base_mass_ratio"] = round(mr, 3)
         out["inertia_base_status"] = "pass" if mr >= min_mr else "fail"
+
+    if "expected_lateral_offset_in" in spec and "flex_max_lateral_offset_in" in spec:
+        off_act = number(spec["expected_lateral_offset_in"], "expected_lateral_offset_in", allow_zero=True)
+        off_max = number(spec["flex_max_lateral_offset_in"], "flex_max_lateral_offset_in")
+        fc_out: dict[str, Any] = {
+            "expected_lateral_offset_in": off_act,
+            "max_allowable_offset_in": off_max,
+            "offset_dcr": round(off_act / off_max, 4),
+            "status": "pass" if off_act <= off_max else "fail_excess_offset",
+        }
+        if "flex_connector_live_length_in" in spec:
+            fc_out["live_length_in"] = number(spec["flex_connector_live_length_in"], "flex_connector_live_length_in")
+        out["flex_connector"] = fc_out
     return out
 
 

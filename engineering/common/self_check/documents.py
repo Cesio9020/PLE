@@ -162,7 +162,7 @@ def hidden_trap_summary(name: str, payload: bytes) -> str:
                 notes.append(f"{len(hidden)} hidden sheet(s): {shown}")
             if comment_files:
                 notes.append(f"cell comments ({len(comment_files)} sheet(s))")
-        elif suffix == ".pdf" and (b"/Annots" in payload or b"/AcroForm" in payload):
+        elif suffix == ".pdf" and (b"/Annots" in payload or b"/AcroForm" in payload or b"/ObjStm" in payload):
             from pypdf import PdfReader
 
             reader = PdfReader(io.BytesIO(payload))
@@ -174,7 +174,9 @@ def hidden_trap_summary(name: str, payload: bytes) -> str:
                     for raw in annot_list or []:
                         obj = raw.get_object() if hasattr(raw, "get_object") else raw
                         if isinstance(obj, dict) and (
-                            str(obj.get("/Contents", "") or "").strip() or str(obj.get("/Subj", "") or "").strip()
+                            str(obj.get("/Contents", "") or "").strip()
+                            or str(obj.get("/Subj", "") or "").strip()
+                            or str(obj.get("/RC", "") or "").strip()
                         ):
                             annots_count += 1
                 if annots_count:
@@ -224,7 +226,7 @@ def _json_tables(value: Any, place: str = "") -> list[Table]:
 
 def _pdf_annots_and_fields(payload: bytes) -> list[str]:
     """Extract PDF markup annotations (/Annots) and AcroForm widget values (/V) when present."""
-    if b"/Annots" not in payload and b"/AcroForm" not in payload:
+    if b"/Annots" not in payload and b"/AcroForm" not in payload and b"/ObjStm" not in payload:
         return []
     extras: list[str] = []
     try:
@@ -243,6 +245,8 @@ def _pdf_annots_and_fields(payload: bytes) -> list[str]:
                         continue
                     subj = str(obj.get("/Subj", "") or "").strip()
                     contents = str(obj.get("/Contents", "") or "").strip()
+                    if not contents and obj.get("/RC"):
+                        contents = " ".join(re.sub(r"<[^>]+>", " ", str(obj.get("/RC") or "")).split())
                     if subj or contents:
                         body = f"{subj}: {contents}" if (subj and contents and subj != contents) else (contents or subj)
                         extras.append(f"[annot] {body}")
@@ -288,9 +292,39 @@ def read_document(name: str, payload: bytes) -> Document:
         content = body.get_content() if body else ""
         text = f"{message['subject'] or ''}\n{message['date'] or ''}\n{re.sub(r'<[^>]+>', ' ', content)}"
     elif suffix == ".dxf":
-        # Group code 1 holds the text of TEXT, MTEXT and attributes.
-        raw = payload.decode("utf-8", "replace").splitlines()
-        text = "\n".join(value for code, value in zip(raw[::2], raw[1::2]) if code.strip() == "1")
+        lines_out: list[str] = []
+        try:
+            from pathlib import Path
+            import tempfile
+            import ezdxf
+
+            with tempfile.TemporaryDirectory() as directory:
+                dxf_path = Path(directory, "drawing.dxf")
+                dxf_path.write_bytes(payload)
+                drawing = ezdxf.readfile(dxf_path)
+            for layout in drawing.layouts:
+                for entity in layout:
+                    kind = entity.dxftype()
+                    if kind == "TEXT":
+                        val = str(entity.dxf.get("text", "") or "").strip()
+                        if val:
+                            lines_out.append(val)
+                    elif kind == "MTEXT":
+                        val = entity.plain_text().strip() if hasattr(entity, "plain_text") else str(entity.text or "").strip()
+                        if val:
+                            lines_out.append(val)
+                    elif kind == "INSERT":
+                        for attrib in getattr(entity, "attribs", ()):
+                            val = str(attrib.dxf.get("text", "") or "").strip()
+                            if val:
+                                lines_out.append(val)
+        except Exception:  # pylint: disable=broad-exception-caught
+            pass
+        if not lines_out:
+            # Fallback: group codes 1 and 3 hold TEXT, MTEXT and attribute text.
+            raw = payload.decode("utf-8", "replace").splitlines()
+            lines_out = [value for code, value in zip(raw[::2], raw[1::2]) if code.strip() in ("1", "3")]
+        text = "\n".join(lines_out)
     elif suffix in READABLE or suffix == "":
         if suffix == "":
             if not payload or len(payload) > MAX_EXTENSIONLESS_BYTES or b"\0" in payload[:4096]:

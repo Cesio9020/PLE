@@ -9,7 +9,7 @@ from engineering.common.validation import InputError
 
 MAX_AREA = 16_000_000
 MAX_THICKNESS = 14
-ANGLES = range(0, 90, 15)  # each also finds the lines at right angles to it
+ANGLES = range(0, 90, 5)  # 5-degree sweep (max 2.5 deg off-axis) also finds orthogonal lines 90..175 deg
 
 
 def _runs(mask: np.ndarray, shortest: int) -> np.ndarray:
@@ -26,7 +26,11 @@ def raster_segments(gray: np.ndarray, shortest: int) -> tuple[np.ndarray, np.nda
     """Return segments [x0, y0, x1, y1] and styles [0, 0, 0, width] in image pixels."""
     if gray.size > MAX_AREA:
         raise InputError("choose a crop of at most 16 million pixels, such as 4000 x 4000, to follow a scanned line")
-    paper, ink = np.median(gray), np.percentile(gray, 0.5)
+    # Invert light-on-dark CAD screenshots so bright lines become dark strokes on a light background.
+    if float(np.median(gray)) < 110.0:
+        gray = 255.0 - gray
+    ink_pct = min(0.5, max(0.01, 25.0 * 100.0 / max(gray.size, 1)))
+    paper, ink = float(np.median(gray)), float(np.percentile(gray, ink_pct))
     if paper - ink < 40:
         raise InputError("no clear dark lines in this view")
     dark = gray < (paper + ink) / 2

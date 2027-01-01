@@ -54,6 +54,35 @@ def _paths(page: pdfium.PdfPage) -> Iterator[tuple[Any, np.ndarray]]:
                          for i in range(pdfium_c.FPDFFormObj_CountObjects(handle)))
 
 
+def _filled_ribbon_segment(points: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray, float] | None:
+    """Extract centerline endpoints and width when a stroke-less filled polygon is a narrow CAD line bar."""
+    if not 4 <= len(points) <= 8:
+        return None
+    pts = np.asarray(points, dtype=float)
+    if np.hypot(*(pts[0] - pts[-1])) <= 1e-3:
+        pts = pts[:-1]
+    if len(pts) < 4:
+        return None
+    mean = pts.mean(axis=0)
+    centered = pts - mean
+    _, _, vt = np.linalg.svd(centered, full_matrices=False)
+    proj = centered @ vt.T
+    span_major = float(proj[:, 0].max() - proj[:, 0].min())
+    span_minor = float(proj[:, 1].max() - proj[:, 1].min())
+    if span_major < 12.0 or not (0.4 <= span_minor <= 16.0) or span_major < 4.5 * span_minor:
+        return None
+    # Verify actual polygon fill area is close to a solid rectangle (rules out L-frames or triangles).
+    poly = shapely.Polygon(pts)
+    if not poly.is_valid:
+        poly = poly.buffer(0)
+    rect_area = span_major * span_minor
+    if poly.is_empty or not (0.72 * rect_area <= float(poly.area) <= 1.15 * rect_area):
+        return None
+    p0 = mean + float(proj[:, 0].min()) * vt[0]
+    p1 = mean + float(proj[:, 0].max()) * vt[0]
+    return p0, p1, round(span_minor, 2)
+
+
 def stroked_segments(page: pdfium.PdfPage, size: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:
     """Return segments [x0, y0, x1, y1] in page pixels and their [r, g, b, width] styles."""
     to_pixels = page_transform(page, size)
@@ -64,13 +93,43 @@ def stroked_segments(page: pdfium.PdfPage, size: tuple[int, int]) -> tuple[np.nd
     colour = [ctypes.c_uint() for _ in range(4)]
     for handle, matrix in _paths(page):
         pdfium_c.FPDFPath_GetDrawMode(handle, fill, stroke)
+        if not stroke.value and not fill.value:
+            continue
+        affine = to_pixels @ matrix
         if not stroke.value:
+            # CAD plotters often export thick lines, walls or busways as narrow stroke-less filled bars.
+            pdfium_c.FPDFPageObj_GetFillColor(handle, *colour)
+            if not colour[3].value:
+                continue
+            f_rgb = tuple(float(part.value) for part in colour[:3])
+            sub_pts: list[np.ndarray] = []
+            for index in range(pdfium_c.FPDFPath_CountSegments(handle)):
+                part = pdfium_c.FPDFPath_GetPathSegment(handle, index)
+                kind = pdfium_c.FPDFPathSegment_GetType(part)
+                if kind == pdfium_c.FPDF_SEGMENT_MOVETO and sub_pts:
+                    rib = _filled_ribbon_segment(sub_pts)
+                    if rib is not None:
+                        segments.append((*rib[0], *rib[1]))
+                        styles.append((*f_rgb, rib[2]))
+                    sub_pts = []
+                pdfium_c.FPDFPathSegment_GetPoint(part, x, y)
+                sub_pts.append(affine @ (x.value, y.value, 1))
+                if pdfium_c.FPDFPathSegment_GetClose(part) and sub_pts:
+                    rib = _filled_ribbon_segment(sub_pts)
+                    if rib is not None:
+                        segments.append((*rib[0], *rib[1]))
+                        styles.append((*f_rgb, rib[2]))
+                    sub_pts = []
+            if sub_pts:
+                rib = _filled_ribbon_segment(sub_pts)
+                if rib is not None:
+                    segments.append((*rib[0], *rib[1]))
+                    styles.append((*f_rgb, rib[2]))
             continue
         pdfium_c.FPDFPageObj_GetStrokeColor(handle, *colour)
         if not colour[3].value:
             continue
         pdfium_c.FPDFPageObj_GetStrokeWidth(handle, width)
-        affine = to_pixels @ matrix
         scale = abs(np.linalg.det(affine[:, :2])) ** 0.5
         style = (*(float(part.value) for part in colour[:3]), round(width.value * scale, 2))
         start = current = np.zeros(2)
@@ -245,18 +304,65 @@ def trace_line(
     whole = shapely.union_all(geometry[member])
     others = np.ones(len(segments), dtype=bool)
     others[same[member]] = False
-    others &= np.hypot(segments[:, 2] - segments[:, 0], segments[:, 3] - segments[:, 1]) >= 40
+    non_member_idx = np.nonzero(~np.isin(np.arange(len(segments)), same[member]))[0]
+    seg_lengths = np.hypot(segments[:, 2] - segments[:, 0], segments[:, 3] - segments[:, 1])
+    others &= seg_lengths >= 40
     other_tree = shapely.STRtree(lines[others]) if others.any() else None
+
+    # Detect 1- or 2-segment leader pointers whose tip touches `whole` (<= 8 px)
+    # and whose tail terminates beside a text label (<= 28 px).
+    leader_tails: list[shapely.Point] = []
+    cand_mask = np.zeros(len(segments), dtype=bool)
+    cand_mask[non_member_idx] = (seg_lengths[non_member_idx] >= 12) & (seg_lengths[non_member_idx] <= 240)
+    cand_segs = segments[cand_mask]
+    if 0 < len(cand_segs) <= 15_000:
+        p_starts = shapely.points(cand_segs[:, :2])
+        p_ends = shapely.points(cand_segs[:, 2:])
+        d_starts = shapely.distance(whole, p_starts)
+        d_ends = shapely.distance(whole, p_ends)
+        hop1_tails: list[np.ndarray] = []
+        rest_segs: list[np.ndarray] = []
+        for idx_c in range(len(cand_segs)):
+            ds, de = float(d_starts[idx_c]), float(d_ends[idx_c])
+            if ds <= 8.0 and de > 12.0:
+                tail = cand_segs[idx_c, 2:]
+                leader_tails.append(shapely.Point(tail))
+                hop1_tails.append(tail)
+            elif de <= 8.0 and ds > 12.0:
+                tail = cand_segs[idx_c, :2]
+                leader_tails.append(shapely.Point(tail))
+                hop1_tails.append(tail)
+            elif ds > 8.0 and de > 8.0 and seg_lengths[cand_mask][idx_c] <= 120:
+                rest_segs.append(cand_segs[idx_c])
+        # Second hop of a bent 2-segment CAD leader (e.g. angled pointer + short horizontal dogleg)
+        if hop1_tails and rest_segs and len(rest_segs) <= 5000:
+            rest_arr = np.asarray(rest_segs)
+            tail_tree = shapely.STRtree([shapely.Point(t) for t in hop1_tails])
+            for seg2 in rest_arr:
+                if len(tail_tree.query(shapely.Point(seg2[:2]), predicate="dwithin", distance=4.0)) > 0:
+                    leader_tails.append(shapely.Point(seg2[2:]))
+                elif len(tail_tree.query(shapely.Point(seg2[2:]), predicate="dwithin", distance=4.0)) > 0:
+                    leader_tails.append(shapely.Point(seg2[:2]))
+    leader_tree = shapely.STRtree(leader_tails) if leader_tails else None
+
     labels = []
     for left, top, text, right, bottom in texts:
         box = shapely.box(left, top, max(right, left + 1), max(bottom, top + 1))
-        distance = shapely.distance(whole, box)
-        if distance > LABEL_RADIUS:
+        distance = float(shapely.distance(whole, box))
+        via_leader = (
+            leader_tree is not None
+            and distance <= 240.0
+            and len(leader_tree.query(box, predicate="dwithin", distance=28.0)) > 0
+        )
+        if distance > LABEL_RADIUS and not via_leader:
             continue
-        closer = other_tree is not None and len(
-            other_tree.query(box, predicate="dwithin", distance=max(0, distance - 1))
-        ) > 0
-        labels.append((round(float(distance)), closer, text, left, top))
+        closer = (
+            not via_leader
+            and other_tree is not None
+            and len(other_tree.query(box, predicate="dwithin", distance=max(0.0, distance - 1.0))) > 0
+        )
+        note_text = f"{text} (joined by leader)" if (via_leader and distance > 18.0) else text
+        labels.append((round(distance), closer, note_text, left, top))
     return {
         "segments": [tuple(map(float, item)) for item in run],
         "length_px": float(np.hypot(run[:, 2] - run[:, 0], run[:, 3] - run[:, 1]).sum()),
@@ -283,8 +389,8 @@ def trace_notes(trace: dict[str, Any], gap: float, dpi: int, scanned: bool = Fal
         f"Open ends: {listed or 'none'}.\n"
         + (f"It carries straight on across {len(breaks)} short breaks, assumed to be the same line: "
            + "; ".join(f"[{x:.0f},{y:.0f}]" for x, y in breaks[:30]) + ". Check what is drawn in each break.\n" if breaks else "")
-        + ("This line was found by image analysis, not read from the file: straight parts at 15 degree steps only, curves "
-           "and faint or freehand lines are missed, and ends are approximate. Read its labels from the image.\n"
+        + ("This line was found by image analysis, not read from the file: straight parts at 5 degree steps, while tight curves "
+           "and faint or freehand lines can be missed, and ends are approximate. Read its labels from the image.\n"
            if scanned else "")
         + ("" if scanned else f"Stored text within {LABEL_RADIUS} px of it:\n{nearby or '- none'}\n")
         + "The trace joins lines of one style whose ends touch"

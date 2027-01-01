@@ -1100,15 +1100,17 @@ panel connections or structural adequacy. A partial result is not approval.
 
 ## Steel column, beam-column, composite beam, J10 web & monorail hoist
 
-`check_steel_member_and_composite` evaluates AISC 360 Ch. E3 flexural column
-buckling (`compression`), Ch. H1-1a/H1-1b combined axial + biaxial flexure
-interaction (`load_cases`), Ch. I3.2 positive-moment composite beam strength
-and lower-bound live-load deflection (`composite_beam`), Ch. J10 concentrated
-load web local yielding, web crippling and optional flange local bending
-(`web_concentrated_load`), and ASCE 7 §4.9 / AISC DG 7 / Appendix 3 moving
-monorail/hoist beams (`monorail_hoist`, including bottom-flange local bending
-and fatigue stress range). Provide at least one block. Input is YAML and output
-is JSON (`input_path` and `output_path` must differ).
+`check_steel_member_and_composite` evaluates AISC 360 Ch. E3/E4/E7 flexural and
+torsional/slender column buckling (`compression`), Ch. F2 doubly-symmetric
+I-beam Lateral-Torsional Buckling (`beam_flexure_ltb`), Ch. H1-1a/H1-1b combined
+axial + biaxial flexure interaction (`load_cases`), Ch. I3.2 positive-moment
+composite beam strength and lower-bound live-load deflection (`composite_beam`),
+Ch. J10 concentrated load web local yielding, web crippling and optional flange
+local bending (`web_concentrated_load`), ASCE 7 §4.9 / AISC DG 7 / Appendix 3
+moving monorail/hoist beams (`monorail_hoist`), and ASCE 7 §12.8 multi-story
+ELF vertical distribution, story shears, overturning, and §12.8.7 $P\text{-}\Delta$
+stability (`multi_story_seismic`). Provide at least one block. Input is YAML and
+output is JSON (`input_path` and `output_path` must differ).
 
 ```yaml
 member_id: C1_or_B1
@@ -1240,10 +1242,12 @@ seismic detailing, and concrete anchor breakout separately.
 
 `check_concrete_anchors_aci318` checks cast-in or post-installed concrete
 anchor groups per ACI 318 Ch. 17: steel strength in tension and shear, concrete
-breakout in tension (including 3-edge $h_{ef}$ reduction) and shear, pullout,
-concrete pryout, seismic 0.75 reduction factor, linear and 5/3 power-law
-tension-shear interaction, and optional rigid-base equipment overturning demand
-computation (`overturning`).
+breakout in tension (including 3-edge $h_{ef}$ reduction) and shear (including
+`shear_parallel_to_ca1: true` $2\times$ breakout), §17.6.5 adhesive bond
+strength (`tau_bond_psi` / `tau_cr_psi` / `tau_uncr_psi`), pullout, concrete
+pryout, seismic 0.75 reduction factor, linear and 5/3 power-law tension-shear
+interaction, and optional rigid-base equipment overturning demand computation
+(`overturning`).
 
 ```yaml
 anchor_id: UPS-ANC-1
@@ -1282,10 +1286,12 @@ independently.
 ## Concrete slab-on-grade verification
 
 `check_slab_on_grade` computes Westergaard/PCA/ACI 360 radius of relative
-stiffness $\ell$, single-load interior/edge/corner flexural stresses (with
-optional joint load transfer `joint_load_transfer_fraction` and steel/synthetic
-fiber residual strength `fiber_Re3_pct`), elastic subgrade deflection, and
-ACI 318 §22.6.5 interior punching shear for each load case.
+stiffness $\ell$, single-load and Kelvin-superposed adjacent-post/dual-wheel
+(`adjacent_loads`) interior/edge/corner flexural stresses (with optional joint
+load transfer `joint_load_transfer_fraction`, Friberg round-dowel concrete
+bearing `dowel_joint`, and steel/synthetic fiber residual strength
+`fiber_Re3_pct`), elastic subgrade deflection, and ACI 318 §22.6.5 interior
+punching shear for each load case.
 
 ```yaml
 slab_id: SOG-HALL
@@ -1409,13 +1415,15 @@ separately.
 
 ## Suspended trapeze hangers, threaded rods and seismic sway braces
 
-`check_suspended_hanger_and_brace` checks suspended MEP trapeze assemblies
-(provide at least one block): `trapeze_strut` (simply supported strut/channel
-reactions, factored bending + axial interaction, and exact service deflection),
-`sway_brace` (ASCE 7 Ch. 13 / NFPA 13 diagonal seismic brace axial force,
-vertical uplift component, and net rod uplift compression), and `threaded_rod`
-(AISC 360 Table J3.2 tension and Ch. E3 uplift buckling / rod-stiffener
-trigger).
+`check_suspended_hanger_and_brace` checks suspended MEP trapeze and rooftop curb
+assemblies (provide at least one block): `trapeze_strut` (simply supported
+strut/channel reactions, factored bending + axial interaction, and exact service
+deflection), `sway_brace` (ASCE 7 Ch. 13 / NFPA 13 diagonal seismic brace axial
+force, vertical uplift component, and net rod uplift compression),
+`threaded_rod` (AISC 360 Table J3.2 tension and Ch. E3 uplift buckling /
+rod-stiffener trigger), and `rooftop_curb_anchorage` (ASCE 7 §29.4 roof-zone
+wind uplift + §13.3 seismic $F_p$ across both unit-to-curb and curb-to-deck
+load-path interfaces).
 
 ```yaml
 assembly_id: TRAP-1

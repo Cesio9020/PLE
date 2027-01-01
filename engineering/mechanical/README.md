@@ -616,11 +616,13 @@ types. This calculator does not cover them.
 ## Air-side psychrometrics, CRAH coils, ducts/exhaust, floor tiles & IEC bins
 
 `analyze_airside_psychrometrics_and_duct` provides `psychrometrics_and_coil`
-(ASHRAE moist-air states, CRAH sensible/total capacity, CHW GPM and N+1
-fan-wall affinity power), `duct_and_exhaust_pressure` (Huebscher/Darcy duct,
-plenum and hot diesel-exhaust static loss), `floor_tile_schedule` (perforated
-tile orifice CFM vs. rack load), and `iec_weather_bin` (dry/wet/DX hours,
-fan/DX kWh and makeup water).
+(ASHRAE moist-air states, CRAH sensible/total capacity, dehumidification
+condensate GPH, CHW GPM and N+1 fan-wall affinity power),
+`duct_and_exhaust_pressure` (Huebscher/Darcy duct, plenum and hot diesel-exhaust
+static loss), `floor_tile_schedule` (perforated tile orifice CFM vs. rack load),
+`iec_weather_bin` (dry/wet/DX hours, fan/DX kWh and makeup water), and
+`vault_and_spot_ventilation` (switchgear/transformer vault CFM & louver
+free/gross area sizing plus portable spot-cooler heat balance).
 
 ```yaml
 system_id: HALL-AIR-1
@@ -656,11 +658,14 @@ iec_weather_bin:
 ## Plate heat exchangers, expansion/buffer tanks, valve Cv & pump TAB/NPSHa
 
 `size_heat_exchanger_and_hydronic_loop` provides `plate_hx` (counterflow/parallel
-LMTD & $\varepsilon$-NTU, PG25/glycol flows, area, optional booster heat pump),
+LMTD & $\varepsilon$-NTU, PG25–PG50/EG30–EG50/PAO/ester/fluorocarbon dielectric
+flows, area, optional booster heat pump),
 `expansion_and_buffer_tank` (ASHRAE closed-loop bladder expansion tank &
-chilled-water ride-through thermal buffer tank), and
+chilled-water ride-through thermal buffer tank),
 `valve_balancing_and_pump_tab` (RDHx/coil $C_v$ & authority, pump affinity-law
-TAB reconciliation, and suction-lift/flooded $\text{NPSH}_a$).
+TAB reconciliation, and suction-lift/flooded $\text{NPSH}_a$), and
+`parallel_manifold_balancing` (direct- or reverse-return multi-branch CDU /
+immersion / RDHx header balancing $C_v$ and authority solver).
 
 ```yaml
 system_id: CDU-POD-1
@@ -717,8 +722,10 @@ receivers:
 ## Clean-agent hold time (NFPA 2001), VESDA transport & LFL ventilation
 
 `check_fire_suppression_and_smoke` provides `clean_agent_hold_time` (NFPA 2001
-Annex C FK-5-1-12 / HFC-227ea / IG-55 / IG-541 enclosure hold time & agent mass
-from door-fan ELA), `aspirating_smoke_transport` (NFPA 72 VESDA pipe transit
+Annex C FK-5-1-12 / HFC-227ea / IG-55 / IG-541 enclosure hold time with optional
+door-fan `leakage_exponent_n`, logarithmic inert-gas flooding mass/volume, and
+enclosure pressure-relief vent sizing via `max_enclosure_pressure_pa` +
+`discharge_time_s`), `aspirating_smoke_transport` (NFPA 72 VESDA pipe transit
 time & hole-dilution sensitivity), and `gas_dilution_ventilation` (NFPA 855
 battery-room off-gas LFL % and ACH exhaust check).
 
@@ -738,10 +745,11 @@ gas_dilution_ventilation: {room_volume_ft3: 24000, gas_release_cfm: 25, gas_lfl_
 ## Pipe thermal expansion loops & spring vibration isolation
 
 `check_pipe_expansion_and_vibration` provides `pipe_thermal_expansion` (ASME
-B31.3 / Kellogg thermal growth, U-loop/L-bend leg sizing, guide spacing, and
-anchor friction/bending/pressure thrust) and `vibration_isolation` (ASHRAE
-Ch. 49 SDOF spring transmissibility, static deflection, floor-stiffness ratio,
-and inertia-base mass ratio).
+B31.3 / Kellogg thermal growth, U-loop/L-bend leg sizing, guide spacing,
+slide-shoe seating margin & brace-gusset clearance, and anchor
+friction/bending/pressure thrust) and `vibration_isolation` (ASHRAE Ch. 49 SDOF
+spring transmissibility, static deflection, floor-stiffness ratio, inertia-base
+mass ratio, and braided flex-connector lateral offset).
 
 ```yaml
 system_id: CHW-DN250-PUMP
@@ -755,8 +763,12 @@ vibration_isolation: {operating_rpm: 1780, static_deflection_in: 1.5, target_iso
 `analyze_thermal_stackup_and_condensation` provides `cold_plate_stackup`
 (junction-to-coolant thermal resistance with TIM aging & parallel flow
 maldistribution), `pipe_insulation_condensation` (exact cylindrical radial
-conduction minimum insulation thickness against ambient dew point), and
-`sidestream_filtration` (closed-loop bypass turnover time & particulate decay).
+conduction minimum insulation thickness against ambient dew point),
+`sidestream_filtration` (closed-loop bypass turnover time & particulate decay),
+`two_phase_immersion_relief` (NCG partial pressure, condenser-loss ride-through
+time & API 520 rupture-disc/relief vapor orifice sizing), and
+`liquid_leak_containment` (QD orifice leak rate, ballistic busbar spray reach &
+drip-tray spill containment).
 
 ```yaml
 system_id: AI-SLED-LOOP

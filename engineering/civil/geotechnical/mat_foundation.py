@@ -98,6 +98,7 @@ def check_mat_foundation(data: object) -> dict[str, Any]:
     opt = {
         "foundation_id", "concrete_unit_weight_pcf", "equip_operating_weight_kip",
         "equip_dry_weight_kip", "min_mass_ratio", "friction_mu", "passive_resistance_kip",
+        "submerged_depth_ft", "min_buoyancy_fs",
         "min_overturning_fs", "min_sliding_fs", "min_contact_pct",
         "dynamic_kz_pci", "operating_rpm", "operating_hz", "resonance_avoidance_band",
         "load_cases",
@@ -112,6 +113,8 @@ def check_mat_foundation(data: object) -> dict[str, Any]:
     gamma_c = number(data.get("concrete_unit_weight_pcf", 150.0), "concrete_unit_weight_pcf")
     mu = number(data.get("friction_mu", 0.45), "friction_mu", allow_zero=True)
     passive = number(data.get("passive_resistance_kip", 0.0), "passive_resistance_kip", allow_zero=True)
+    h_sub = number(data.get("submerged_depth_ft", 0.0), "submerged_depth_ft", allow_zero=True)
+    min_buoy_fs = number(data.get("min_buoyancy_fs", 1.25), "min_buoyancy_fs")
     min_ot_fs = number(data.get("min_overturning_fs", 1.5), "min_overturning_fs")
     min_sl_fs = number(data.get("min_sliding_fs", 1.5), "min_sliding_fs")
     min_contact_pct = number(data.get("min_contact_pct", 75.0), "min_contact_pct", allow_zero=True)
@@ -119,6 +122,7 @@ def check_mat_foundation(data: object) -> dict[str, Any]:
     area_ft2 = Lx * Ly
     vol_ft3 = area_ft2 * t
     W_mat_kip = vol_ft3 * gamma_c / 1000.0
+    U_buoy_kip = 0.0624 * area_ft2 * h_sub if h_sub > 0.0 else 0.0
     W_equip_op = number(data["equip_operating_weight_kip"], "equip_operating_weight_kip", allow_zero=True) if "equip_operating_weight_kip" in data else None
     W_equip_dry = number(data["equip_dry_weight_kip"], "equip_dry_weight_kip", allow_zero=True) if "equip_dry_weight_kip" in data else W_equip_op
 
@@ -185,22 +189,25 @@ def check_mat_foundation(data: object) -> dict[str, Any]:
         item = mapping(raw, lbl)
         allowed_c = {
             "id", "P_total_kip", "include_mat_weight", "P_additional_kip",
-            "Mx_kip_ft", "My_kip_ft", "Vx_kip", "Vy_kip", "q_allow_factor", "evidence",
+            "Mx_kip_ft", "My_kip_ft", "Vx_kip", "Vy_kip", "load_height_above_base_ft",
+            "q_allow_factor", "evidence",
         }
         check_keys(item, {"id"}, allowed_c, lbl)
         cid = text(item["id"], f"{lbl}.id")
         if "P_total_kip" in item:
-            P = signed_number(item["P_total_kip"], f"{lbl}.P_total_kip")
+            P_gross = signed_number(item["P_total_kip"], f"{lbl}.P_total_kip")
         else:
             inc_mat = item.get("include_mat_weight", True)
             if not isinstance(inc_mat, bool):
                 raise InputError(f"{lbl}.include_mat_weight must be a boolean")
             P_add = signed_number(item.get("P_additional_kip", W_equip_dry or 0.0), f"{lbl}.P_additional_kip")
-            P = (W_mat_kip if inc_mat else 0.0) + P_add
-        Mx = abs(signed_number(item.get("Mx_kip_ft", 0.0), f"{lbl}.Mx_kip_ft"))
-        My = abs(signed_number(item.get("My_kip_ft", 0.0), f"{lbl}.My_kip_ft"))
+            P_gross = (W_mat_kip if inc_mat else 0.0) + P_add
+        P = P_gross - U_buoy_kip
         Vx = abs(signed_number(item.get("Vx_kip", 0.0), f"{lbl}.Vx_kip"))
         Vy = abs(signed_number(item.get("Vy_kip", 0.0), f"{lbl}.Vy_kip"))
+        h_arm = number(item.get("load_height_above_base_ft", 0.0), f"{lbl}.load_height_above_base_ft", allow_zero=True)
+        Mx = abs(signed_number(item.get("Mx_kip_ft", 0.0), f"{lbl}.Mx_kip_ft")) + Vy * h_arm
+        My = abs(signed_number(item.get("My_kip_ft", 0.0), f"{lbl}.My_kip_ft")) + Vx * h_arm
         q_fac = number(item.get("q_allow_factor", 1.0), f"{lbl}.q_allow_factor")
         q_lim = q_allow * q_fac
 
@@ -217,9 +224,9 @@ def check_mat_foundation(data: object) -> dict[str, Any]:
         sl_fs = ((mu * max(0.0, P) + passive) / V_res) if V_res > 0 else None
         sl_ok = sl_fs is None or sl_fs >= min_sl_fs
 
-        case_results.append({
+        rec_case: dict[str, Any] = {
             "id": cid,
-            "P_total_kip": round(P, 3), "Mx_kip_ft": Mx, "My_kip_ft": My,
+            "P_total_kip": round(P, 3), "Mx_kip_ft": round(Mx, 3), "My_kip_ft": round(My, 3),
             "V_resultant_kip": round(V_res, 3),
             "q_allow_effective_ksf": round(q_lim, 4),
             "bearing": bearing,
@@ -230,7 +237,13 @@ def check_mat_foundation(data: object) -> dict[str, Any]:
             "overturning_status": "pass" if ot_ok else "fail",
             "sliding_fs": round(sl_fs, 3) if sl_fs is not None else None,
             "sliding_status": "pass" if sl_ok else "fail",
-        })
+        }
+        if U_buoy_kip > 0.0:
+            buoy_fs = P_gross / U_buoy_kip if P_gross > 0 else 0.0
+            rec_case["buoyancy_uplift_kip"] = round(U_buoy_kip, 3)
+            rec_case["buoyancy_fs"] = round(buoy_fs, 3)
+            rec_case["buoyancy_status"] = "pass" if buoy_fs >= min_buoy_fs else "fail"
+        case_results.append(rec_case)
 
     return {
         "status": "partial",

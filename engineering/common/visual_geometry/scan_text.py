@@ -4,10 +4,15 @@ from __future__ import annotations
 
 import csv
 from io import BytesIO
+from pathlib import Path
 import re
+import shutil
+import subprocess
+import tempfile
 from typing import NamedTuple
 
-from PIL import Image
+import numpy as np
+from PIL import Image, ImageOps
 
 SURE = 80
 MAX_CHARS = 6000
@@ -30,9 +35,15 @@ class _Line(NamedTuple):
 
 
 def recognition_image(contents: bytes) -> tuple[bytes, float]:
-    """Return an enlarged gray PNG of a view and its enlargement."""
+    """Return an enlarged, contrast-normalized gray PNG of a view and its enlargement."""
     with Image.open(BytesIO(contents)) as image:
         gray = image.convert("L")
+    # Invert light-on-dark CAD screenshots / contour plots so Tesseract sees dark text on light paper.
+    if float(np.median(np.asarray(gray))) < 110.0:
+        gray = ImageOps.invert(gray)
+    lo_px, hi_px = gray.getextrema()
+    if 15 < (hi_px - lo_px) < 205:
+        gray = ImageOps.autocontrast(gray, cutoff=0.3)
     factor = max(1.0, min(3.0, ENLARGE_TO / max(gray.size)))
     if factor > 1:
         gray = gray.resize([round(side * factor) for side in gray.size], Image.Resampling.LANCZOS)
@@ -42,6 +53,34 @@ def recognition_image(contents: bytes) -> tuple[bytes, float]:
         output = BytesIO()
         gray.save(output, "JPEG", quality=90)
     return output.getvalue(), factor
+
+
+def recognize_scan_local(enlarged_contents: bytes) -> str | None:
+    """Run 4-orientation Tesseract locally on the serve side when available (no task-container dependency)."""
+    tesseract_bin = shutil.which("tesseract")
+    if not tesseract_bin:
+        return None
+    chunks: list[str] = []
+    try:
+        with tempfile.TemporaryDirectory() as folder, Image.open(BytesIO(enlarged_contents)) as base_img:
+            for turn in TURNS:
+                img_t = base_img if turn == 0 else base_img.rotate(turn, expand=True)
+                p = Path(folder, f"scan_{turn}.png")
+                img_t.save(p, "PNG")
+                proc = subprocess.run(
+                    [tesseract_bin, str(p), "stdout", "--psm", "11", "tsv"],
+                    capture_output=True,
+                    text=True,
+                    timeout=45,
+                    check=False,
+                )
+                if proc.returncode != 0 and turn == 0:
+                    return None
+                if proc.returncode == 0 and proc.stdout:
+                    chunks.append(f"#turn {turn}\n{proc.stdout}")
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    return "\n".join(chunks) if chunks else None
 
 
 def recognition_script(path: str) -> str:
@@ -54,7 +93,7 @@ def recognition_script(path: str) -> str:
     return (
         f"trap 'rm -f {path} {path}.*' EXIT; command -v tesseract >/dev/null || exit 127; "
         f"echo '#turn 0'; {read.format(path, 11)} || exit 1; "
-        f"python3 -c \"{turned}\" {path} 2>/dev/null || exit 0; "
+        f"python3 -c \"{turned}\" {path} 2>/dev/null || {{ echo '#no-rotations'; exit 0; }}; "
         + "".join(f"echo '#turn {turn}'; {read.format(f'{path}.{turn}.png', 11)}; " for turn in TURNS[1:])
         + "exit 0"
     )

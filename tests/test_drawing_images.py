@@ -232,7 +232,7 @@ class DrawingImageTests(unittest.TestCase):
             self.assertIn("zoom 2", messages[-3]["content"])
             converted = response_input(messages)[-1]["content"]
             self.assertEqual(converted[0]["type"], "input_text")
-            self.assertEqual(converted[1], {"type": "input_image", "image_url": uri})
+            self.assertEqual(converted[1], {"type": "input_image", "image_url": uri, "detail": "high"})
             self.assertGreaterEqual(agent.estimates[1] - agent.estimates[0], 4096)
             self.assertLess(agent.estimates[1] - agent.estimates[0], 5000)
             self.assertNotIn("data:image/png;base64,", json.dumps(agent.messages))

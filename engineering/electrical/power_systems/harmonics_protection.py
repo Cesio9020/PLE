@@ -171,10 +171,20 @@ def _ieee519_harmonics(spec: dict[str, Any]) -> dict[str, Any]:
 
 
 def _relay_trip_time(dev: dict[str, Any], fault_amps: float) -> float | None:
-    """Compute relay/breaker operating time (s) for a given fault current."""
+    """Compute relay/breaker operating time (s) for a given fault current (51 long-time, 50ST short-time, 50 inst)."""
     # Instantaneous 50 element
     if dev.get("inst_pickup_amps") is not None and fault_amps >= dev["inst_pickup_amps"]:
         return dev["inst_time_s"]
+    # Electronic LSIG Short-Time Delay (50ST) element
+    if dev.get("short_time_pickup_amps") is not None and fault_amps >= dev["short_time_pickup_amps"]:
+        st_d = dev["short_time_delay_s"]
+        if dev.get("short_time_i2t"):
+            # Standard UL 489 / ANSI C37 I^2t-IN ramp referenced to 8 * I_pickup_51, floored at st_d
+            i_ref = 8.0 * dev["pickup_amps"]
+            t_st = max(st_d, st_d * ((i_ref / fault_amps) ** 2))
+        else:
+            t_st = st_d
+        return t_st + dev["breaker_clearing_s"]
     # Inverse-time 51 element
     pickup = dev["pickup_amps"]
     if fault_amps <= pickup:
@@ -186,11 +196,11 @@ def _relay_trip_time(dev: dict[str, Any], fault_amps: float) -> float | None:
 
 
 def _relay_coordination(spec: dict[str, Any]) -> dict[str, Any]:
-    """IEEE C37.112 / IEC 50/51 TCC coordination sweep, CTI check & optional 87T transformer differential check."""
-    allowed = {"pairs", "transformer_87t", "evidence"}
+    """IEEE C37.112 / IEC 50/50ST/51 TCC coordination sweep, CTI check, 87T & IEEE C57.13 CT saturation check."""
+    allowed = {"pairs", "transformer_87t", "ct_saturation", "evidence"}
     check_keys(spec, set(), allowed, "relay_coordination")
-    if "pairs" not in spec and "transformer_87t" not in spec:
-        raise InputError("relay_coordination requires pairs and/or transformer_87t")
+    if not any(k in spec for k in ("pairs", "transformer_87t", "ct_saturation")):
+        raise InputError("relay_coordination requires pairs, transformer_87t and/or ct_saturation")
 
     out: dict[str, Any] = {}
     if "pairs" in spec:
@@ -209,17 +219,26 @@ def _relay_coordination(spec: dict[str, Any]) -> dict[str, Any]:
                 dm = mapping(d_raw, d_lbl)
                 check_keys(
                     dm, {"pickup_amps", "tds"},
-                    {"name", "curve", "pickup_amps", "tds", "inst_pickup_amps", "inst_time_s", "breaker_clearing_s"},
+                    {"name", "curve", "pickup_amps", "tds",
+                     "short_time_pickup_amps", "short_time_delay_s", "short_time_i2t",
+                     "inst_pickup_amps", "inst_time_s", "breaker_clearing_s"},
                     d_lbl,
                 )
                 curve = text(dm.get("curve", "ieee_very_inverse"), f"{d_lbl}.curve").lower()
                 if curve not in _TCC_CURVES:
                     raise InputError(f"{d_lbl}.curve must be one of {sorted(_TCC_CURVES)}")
+                st_i2t = dm.get("short_time_i2t", False)
+                if not isinstance(st_i2t, bool):
+                    raise InputError(f"{d_lbl}.short_time_i2t must be a boolean")
                 return {
                     "name": text(dm.get("name", d_lbl), f"{d_lbl}.name"),
                     "curve": curve,
                     "pickup_amps": number(dm["pickup_amps"], f"{d_lbl}.pickup_amps"),
                     "tds": number(dm["tds"], f"{d_lbl}.tds"),
+                    "short_time_pickup_amps": number(dm["short_time_pickup_amps"], f"{d_lbl}.short_time_pickup_amps")
+                    if dm.get("short_time_pickup_amps") is not None else None,
+                    "short_time_delay_s": number(dm.get("short_time_delay_s", 0.20), f"{d_lbl}.short_time_delay_s", allow_zero=True),
+                    "short_time_i2t": st_i2t,
                     "inst_pickup_amps": number(dm["inst_pickup_amps"], f"{d_lbl}.inst_pickup_amps") if "inst_pickup_amps" in dm and dm["inst_pickup_amps"] is not None else None,
                     "inst_time_s": number(dm.get("inst_time_s", 0.05), f"{d_lbl}.inst_time_s", allow_zero=True),
                     "breaker_clearing_s": number(dm.get("breaker_clearing_s", 0.0), f"{d_lbl}.breaker_clearing_s", allow_zero=True),
@@ -304,6 +323,48 @@ def _relay_coordination(spec: dict[str, Any]) -> dict[str, Any]:
             "second_harmonic_block_pct": h2_block,
             "inrush_restraint_ok": 12.0 <= h2_block <= 20.0,
         }
+    if "ct_saturation" in spec:
+        ct_rows: list[dict[str, Any]] = []
+        for c_idx, raw_c in enumerate(sequence(spec["ct_saturation"], "relay_coordination.ct_saturation")):
+            clbl = f"ct_saturation[{c_idx}]"
+            c_item = mapping(raw_c, clbl)
+            check_keys(
+                c_item,
+                {"id", "ct_primary_amps", "ansi_c_class_v", "ct_winding_r_ohm", "max_fault_primary_amps"},
+                {"id", "ct_primary_amps", "ct_secondary_amps", "ansi_c_class_v", "ct_winding_r_ohm",
+                 "lead_one_way_ft", "lead_r_ohm_per_1000ft", "lead_loop_factor", "relay_burden_ohm",
+                 "max_fault_primary_amps", "system_xr_ratio"},
+                clbl,
+            )
+            ip = number(c_item["ct_primary_amps"], f"{clbl}.ct_primary_amps")
+            isec_nom = number(c_item.get("ct_secondary_amps", 5.0), f"{clbl}.ct_secondary_amps")
+            vc_rating = number(c_item["ansi_c_class_v"], f"{clbl}.ansi_c_class_v")
+            rct = number(c_item["ct_winding_r_ohm"], f"{clbl}.ct_winding_r_ohm", allow_zero=True)
+            lft = number(c_item.get("lead_one_way_ft", 0.0), f"{clbl}.lead_one_way_ft", allow_zero=True)
+            rkft = number(c_item.get("lead_r_ohm_per_1000ft", 2.57), f"{clbl}.lead_r_ohm_per_1000ft", allow_zero=True)
+            loop_fac = number(c_item.get("lead_loop_factor", 2.0), f"{clbl}.lead_loop_factor")
+            z_rel = number(c_item.get("relay_burden_ohm", 0.05), f"{clbl}.relay_burden_ohm", allow_zero=True)
+            if_pri = number(c_item["max_fault_primary_amps"], f"{clbl}.max_fault_primary_amps")
+            xr = number(c_item.get("system_xr_ratio", 0.0), f"{clbl}.system_xr_ratio", allow_zero=True)
+
+            r_leads = loop_fac * lft * rkft / 1000.0
+            zb_tot = rct + r_leads + z_rel
+            # IEEE C57.13 knee/excitation limit voltage ~ C_class + 20 * I_sec_nom * R_ct
+            v_knee_lim = vc_rating + 20.0 * isec_nom * rct
+            if_sec = if_pri * (isec_nom / ip)
+            v_sec_ac = if_sec * zb_tot
+            v_sec_dc = v_sec_ac * (1.0 + xr)
+            ct_rows.append({
+                "id": text(c_item["id"], f"{clbl}.id"),
+                "total_burden_ohm": round(zb_tot, 4),
+                "fault_secondary_amps": round(if_sec, 2),
+                "ct_saturation_voltage_limit_v": round(v_knee_lim, 2),
+                "required_ac_symmetrical_v": round(v_sec_ac, 2),
+                "required_dc_offset_transient_v": round(v_sec_dc, 2),
+                "ac_saturation_status": "pass" if v_sec_ac <= v_knee_lim else "fail_ac_saturation",
+                "dc_transient_saturation_free": v_sec_dc <= v_knee_lim,
+            })
+        out["ct_saturation"] = ct_rows
     return out
 
 

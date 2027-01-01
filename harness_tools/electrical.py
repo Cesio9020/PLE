@@ -111,11 +111,9 @@ TOOLS = [
     ),
     tool(
         "check_cable_pull",
-        "Screen both directions of a three-single-cable pull using supplied "
-        "horizontal sections, vertical straights and explicitly approximate vertical bends, "
-        "using supplied limits and friction; missing limits are flagged without blocking "
-        "independent pull calculations. Read "
-        "engineering/electrical/README.md for scope and limitations.",
+        "Screen both directions of a 1- to 4-cable conduit pull using supplied horizontal sections, "
+        "vertical straights, exact Rifenburg/Southwire vertical bends (vertical_bend_exact), or "
+        "explicitly approximate vertical bends (vertical_bend_approx). Read engineering/electrical/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to cable-pulling YAML."},
         output_path={"type": "string", "description": "Path for JSON report."},
@@ -176,9 +174,9 @@ TOOLS = [
     ),
     tool(
         "calculate_short_circuit",
-        "Calculate three-phase bolted-fault currents for a supplied radial network. The motor-contribution rule "
-        "(multiple of full-load amperes and the voltages it applies to) must come from the project's study basis. "
-        "Missing motor and rating inputs are flagged without blocking independent results. "
+        "Calculate three-phase bolted-fault currents for a supplied radial network (including transformers, "
+        "cables, busways, reactors, motor contributions, and optional closed-transition parallel dual-source "
+        "ties). Missing motor and rating inputs are flagged without blocking independent results. "
         "Read engineering/electrical/README.md for scope.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to fault study YAML."},
@@ -205,9 +203,10 @@ TOOLS = [
     ),
     tool(
         "calculate_arc_flash_ieee1584",
-        "Calculate bus-by-bus arc-flash arcing current (100% and 85% reduced), incident energy "
+        "Calculate bus-by-bus arc-flash arcing current (100% and reduced), incident energy "
         "(cal/cm^2 and J/cm^2), arc-flash boundary distance, and NFPA 70E PPE categories per "
-        "IEEE 1584-2002 (0.208-15 kV) and Ralph Lee (>15 kV). See engineering/electrical/README.md.",
+        "IEEE 1584-2002, IEEE 1584-2018 (VCB/VCBB/HCB/VOA/HOA & enclosure CF), and Ralph Lee (>15 kV). "
+        "See engineering/electrical/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to arc-flash study YAML."},
         output_path={"type": "string", "description": "Path for JSON report."},
@@ -215,17 +214,17 @@ TOOLS = [
     tool(
         "check_harmonics_and_protection",
         "Check IEEE 519-2022 PCC voltage/current harmonics (THD, TDD, K-factor, passive filter & "
-        "parallel resonance), IEEE C37.112 / IEC 60255 inverse-time 50/51 relay TCC coordination "
-        "(CTI sweep) & 87T differential/inrush, and UL 1449 SPD cascades. See engineering/electrical/README.md.",
+        "parallel resonance), IEEE C37.112 / IEC 60255 50/50ST(LSIG)/51 relay TCC coordination (CTI sweep), "
+        "87T differential/inrush, IEEE C57.13 CT saturation, and UL 1449 SPD cascades. See engineering/electrical/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to harmonics / protection / SPD YAML."},
         output_path={"type": "string", "description": "Path for JSON report."},
     ),
     tool(
         "size_ups_battery_and_dc_feeder",
-        "Size VRLA or Li-ion UPS battery strings (IEEE 485/1184 aging, temp, EOD current) and 2-way "
-        "DC feeder voltage drop to inverter cutoff, and/or compare Static UPS vs. DRUPS part-load "
-        "efficiency, heat rejection, and multi-year NPV TCO. See engineering/electrical/README.md.",
+        "Size VRLA or Li-ion UPS/substation battery strings (IEEE 485/1184 constant or multi-step duty "
+        "cycles, charger recharge amps, H2 evolution) and 2-way DC feeder voltage drop to inverter cutoff, "
+        "and/or compare Static UPS vs. DRUPS NPV TCO. See engineering/electrical/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to UPS battery / TCO YAML."},
         output_path={"type": "string", "description": "Path for JSON report."},
@@ -289,8 +288,9 @@ TOOLS = [
 
 
 async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..., str]) -> str:
+    read_bytes = getattr(self, "read_bytes", self.session.read_file)
     if name == "check_interval_load":
-      raw = await self.session.read_file(args["input_path"])
+      raw = await read_bytes(args["input_path"])
       data = yaml.safe_load(raw.decode("utf-8"))
       if not isinstance(data, dict):
         raise ValueError("input must be a mapping")
@@ -321,7 +321,7 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
         raise InputError("output_path must differ from the configuration and source paths")
       if identity != "distinct":
         raise InputError(f"unexpected output-path check result: {identity!r}")
-      source_raw = await self.session.read_file(path)
+      source_raw = await read_bytes(path)
       if "xlsx_path" in data:
         report = await asyncio.to_thread(check_interval_load_workbook, data, source_raw)
       else:
@@ -334,20 +334,27 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
           f"Comparison: {report['comparison']}\n{contents}"
       )
     if name == "measure_dxf_routes":
-      raw = await self.session.read_file(args["input_path"])
+      raw = await read_bytes(args["input_path"])
       data = yaml.safe_load(raw.decode("utf-8"))
       if not isinstance(data, dict):
         raise ValueError("input must be a mapping")
       path = data.get("source_path")
       if not isinstance(path, str) or not path.strip():
         raise ValueError("source_path must be a non-empty string")
-      source = await self.session.read_file(path)
+      if posixpath.normpath(self.path(args["output_path"])) in {
+          posixpath.normpath(self.path(args["input_path"])),
+          posixpath.normpath(self.path(path)),
+      }:
+        raise InputError("output_path must differ from input_path and source_path")
+      source = await read_bytes(path)
       report = await asyncio.to_thread(measure_dxf_routes, data, source)
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)
       return clip(f"Wrote {size} bytes to {args['output_path']}\nChecker status: {report['status']}\n{contents}")
     if name == "check_raceway_circuit":
-      raw = await self.session.read_file(args["input_path"])
+      if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
+        raise InputError("output_path must differ from input_path")
+      raw = await read_bytes(args["input_path"])
       data = yaml.safe_load(raw.decode("utf-8"))
       report = await asyncio.to_thread(check_raceway_circuit, data)
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
@@ -362,7 +369,9 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
       )
     if name in ("calculate_short_circuit", "calculate_photometric_project"):
       from engineering.common.validation import mapping, sequence, text
-      raw = await self.session.read_file(args["input_path"])
+      if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
+        raise InputError("output_path must differ from the input and source paths")
+      raw = await read_bytes(args["input_path"])
       data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
       paths = []
       if name == "calculate_photometric_project":
@@ -376,7 +385,7 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
       if name == "calculate_short_circuit":
         report = await asyncio.to_thread(calculate_short_circuit, data)
       else:
-        sources = {path: await self.session.read_file(path) for path in set(paths)}
+        sources = {path: await read_bytes(path) for path in set(paths)}
         report = await asyncio.to_thread(calculate_photometric_project, data, sources)
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)
@@ -384,7 +393,7 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
     if name in ("inspect_ufgs", "review_ufgs_decisions", "review_ufgs_flags", "create_ufgs_docx",
                 "extract_electrical_ifc", "check_generator_steps"):
       from engineering.common.validation import mapping, text
-      raw = await self.session.read_file(args["input_path"])
+      raw = await read_bytes(args["input_path"])
       data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
       input_paths = [args["input_path"]]
       if name != "check_generator_steps":
@@ -408,7 +417,7 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
           return (f"Wrote {size} bytes to {args['output_path']}\n"
                   "Draft only; guide choices, numbering, engineering and completeness require review.")
         if name == "review_ufgs_flags":
-          draft_raw = await self.session.read_file(draft_path)
+          draft_raw = await read_bytes(draft_path)
           report = await asyncio.to_thread(review_ufgs_flags, data, source, draft_raw)
         else:
           checks = {"inspect_ufgs": inspect_ufgs, "review_ufgs_decisions": review_ufgs_decisions,
@@ -419,7 +428,9 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
       return clip(f"Wrote {size} bytes to {args['output_path']}\nChecker status: {report['status']}\n{contents}")
     if name in ("check_duct_bank", "check_cable_tray", "check_cable_constraints",
                 "check_voltage_drop_circuit", "check_cable_pull"):
-      raw = await self.session.read_file(args["input_path"])
+      if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
+        raise InputError("output_path must differ from input_path")
+      raw = await read_bytes(args["input_path"])
       data = yaml.safe_load(raw.decode("utf-8"))
       checks = {
           "check_duct_bank": check_duct_bank,
@@ -466,7 +477,7 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
         from engineering.electrical.power_systems.dc_rack_bbu import analyze_dc_rack_power_and_bbu as calculate
       else:
         from engineering.electrical.power_systems.neutral_emi_neta import check_neutral_emi_and_insulation as calculate
-      raw = await self.session.read_file(args["input_path"])
+      raw = await read_bytes(args["input_path"])
       report = await asyncio.to_thread(calculate, yaml.safe_load(raw.decode("utf-8")))
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)

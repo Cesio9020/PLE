@@ -128,14 +128,21 @@ def extract_review_markups(data: object, log_bytes: bytes, pdf_bytes: dict[str, 
                             "pages": page_count, "views": views})
             for page_no, page in enumerate(reader.pages, 1):
                 page_views = [v for v in views if v["page"] == page_no]
-                for ref in page.get("/Annots", []):
-                    annot = ref.get_object()
+                raw_annots = page.get("/Annots") or []
+                annot_list = raw_annots.get_object() if hasattr(raw_annots, "get_object") else raw_annots
+                for ref in annot_list or []:
+                    annot = ref.get_object() if hasattr(ref, "get_object") else ref
+                    if not isinstance(annot, dict):
+                        continue
                     rect = _point(list(annot.get("/Rect", [])), f"{path} annotation rectangle")
                     color = annot.get("/C")
+                    raw_contents = str(annot.get("/Contents", "") or "")
+                    if not raw_contents.strip() and annot.get("/RC"):
+                        raw_contents = " ".join(re.sub(r"<[^>]+>", " ", str(annot.get("/RC") or "")).split())
                     entry = {
                         "sheet": sheet, "pdf_path": path, "page": page_no,
                         "id": str(annot.get("/NM", "")), "subtype": str(annot.get("/Subtype", "")),
-                        "author": str(annot.get("/T", "")), "contents": str(annot.get("/Contents", "")),
+                        "author": str(annot.get("/T", "")), "contents": raw_contents,
                         "modified": str(annot.get("/M", "")),
                         "color": [float(x) for x in color] if color is not None else None,
                         "rect": rect,

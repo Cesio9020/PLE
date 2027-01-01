@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from engineering.common.validation import InputError, check_keys, mapping, number, text
+from engineering.common.validation import InputError, check_keys, mapping, number, sequence, text
 
 
 def _ibc_embedment(spec: dict[str, Any]) -> dict[str, Any]:
@@ -216,22 +216,186 @@ def _broms_lateral(spec: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _axial_capacity(spec: dict[str, Any]) -> dict[str, Any]:
+    """FHWA GEC-10 / AASHTO drilled-shaft axial compression (alpha/beta skin + tip) and uplift resistance."""
+    req = {"diameter_ft", "layers"}
+    opt = {
+        "basis", "groundwater_depth_ft", "top_cohesive_exclusion_ft", "concrete_unit_weight_pcf",
+        "tip_soil_type", "tip_cu_ksf", "tip_N60",
+        "phi_side_comp", "phi_tip", "phi_uplift", "uplift_side_factor",
+        "safety_factor_comp", "safety_factor_uplift",
+        "Pr_compression_kip", "Pr_uplift_kip", "evidence",
+    }
+    check_keys(spec, req, req | opt, "axial_capacity")
+    B = number(spec["diameter_ft"], "axial_capacity.diameter_ft")
+    basis = text(spec.get("basis", "LRFD"), "axial_capacity.basis").upper()
+    if basis not in ("LRFD", "ASD"):
+        raise InputError("axial_capacity.basis must be LRFD or ASD")
+    gw_ft = number(spec["groundwater_depth_ft"], "axial_capacity.groundwater_depth_ft", allow_zero=True) if "groundwater_depth_ft" in spec else math.inf
+    top_excl = number(spec.get("top_cohesive_exclusion_ft", 5.0), "axial_capacity.top_cohesive_exclusion_ft", allow_zero=True)
+    gamma_c = number(spec.get("concrete_unit_weight_pcf", 150.0), "axial_capacity.concrete_unit_weight_pcf")
+    gamma_w = 62.4
+
+    raw_layers = sequence(spec["layers"], "axial_capacity.layers")
+    if not raw_layers:
+        raise InputError("axial_capacity.layers must not be empty")
+    parsed: list[dict[str, Any]] = []
+    for idx, raw in enumerate(raw_layers):
+        lbl = f"layers[{idx}]"
+        item = mapping(raw, lbl)
+        check_keys(
+            item,
+            {"top_ft", "bottom_ft", "soil_type", "gamma_pcf"},
+            {"id", "top_ft", "bottom_ft", "soil_type", "gamma_pcf", "cu_ksf", "alpha_override", "beta_override"},
+            lbl,
+        )
+        t_ft = number(item["top_ft"], f"{lbl}.top_ft", allow_zero=True)
+        b_ft = number(item["bottom_ft"], f"{lbl}.bottom_ft")
+        if b_ft <= t_ft:
+            raise InputError(f"{lbl}.bottom_ft must exceed top_ft")
+        st = text(item["soil_type"], f"{lbl}.soil_type").lower()
+        if st not in ("cohesive", "cohesionless"):
+            raise InputError(f"{lbl}.soil_type must be cohesive or cohesionless")
+        parsed.append({
+            "id": text(item.get("id", f"L{idx + 1}"), f"{lbl}.id"),
+            "top_ft": t_ft,
+            "bottom_ft": b_ft,
+            "soil_type": st,
+            "gamma_pcf": number(item["gamma_pcf"], f"{lbl}.gamma_pcf"),
+            "cu_ksf": number(item["cu_ksf"], f"{lbl}.cu_ksf") if "cu_ksf" in item else None,
+            "alpha_override": number(item["alpha_override"], f"{lbl}.alpha_override") if "alpha_override" in item else None,
+            "beta_override": number(item["beta_override"], f"{lbl}.beta_override") if "beta_override" in item else None,
+        })
+    parsed.sort(key=lambda r: r["top_ft"])
+    L_tot = parsed[-1]["bottom_ft"]
+    perim_ft = math.pi * B
+    area_tip_ft2 = 0.25 * math.pi * (B ** 2)
+
+    def _eff_stress_ksf_at(depth_ft: float) -> float:
+        sig_psf = 0.0
+        for ly in parsed:
+            if depth_ft <= ly["top_ft"]:
+                break
+            z0 = ly["top_ft"]
+            z1 = min(depth_ft, ly["bottom_ft"])
+            if z1 <= gw_ft:
+                sig_psf += ly["gamma_pcf"] * (z1 - z0)
+            elif z0 >= gw_ft:
+                sig_psf += max(0.0, ly["gamma_pcf"] - gamma_w) * (z1 - z0)
+            else:
+                sig_psf += ly["gamma_pcf"] * (gw_ft - z0) + max(0.0, ly["gamma_pcf"] - gamma_w) * (z1 - gw_ft)
+        return sig_psf / 1000.0
+
+    # End bearing Qp (determine whether tip contributes so we know if bottom 1*B cohesive zone is excluded)
+    tip_type = text(spec.get("tip_soil_type", parsed[-1]["soil_type"]), "axial_capacity.tip_soil_type").lower()
+    qp_ksf = 0.0
+    if tip_type == "cohesive":
+        cu_tip = number(spec["tip_cu_ksf"], "axial_capacity.tip_cu_ksf") if "tip_cu_ksf" in spec else (parsed[-1]["cu_ksf"] or 0.0)
+        nc_star = 9.0 if (L_tot / B) >= 3.0 else (6.0 + (L_tot / B))
+        qp_ksf = min(80.0, nc_star * cu_tip)
+    elif tip_type == "cohesionless" and "tip_N60" in spec:
+        n60 = number(spec["tip_N60"], "axial_capacity.tip_N60", allow_zero=True)
+        qp_ksf = min(90.0, 1.2 * n60)
+    Qp_nom = qp_ksf * area_tip_ft2
+
+    Qs_comp = 0.0
+    Qs_up_raw = 0.0
+    layer_out: list[dict[str, Any]] = []
+    pa_ksf = 2.116  # 1 atm in ksf
+    for ly in parsed:
+        z0, z1 = ly["top_ft"], ly["bottom_ft"]
+        z_mid = 0.5 * (z0 + z1)
+        if ly["soil_type"] == "cohesive":
+            if ly["cu_ksf"] is None:
+                raise InputError(f"cohesive layer {ly['id']} requires cu_ksf")
+            cu = ly["cu_ksf"]
+            su_pa = cu / pa_ksf
+            alpha_def = 0.55 if su_pa <= 1.5 else max(0.35, 0.55 - 0.10 * (su_pa - 1.5))
+            alpha = ly["alpha_override"] if ly["alpha_override"] is not None else alpha_def
+            fs_ksf = alpha * cu
+            # FHWA GEC-10 exclusion of top 5 ft and bottom 1*B (when tip resistance is included)
+            bot_lim = (L_tot - B) if Qp_nom > 0.0 else L_tot
+            eff_len_comp = max(0.0, min(z1, bot_lim) - max(z0, top_excl))
+            eff_len_up = max(0.0, z1 - max(z0, top_excl))
+        else:
+            sig_mid = _eff_stress_ksf_at(z_mid)
+            beta_def = min(1.2, max(0.25, 1.5 - 0.135 * math.sqrt(max(z_mid, 0.0))))
+            beta = ly["beta_override"] if ly["beta_override"] is not None else beta_def
+            fs_ksf = min(4.0, beta * sig_mid)
+            eff_len_comp = z1 - z0
+            eff_len_up = z1 - z0
+        qs_c = fs_ksf * perim_ft * eff_len_comp
+        qs_u = fs_ksf * perim_ft * eff_len_up
+        Qs_comp += qs_c
+        Qs_up_raw += qs_u
+        layer_out.append({
+            "id": ly["id"], "soil_type": ly["soil_type"],
+            "unit_side_shear_ksf": round(fs_ksf, 3),
+            "Qs_compression_kip": round(qs_c, 2),
+            "Qs_uplift_nominal_kip": round(qs_u, 2),
+        })
+
+    # Buoyant shaft self-weight for uplift resistance
+    dry_len = min(L_tot, gw_ft)
+    sub_len = max(0.0, L_tot - dry_len)
+    w_shaft_buoy_kip = area_tip_ft2 * (dry_len * gamma_c + sub_len * max(0.0, gamma_c - gamma_w)) / 1000.0
+    up_side_fac = number(spec.get("uplift_side_factor", 0.80), "axial_capacity.uplift_side_factor")
+
+    if basis == "LRFD":
+        phi_sc = number(spec.get("phi_side_comp", 0.50), "axial_capacity.phi_side_comp")
+        phi_tp = number(spec.get("phi_tip", 0.45), "axial_capacity.phi_tip")
+        phi_up = number(spec.get("phi_uplift", 0.40), "axial_capacity.phi_uplift")
+        R_comp_avail = phi_sc * Qs_comp + phi_tp * Qp_nom
+        R_up_avail = phi_up * (up_side_fac * Qs_up_raw) + 0.90 * w_shaft_buoy_kip
+    else:
+        sf_c = number(spec.get("safety_factor_comp", 2.5), "axial_capacity.safety_factor_comp")
+        sf_u = number(spec.get("safety_factor_uplift", 3.0), "axial_capacity.safety_factor_uplift")
+        R_comp_avail = (Qs_comp + Qp_nom) / sf_c
+        R_up_avail = ((up_side_fac * Qs_up_raw) / sf_u) + 0.90 * w_shaft_buoy_kip
+
+    out: dict[str, Any] = {
+        "basis": basis,
+        "shaft_depth_ft": round(L_tot, 2),
+        "Qs_nominal_compression_kip": round(Qs_comp, 2),
+        "Qp_nominal_tip_kip": round(Qp_nom, 2),
+        "Qn_total_compression_kip": round(Qs_comp + Qp_nom, 2),
+        "available_compression_kip": round(R_comp_avail, 2),
+        "shaft_buoyant_weight_kip": round(w_shaft_buoy_kip, 2),
+        "available_uplift_kip": round(R_up_avail, 2),
+        "layers": layer_out,
+    }
+    if "Pr_compression_kip" in spec:
+        prc = number(spec["Pr_compression_kip"], "axial_capacity.Pr_compression_kip", allow_zero=True)
+        out["Pr_compression_kip"] = prc
+        out["compression_dcr"] = round(prc / R_comp_avail, 4) if R_comp_avail > 0 else None
+        out["compression_status"] = "pass" if prc <= R_comp_avail else "fail"
+    if "Pr_uplift_kip" in spec:
+        pru = number(spec["Pr_uplift_kip"], "axial_capacity.Pr_uplift_kip", allow_zero=True)
+        out["Pr_uplift_kip"] = pru
+        out["uplift_dcr"] = round(pru / R_up_avail, 4) if R_up_avail > 0 else None
+        out["uplift_status"] = "pass" if pru <= R_up_avail else "fail"
+    return out
+
+
 def check_drilled_pier_lateral(data: object) -> dict[str, Any]:
-    """Screen drilled shaft / pier lateral embedment per IBC §1807.3.2 and/or Broms (1964) lateral capacity."""
+    """Screen drilled shaft / pier lateral embedment (IBC §1807.3.2 / Broms 1964) and/or FHWA GEC-10 axial capacity."""
     data = mapping(data, "input")
-    allowed = {"pier_id", "evidence", "ibc_embedment", "broms_lateral"}
+    allowed = {"pier_id", "evidence", "ibc_embedment", "broms_lateral", "axial_capacity"}
     check_keys(data, {"evidence"}, allowed, "input")
-    if "ibc_embedment" not in data and "broms_lateral" not in data:
-        raise InputError("provide at least one of ibc_embedment or broms_lateral")
-    return {
+    if not any(k in data for k in ("ibc_embedment", "broms_lateral", "axial_capacity")):
+        raise InputError("provide at least one of ibc_embedment, broms_lateral or axial_capacity")
+    out: dict[str, Any] = {
         "status": "partial",
         "pier_id": text(data.get("pier_id", "drilled_pier"), "pier_id"),
         "evidence": text(data["evidence"], "evidence"),
         "ibc_embedment": _ibc_embedment(mapping(data["ibc_embedment"], "ibc_embedment")) if "ibc_embedment" in data else None,
         "broms_lateral": _broms_lateral(mapping(data["broms_lateral"], "broms_lateral")) if "broms_lateral" in data else None,
         "limitations": (
-            "Applies IBC §1807.3.2 empirical pole/pier embedment equations (ASD) and Broms (1964) single-layer "
-            "ultimate lateral pile capacity. Layered soils, groundwater shifts, group shadowing, lateral deflection "
-            "(p-y curves), axial skin friction/end bearing, and RC shaft rebar/shear require independent verification."
+            "Applies IBC §1807.3.2 empirical pole/pier embedment, Broms (1964) ultimate lateral pile capacity, "
+            "and FHWA GEC-10 alpha/beta axial drilled-shaft resistance. Group shadowing, p-y lateral deflection, "
+            "settlement, and RC shaft rebar/shear require independent verification."
         ),
     }
+    if "axial_capacity" in data:
+        out["axial_capacity"] = _axial_capacity(mapping(data["axial_capacity"], "axial_capacity"))
+    return out

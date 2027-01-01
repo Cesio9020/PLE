@@ -651,9 +651,9 @@ def render_ifc_views(
             draw.rectangle([x_cursor, y_cursor + 2, x_cursor + 12, y_cursor + 14], fill=_HIGHLIGHT_COLOR, outline=_HIGHLIGHT_EDGE)
             draw.text((x_cursor + 16, y_cursor + 1), hi_entry, fill=_HIGHLIGHT_EDGE, font=small_font)
 
-    buffer = BytesIO()
-    canvas.save(buffer, format="PNG", optimize=True)
-    png_bytes = buffer.getvalue()
+    from engineering.common.visual_geometry.drawing_images import encode_view
+
+    png_bytes = encode_view(canvas)
     missing_highlights = sorted(highlight_set - {it["id"] for it in items})
     metadata = {
         "source_path": ifc_path,

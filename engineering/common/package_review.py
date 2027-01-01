@@ -140,13 +140,17 @@ def _workbook_errors(payload: bytes) -> tuple[list[str], list[str], bool]:
 
 
 def _ifc_errors(name: str, payload: bytes) -> tuple[list[str], bool]:
-    """Return IFC4 schema, placeholder, and null-geometry issues and whether validated."""
+    """Return IFC schema, placeholder, and null-geometry issues and whether IFC4 EXPRESS validated."""
     schema = re.search(rb"FILE_SCHEMA\s*\(\s*\(\s*'([^']+)'", payload[:65536], re.I)
-    if len(payload) > MAX_READABILITY_IFC or (schema and schema.group(1).upper() != b"IFC4"):
+    if len(payload) > MAX_READABILITY_IFC:
         return [], False
+    is_ifc4 = (not schema) or (schema.group(1).upper() == b"IFC4")
     from engineering.common.visual_geometry.ifc_geometry import review_ifc_schema
 
-    report = review_ifc_schema({"ifc_path": name, "evidence": "final file check"}, payload)
+    report = review_ifc_schema(
+        {"ifc_path": name, "evidence": "final file check", "allow_ifc2x3": not is_ifc4},
+        payload,
+    )
     issues: list[str] = []
     if report["schema_issue_count"]:
         issues.append(
@@ -172,7 +176,15 @@ def _ifc_errors(name: str, payload: bytes) -> tuple[list[str], bool]:
             f"{name}: {geom['buildings_without_representation']} of {geom['building_count']} IfcBuilding "
             f"entit(ies) have null Representation (no geometry), including {samples}"
         )
-    return issues, True
+    return issues, is_ifc4
+
+
+def _read_dxf(payload: bytes) -> ezdxf.document.Drawing:
+    """Read an ASCII or binary DXF payload with encoding auto-detection."""
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory, "drawing.dxf")
+        path.write_bytes(payload)
+        return ezdxf.readfile(path)
 
 
 def review_file_readability(name: str, payload: bytes) -> dict[str, list[str]]:
@@ -212,24 +224,31 @@ def review_file_readability(name: str, payload: bytes) -> dict[str, list[str]]:
                 if root.tag != WORD_DOC_TAG:
                     raise ValueError("invalid Word document XML root")
         elif suffix == ".dxf":
-            # readfile, unlike read, detects the encoding and binary DXF.
-            with tempfile.TemporaryDirectory() as directory:
-                path = Path(directory, "drawing.dxf")
-                path.write_bytes(payload)
-                ezdxf.readfile(path)
+            _read_dxf(payload).modelspace()
         elif suffix == ".pdf":
             reader = PdfReader(io.BytesIO(payload))
             if not reader.is_encrypted and not reader.pages:
                 raise ValueError("PDF has no pages")
         elif suffix == ".json":
             json.loads(payload.decode("utf-8-sig"))
+        elif suffix == ".csv":
+            decoded = payload.decode("utf-8-sig")
+            if not decoded.strip():
+                raise ValueError("CSV file is empty")
+            reader = csv.reader(io.StringIO(decoded, newline=""), strict=True)
+            row_count = 0
+            for _ in reader:
+                row_count += 1
+                if row_count > 100_000:
+                    unchecked.append(name)
+                    break
         elif suffix == ".ifc":
             errors, complete = _ifc_errors(name, payload)
             issues.extend(errors)
             if not complete:
                 unchecked.append(name)
     except (ValueError, KeyError, OSError, EOFError, RuntimeError, NotImplementedError,
-            zipfile.BadZipFile, ElementTree.ParseError, ezdxf.DXFError, PdfReadError, zlib.error) as exc:
+            zipfile.BadZipFile, ElementTree.ParseError, ezdxf.DXFError, PdfReadError, zlib.error, csv.Error) as exc:
         issues.append(f"{name}: invalid or unreadable {suffix[1:]}: {str(exc)[:300]}")
     # Damaged files can raise almost anything; report it and let other checks continue.
     except Exception as exc:  # pylint: disable=broad-exception-caught
@@ -272,7 +291,7 @@ def _template_target(path: str) -> tuple[str, str] | None:
         stem, suffix = name[:-len(".schema.json")], ".csv"
     else:
         stem, suffix = PurePosixPath(name).stem, PurePosixPath(name).suffix
-        if suffix not in {".xlsx", ".csv", ".json"}:
+        if suffix not in {".xlsx", ".csv", ".json", ".dxf"}:
             return None
     stem = re.sub(r"[ _.-]*template$", "", stem)
     return (stem, suffix) if stem else None
@@ -304,6 +323,24 @@ def _missing(required: list[str], actual: list[object]) -> list[str]:
     return [value for value in required if _label(value) not in present]
 
 
+def _sheet_header_row(sheet: Any, min_cols: int = 0) -> tuple[int, list[object]]:
+    """Find the header row across rows 1..5 (preferring the first row with >=2 string labels, else row 1)."""
+    width = getattr(sheet, "max_column", None)
+    max_c = max(width or 0, min_cols) or None
+    first_row: list[object] = []
+    for r_idx, raw_row in enumerate(
+        sheet.iter_rows(min_row=1, max_row=5, max_col=max_c, values_only=True), 1
+    ):
+        vals = list(raw_row)
+        while vals and vals[-1] is None:
+            vals.pop()
+        if r_idx == 1:
+            first_row = vals
+        if sum(1 for v in vals if isinstance(v, str) and v.strip()) >= 2:
+            return r_idx, vals
+    return 1, first_row
+
+
 def _workbook_headers(payload: bytes) -> dict[str, list[object]]:
     with zipfile.ZipFile(io.BytesIO(payload)) as nested:
         _bounded_zip(nested)
@@ -312,7 +349,8 @@ def _workbook_headers(payload: bytes) -> dict[str, list[object]]:
         headers = {}
         for sheet in workbook.worksheets:
             sheet.reset_dimensions()
-            headers[sheet.title] = list(next(sheet.iter_rows(min_row=1, max_row=1, values_only=True), ()))
+            _, hdr = _sheet_header_row(sheet)
+            headers[sheet.title] = hdr
         return headers
     finally:
         workbook.close()
@@ -348,6 +386,28 @@ def _template_issues(name: str, payload: bytes, template_path: str, template: by
             columns = [str(value) for value in _csv_header(template) if str(value).strip()]
         missing = _missing(columns, _csv_header(payload))
         return [f"{name}: header is missing columns {missing[:8]} from {source}"] if missing else []
+    if suffix == ".dxf":
+        tpl_doc = _read_dxf(template)
+        act_doc = _read_dxf(payload)
+        default_layers = {"0", "defpoints"}
+        tpl_layers = [
+            layer.dxf.name for layer in tpl_doc.layers
+            if layer.dxf.name.strip() and layer.dxf.name.strip().casefold() not in default_layers
+        ]
+        if not tpl_layers:
+            return []
+        act_layer_keys = {_label(layer.dxf.name) for layer in act_doc.layers}
+        issues = []
+        missing_layers = [lname for lname in tpl_layers if _label(lname) not in act_layer_keys]
+        if missing_layers:
+            issues.append(f"{name}: missing DXF layer(s) {missing_layers[:8]} from template {source}")
+        act_entities = list(act_doc.modelspace())
+        if act_entities and all(_label(ent.dxf.layer) in default_layers for ent in act_entities):
+            issues.append(
+                f"{name}: all {len(act_entities)} modelspace entities sit on default layer '0' while template "
+                f"{source} defines dedicated layer(s) {tpl_layers[:6]}"
+            )
+        return issues
     expected, actual = (json.loads(value.decode("utf-8-sig")) for value in (template, payload))
     if not isinstance(expected, dict):
         return []
@@ -358,7 +418,7 @@ def _template_issues(name: str, payload: bytes, template_path: str, template: by
 
 
 def review_archive_templates(contents: bytes, pairs: dict[str, tuple[str, bytes]]) -> list[str]:
-    """Report template sheets, columns or JSON fields absent from ZIP members.
+    """Report template sheets, columns, layers or JSON fields absent from ZIP members.
 
     `pairs` maps a member name to its template path and bytes. Additional
     sheets, columns and fields are accepted. Files that cannot be parsed are
@@ -373,7 +433,7 @@ def review_archive_templates(contents: bytes, pairs: dict[str, tuple[str, bytes]
             try:
                 issues.extend(_template_issues(name, archive.read(name), template_path, template))
             except (ValueError, KeyError, OSError, EOFError, RuntimeError, NotImplementedError,
-                    zipfile.BadZipFile, ElementTree.ParseError, zlib.error, csv.Error):
+                    zipfile.BadZipFile, ElementTree.ParseError, ezdxf.DXFError, zlib.error, csv.Error):
                 continue
     return issues
 
@@ -412,17 +472,26 @@ def review_package(data: object, contents: bytes, contract_sources: dict[str, by
                    "file")
         name = text(row["name"], "file.name")
         kind = text(row["format"], f"{name}.format")
-        if "/" in name or "\\" in name or name in (".", "..") or name in specs:
-            raise InputError("file names must be distinct root-level names")
-        if kind not in {"xlsx", "dxf", "pdf", "markdown", "csv", "json"}:
+        if (
+            "\\" in name
+            or name.startswith("/")
+            or any(part in ("", ".", "..") for part in name.split("/"))
+            or name in specs
+        ):
+            raise InputError("file names must be distinct clean ZIP member paths")
+        if kind not in {"xlsx", "xlsm", "dxf", "pdf", "markdown", "txt", "csv", "json", "docx", "ifc"}:
             raise InputError(f"{name}: unsupported format {kind!r}")
-        if not name.lower().endswith("." + ("md" if kind == "markdown" else kind)):
+        expected_exts = (
+            (".md",) if kind == "markdown"
+            else ((".xlsx", ".xlsm") if kind == "xlsx" else ("." + kind,))
+        )
+        if not name.lower().endswith(expected_exts):
             raise InputError(f"{name}: extension does not match format")
-        if kind != "xlsx" and any(
+        if kind not in {"xlsx", "xlsm"} and any(
             key in row for key in ("sheets", "template_path", "key_value_sheets", "allow_extra_sheets",
                                    "row_coverage")
         ):
-            raise InputError(f"{name}: sheet options are only supported for XLSX")
+            raise InputError(f"{name}: sheet options are only supported for XLSX/XLSM")
         if kind != "csv" and ("headers" in row or "schema_path" in row):
             raise InputError(f"{name}: headers and schema_path are only supported for CSV")
         if kind != "json" and "required_fields" in row:
@@ -458,7 +527,7 @@ def review_package(data: object, contents: bytes, contract_sources: dict[str, by
         key_value_sheets = {}
         coverage = {}
         allow_extra_sheets = False
-        if kind == "xlsx":
+        if kind in {"xlsx", "xlsm"}:
             allow_extra_sheets = row.get("allow_extra_sheets", False)
             if not isinstance(allow_extra_sheets, bool):
                 raise InputError(f"{name}: allow_extra_sheets must be a boolean")
@@ -476,9 +545,7 @@ def review_package(data: object, contents: bytes, contract_sources: dict[str, by
                         for sheet in workbook:
                             if sheet.max_column is None or sheet.max_column > 16384:
                                 raise ValueError(f"{sheet.title}: invalid template column dimensions")
-                            values = list(next(sheet.iter_rows(min_row=1, max_row=1, values_only=True), ()))
-                            while values and values[-1] is None:
-                                values.pop()
+                            _, values = _sheet_header_row(sheet)
                             sheets[sheet.title] = header_list(values, f"{sheet.title} template headers")
                     finally:
                         workbook.close()
@@ -590,12 +657,16 @@ def review_package(data: object, contents: bytes, contract_sources: dict[str, by
                     continue
                 try:
                     payload = archive.read(name)
-                    if spec["format"] == "xlsx":
+                    if spec["format"] in {"xlsx", "xlsm"}:
                         with zipfile.ZipFile(io.BytesIO(payload)) as nested:
                             nested_members = _bounded_zip(nested)
                             if len({item.filename for item in nested_members}) != len(nested_members):
                                 raise ValueError("workbook has duplicate ZIP members")
                         workbook = load_workbook(io.BytesIO(payload), read_only=True, data_only=False)
+                        workbook_vals = (
+                            load_workbook(io.BytesIO(payload), read_only=True, data_only=True)
+                            if spec["row_coverage"] else None
+                        )
                         try:
                             if not spec["allow_extra_sheets"]:
                                 for sheet in sorted(set(workbook.sheetnames) - set(spec["sheets"])
@@ -613,22 +684,29 @@ def review_package(data: object, contents: bytes, contract_sources: dict[str, by
                                 if sheet not in workbook.sheetnames:
                                     issues.append(f"{name}: missing sheet {sheet}")
                                     continue
-                                width = workbook[sheet].max_column
+                                ws_chk = workbook[sheet]
+                                width = ws_chk.max_column
                                 if width is None or width > 16384:
                                     issues.append(f"{name}: {sheet} column dimensions cannot be reviewed")
                                     continue
-                                actual = next(workbook[sheet].iter_rows(
+                                actual = list(next(ws_chk.iter_rows(
                                     min_row=1, max_row=1, max_col=max(width, len(headers)), values_only=True
-                                ), ())
-                                actual = list(actual)
+                                ), ()))
                                 while actual and actual[-1] is None:
                                     actual.pop()
+                                hdr_row = 1
+                                if actual != headers:
+                                    cand_row, cand_actual = _sheet_header_row(ws_chk, max(width, len(headers)))
+                                    if cand_actual == headers:
+                                        hdr_row, actual = cand_row, cand_actual
                                 if actual != headers:
                                     issues.append(f"{name}: {sheet} headers differ from contract")
                                     continue
                                 if coverage and coverage_result is not None:
                                     ws = workbook[sheet]
-                                    if ws.max_row is None or ws.max_row > 5001:
+                                    ws_vals = workbook_vals[sheet] if workbook_vals is not None else None
+                                    max_allowed_row = 5000 + hdr_row
+                                    if ws.max_row is None or ws.max_row > max_allowed_row:
                                         issues.append(f"{name}: {sheet} row coverage exceeds 5000 rows or has unknown dimensions")
                                         continue
                                     indices = [headers.index(column) for column in coverage["key_columns"]]
@@ -637,34 +715,51 @@ def review_package(data: object, contents: bytes, contract_sources: dict[str, by
                                     seen = set()
                                     before = len(issues)
                                     ws.reset_dimensions()
-                                    for row_number, cells in enumerate(
-                                        ws.iter_rows(min_row=2, max_row=5002, max_col=len(headers)), 2
-                                    ):
-                                        if row_number > 5001:
+                                    data_start = hdr_row + 1
+                                    if ws_vals is not None:
+                                        ws_vals.reset_dimensions()
+                                        row_pairs = itertools.zip_longest(
+                                            ws.iter_rows(min_row=data_start, max_row=max_allowed_row + 1, max_col=len(headers)),
+                                            ws_vals.iter_rows(min_row=data_start, max_row=max_allowed_row + 1, max_col=len(headers)),
+                                            fillvalue=(),
+                                        )
+                                    else:
+                                        row_pairs = ((row, ()) for row in ws.iter_rows(min_row=data_start, max_row=max_allowed_row + 1, max_col=len(headers)))
+
+                                    def _eff_val(f_cell: Any, v_cells: tuple[Any, ...], col_idx: int) -> Any:
+                                        if f_cell.data_type == "f":
+                                            if col_idx < len(v_cells) and v_cells[col_idx] is not None:
+                                                return v_cells[col_idx].value
+                                            return None
+                                        return f_cell.value
+
+                                    for row_number, (cells, v_cells) in enumerate(row_pairs, data_start):
+                                        if not cells:
+                                            continue
+                                        if row_number > max_allowed_row:
                                             issues.append(f"{name}: {sheet} row coverage exceeds 5000 rows")
                                             break
                                         if all(cell.value is None for cell in cells):
                                             continue
-                                        key_cells = [cells[index] for index in indices]
-                                        if any(cell.data_type == "f" or not _row_key_value(cell.value)
-                                               for cell in key_cells):
+                                        eff_keys = [_eff_val(cells[index], v_cells, index) for index in indices]
+                                        if any(not _row_key_value(val) for val in eff_keys):
                                             issues.append(f"{name}: {sheet} row {row_number} invalid row key")
                                             continue
-                                        key = tuple(cell.value for cell in key_cells)
+                                        key = tuple(eff_keys)
                                         if key in seen:
                                             issues.append(f"{name}: {sheet} row {row_number} duplicate row key {key!r}")
                                         seen.add(key)
                                         for index in numeric_indices:
-                                            cell = cells[index]
-                                            if cell.data_type == "f" or not _finite_number(cell.value):
+                                            eff_num = _eff_val(cells[index], v_cells, index)
+                                            if not _finite_number(eff_num):
                                                 issues.append(f"{name}: {sheet} row {row_number} {headers[index]} "
                                                               "must be a literal finite number")
                                         for comparison in coverage["comparisons"]:
-                                            demand = cells[headers.index(comparison["demand_column"])]
-                                            capacity = cells[headers.index(comparison["capacity_column"])]
-                                            if (demand.data_type != "f" and capacity.data_type != "f"
-                                                    and _finite_number(demand.value) and _finite_number(capacity.value)
-                                                    and demand.value > capacity.value):
+                                            d_idx = headers.index(comparison["demand_column"])
+                                            c_idx = headers.index(comparison["capacity_column"])
+                                            d_val = _eff_val(cells[d_idx], v_cells, d_idx)
+                                            c_val = _eff_val(cells[c_idx], v_cells, c_idx)
+                                            if _finite_number(d_val) and _finite_number(c_val) and d_val > c_val:
                                                 issues.append(
                                                     f"{name}: {sheet} row {row_number} {comparison['demand_column']} "
                                                     f"exceeds {comparison['capacity_column']}"
@@ -678,6 +773,8 @@ def review_package(data: object, contents: bytes, contract_sources: dict[str, by
                                     )
                         finally:
                             workbook.close()
+                            if workbook_vals is not None:
+                                workbook_vals.close()
                         if spec["key_value_sheets"]:
                             workbook = load_workbook(io.BytesIO(payload), read_only=True, data_only=True)
                             try:
@@ -728,7 +825,7 @@ def review_package(data: object, contents: bytes, contract_sources: dict[str, by
                             elif not _json_matches(document[key], field_type):
                                 issues.append(f"{name}: JSON field {key} must be {field_type}")
                     elif spec["format"] == "dxf":
-                        drawing = ezdxf.read(io.StringIO(payload.decode("utf-8-sig")))
+                        drawing = _read_dxf(payload)
                         drawing.modelspace()
                     elif spec["format"] == "pdf":
                         reader = PdfReader(io.BytesIO(payload), strict=True)
@@ -736,6 +833,12 @@ def review_package(data: object, contents: bytes, contract_sources: dict[str, by
                             raise ValueError("encrypted PDF cannot be reviewed")
                         if not reader.pages:
                             raise ValueError("PDF has no pages")
+                    elif spec["format"] in {"docx", "ifc"}:
+                        read_rep = review_file_readability(name, payload)
+                        issues.extend(read_rep["issues"])
+                    elif spec["format"] == "txt":
+                        if not payload.decode("utf-8-sig").strip():
+                            raise ValueError("Text file is empty")
                     else:
                         if not payload.decode("utf-8-sig").strip():
                             raise ValueError("Markdown file is empty")

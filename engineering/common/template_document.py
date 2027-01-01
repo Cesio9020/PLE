@@ -25,7 +25,10 @@ def fill_review_template(data: object, template: bytes) -> bytes:
     """Replace uniquely identified simple paragraphs while retaining the template package."""
     data = mapping(data, "input")
     keys = {"template_path", "preserve_paragraphs", "replacements"}
-    check_keys(data, keys, keys, "input")
+    check_keys(data, keys, keys | {"allow_multi_run"}, "input")
+    allow_multi_run = data.get("allow_multi_run", False)
+    if not isinstance(allow_multi_run, bool):
+        raise InputError("allow_multi_run must be a boolean")
     text(data["template_path"], "template_path")
     preserved = [text(value, "preserve_paragraphs item")
                  for value in sequence(data["preserve_paragraphs"], "preserve_paragraphs")]
@@ -91,18 +94,27 @@ def fill_review_template(data: object, template: bytes) -> bytes:
                 if len(matches) != 1:
                     raise InputError(f"replacement paragraph must occur exactly once: {original}")
                 paragraph, nodes = matches[0]
-                if len(nodes) != 1 or any(
-                    child.nodeType == Node.ELEMENT_NODE and child.localName not in {"pPr", "r"}
-                    for child in paragraph.childNodes
+                allowed_children = {"pPr", "r", "proofErr", "bookmarkStart", "bookmarkEnd"} if allow_multi_run else {"pPr", "r"}
+                if (
+                    not nodes
+                    or (not allow_multi_run and len(nodes) != 1)
+                    or any(
+                        child.nodeType == Node.ELEMENT_NODE and child.localName not in allowed_children
+                        for child in paragraph.childNodes
+                    )
                 ):
                     raise InputError(f"replacement paragraph is not a simple single-text paragraph: {original}")
-                node = nodes[0]
-                if any(child.nodeType != Node.TEXT_NODE for child in node.childNodes):
-                    raise InputError(f"replacement text node contains markup: {original}")
-                for child in list(node.childNodes):
-                    node.removeChild(child)
-                node.appendChild(document.createTextNode(replacement))
-                node.setAttributeNS(_XML, "xml:space", "preserve")
+                for node in nodes:
+                    if any(child.nodeType != Node.TEXT_NODE for child in node.childNodes):
+                        raise InputError(f"replacement text node contains markup: {original}")
+                first_node = nodes[0]
+                for child in list(first_node.childNodes):
+                    first_node.removeChild(child)
+                first_node.appendChild(document.createTextNode(replacement))
+                first_node.setAttributeNS(_XML, "xml:space", "preserve")
+                for extra_node in nodes[1:]:
+                    for child in list(extra_node.childNodes):
+                        extra_node.removeChild(child)
             updated = document.toxml(encoding="utf-8")
             _parse_xml(updated)
             output = BytesIO()

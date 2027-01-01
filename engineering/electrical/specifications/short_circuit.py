@@ -22,7 +22,7 @@ def _positive_integer(value: object, label: str) -> int:
 def calculate_short_circuit(data: object) -> dict[str, Any]:
     data = mapping(data, "input")
     keys = {"basis_evidence", "source", "buses"}
-    check_keys(data, keys, keys | {"motor_contribution", "prefault_voltage_pu"}, "input")
+    check_keys(data, keys, keys | {"motor_contribution", "prefault_voltage_pu", "closed_transition_ties"}, "input")
     basis = text(data["basis_evidence"], "basis_evidence")
     source = mapping(data["source"], "source")
     source_keys = {"voltage_v", "fault_mva", "x_r", "evidence"}
@@ -124,6 +124,21 @@ def calculate_short_circuit(data: object) -> dict[str, Any]:
                 resistance = number(element["r_ohm_per_1000ft"], f"{label}.r_ohm_per_1000ft", allow_zero=True)
                 reactance = number(element["x_ohm_per_1000ft"], f"{label}.x_ohm_per_1000ft", allow_zero=True)
                 component = complex(resistance, reactance) * length / (1000 * sets)
+            elif kind in ("busway", "reactor", "impedance"):
+                sets = _positive_integer(element.get("sets", 1), f"{label}.sets")
+                if "r_ohm" in element or "x_ohm" in element:
+                    check_keys(element, {"kind", "r_ohm", "x_ohm", "evidence"},
+                               {"kind", "r_ohm", "x_ohm", "sets", "evidence"}, label)
+                    r_val = number(element["r_ohm"], f"{label}.r_ohm", allow_zero=True)
+                    x_val = number(element["x_ohm"], f"{label}.x_ohm", allow_zero=True)
+                    component = complex(r_val, x_val) / sets
+                else:
+                    check_keys(element, {"kind", "length_ft", "r_ohm_per_1000ft", "x_ohm_per_1000ft", "evidence"},
+                               {"kind", "length_ft", "sets", "r_ohm_per_1000ft", "x_ohm_per_1000ft", "evidence"}, label)
+                    length = number(element["length_ft"], f"{label}.length_ft", allow_zero=True)
+                    resistance = number(element["r_ohm_per_1000ft"], f"{label}.r_ohm_per_1000ft", allow_zero=True)
+                    reactance = number(element["x_ohm_per_1000ft"], f"{label}.x_ohm_per_1000ft", allow_zero=True)
+                    component = complex(resistance, reactance) * length / (1000 * sets)
             else:
                 raise InputError(f"{label}: unsupported component {kind!r}")
             z += component
@@ -195,14 +210,77 @@ def calculate_short_circuit(data: object) -> dict[str, Any]:
                         "rating_status": "not_evaluated" if not rating_complete else
                                          "selected" if rating is not None else "no_adequate_rating",
                         "elements": components, "evidence": node["evidence"]})
-    return {"status": "partial", "basis_evidence": basis, "prefault_voltage_pu": prefault,
-            "motor_contribution": motor_rule,
-            "source": {"voltage_v": source_voltage, "fault_mva": mva, "x_r": source_xr,
-                       "r_ohm": source_z.real, "x_ohm": source_z.imag, "evidence": source_evidence},
-            "buses": results, "issues": issues, "missing_inputs": missing_inputs,
-            "limitations": "Three-phase bolted faults in a supplied radial network only. Adds motor current "
-            "arithmetically as the supplied multiple of full-load amperes, at each bus and at upstream buses of the "
-            "same voltage; it does not carry motor current through transformers, use motor impedances, or model "
-            "generators as sources. Does not verify the supplied motor rule, network "
-            "topology, cable selection, motor inventory, utility revision, ratings, protection coordination, "
-            "asymmetrical duties or engineering compliance."}
+    out_report: dict[str, Any] = {
+        "status": "partial", "basis_evidence": basis, "prefault_voltage_pu": prefault,
+        "motor_contribution": motor_rule,
+        "source": {"voltage_v": source_voltage, "fault_mva": mva, "x_r": source_xr,
+                   "r_ohm": source_z.real, "x_ohm": source_z.imag, "evidence": source_evidence},
+        "buses": results, "issues": issues, "missing_inputs": missing_inputs,
+        "limitations": "Three-phase bolted faults in a supplied radial network (plus optional closed-transition "
+        "parallel dual-source tie evaluations). Adds motor current "
+        "arithmetically as the supplied multiple of full-load amperes, at each bus and at upstream buses of the "
+        "same voltage; it does not carry motor current through transformers, use motor impedances, or model "
+        "generators as sources. Does not verify the supplied motor rule, network "
+        "topology, cable selection, motor inventory, utility revision, ratings, protection coordination, "
+        "asymmetrical duties or engineering compliance.",
+    }
+    if data.get("closed_transition_ties") is not None:
+        bus_map = {r["bus"]: r for r in results}
+        tie_rows: list[dict[str, Any]] = []
+        for t_idx, raw_t in enumerate(sequence(data["closed_transition_ties"], "closed_transition_ties")):
+            tlbl = f"closed_transition_ties[{t_idx}]"
+            t_item = mapping(raw_t, tlbl)
+            check_keys(
+                t_item,
+                {"id", "bus_a", "bus_b", "evidence"},
+                {"id", "bus_a", "bus_b", "tie_r_ohm", "tie_x_ohm", "breaker_rating_ka", "evidence"},
+                tlbl,
+            )
+            tid = text(t_item["id"], f"{tlbl}.id")
+            ba = text(t_item["bus_a"], f"{tlbl}.bus_a")
+            bb = text(t_item["bus_b"], f"{tlbl}.bus_b")
+            if ba not in resolved or bb not in resolved:
+                raise InputError(f"{tlbl}: unknown bus in ({ba}, {bb})")
+            va, za, _ = resolved[ba]
+            vb, zb, _ = resolved[bb]
+            if not math.isclose(va, vb, rel_tol=1e-9):
+                raise InputError(f"{tlbl}: closed-transition tie buses must share the same voltage ({va} vs {vb})")
+            zt = complex(
+                number(t_item.get("tie_r_ohm", 0.0), f"{tlbl}.tie_r_ohm", allow_zero=True),
+                number(t_item.get("tie_x_ohm", 0.0), f"{tlbl}.tie_x_ohm", allow_zero=True),
+            )
+            zeq_a = (za * (zb + zt)) / (za + zb + zt)
+            zeq_b = (zb * (za + zt)) / (za + zb + zt)
+            ika_a = prefault * va / (math.sqrt(3) * abs(zeq_a) * 1000.0)
+            ika_b = prefault * vb / (math.sqrt(3) * abs(zeq_b) * 1000.0)
+            m_a = bus_map[ba]["motor_contribution_ka"]
+            m_b = bus_map[bb]["motor_contribution_ka"]
+            # Deduplicate shared motor buses if both paths share any downstream motor bus
+            if m_a is not None and m_b is not None:
+                shared_mb = set(bus_map[ba]["motor_buses"]) & set(bus_map[bb]["motor_buses"])
+                shared_fla = sum((nodes[mb]["motor_fla_a"] or 0.0) for mb in shared_mb)
+                m_comb: float | None = m_a + m_b - ((multiplier or 0.0) * shared_fla / 1000.0)
+            else:
+                m_comb = None
+            gov_util_ka = max(ika_a, ika_b)
+            gov_tot_ka = (gov_util_ka + m_comb) if m_comb is not None else None
+            brk_ka = (
+                number(t_item["breaker_rating_ka"], f"{tlbl}.breaker_rating_ka")
+                if t_item.get("breaker_rating_ka") is not None else None
+            )
+            chk_ka = gov_tot_ka if gov_tot_ka is not None else gov_util_ka
+            status = "not_evaluated" if brk_ka is None else ("pass" if chk_ka <= brk_ka else "fail_exceeds_kaic")
+            if status == "fail_exceeds_kaic":
+                issues.append(f"tie {tid}: closed-transition parallel fault ({chk_ka:.2f} kA) exceeds breaker rating ({brk_ka:.2f} kA)")
+            tie_rows.append({
+                "id": tid, "bus_a": ba, "bus_b": bb, "voltage_v": va,
+                "parallel_utility_fault_bus_a_ka": round(ika_a, 3),
+                "parallel_utility_fault_bus_b_ka": round(ika_b, 3),
+                "combined_motor_contribution_ka": round(m_comb, 3) if m_comb is not None else None,
+                "governing_parallel_fault_ka": round(chk_ka, 3),
+                "breaker_rating_ka": brk_ka,
+                "status": status,
+                "evidence": text(t_item["evidence"], f"{tlbl}.evidence"),
+            })
+        out_report["closed_transition_ties"] = tie_rows
+    return out_report

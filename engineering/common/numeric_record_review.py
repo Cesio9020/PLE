@@ -80,17 +80,31 @@ def review_numeric_records(data: object, source: bytes) -> dict[str, Any]:
     for part in path:
         next_selected = []
         for previous, value in selected:
-            if not isinstance(value, dict):
+            if isinstance(value, dict):
+                keys = list(value) if part == "*" else [part]
+                if not keys:
+                    raise InputError(f"collection_path reaches an empty object at {previous}")
+                for key in keys:
+                    if key not in value:
+                        raise InputError(f"collection_path missing field {key!r} at {previous}")
+                    next_selected.append((previous + [key], value[key]))
+                    if len(next_selected) > 1000:
+                        raise InputError("collection_path selects more than 1000 records")
+            elif isinstance(value, list):
+                if not value:
+                    raise InputError(f"collection_path reaches an empty array at {previous}")
+                if part == "*":
+                    indices = list(range(len(value)))
+                elif part.isdigit() and int(part) < len(value):
+                    indices = [int(part)]
+                else:
+                    raise InputError(f"collection_path invalid array index {part!r} at {previous}")
+                for idx in indices:
+                    next_selected.append((previous + [str(idx)], value[idx]))
+                    if len(next_selected) > 1000:
+                        raise InputError("collection_path selects more than 1000 records")
+            else:
                 raise InputError(f"collection_path reaches a non-object at {previous}")
-            keys = list(value) if part == "*" else [part]
-            if not keys:
-                raise InputError(f"collection_path reaches an empty object at {previous}")
-            for key in keys:
-                if key not in value:
-                    raise InputError(f"collection_path missing field {key!r} at {previous}")
-                next_selected.append((previous + [key], value[key]))
-                if len(next_selected) > 1000:
-                    raise InputError("collection_path selects more than 1000 records")
         selected = next_selected
     if not selected:
         raise InputError("collection_path selected no records")

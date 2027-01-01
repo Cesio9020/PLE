@@ -56,6 +56,8 @@ def check_concrete_anchors_aci318(data: object) -> dict[str, Any]:
         "nx", "ny", "sx_in", "sy_in",
         "ca1_in", "ca2_neg_in", "ca2_pos_in", "ca1_back_in",
         "eN_in", "eV_in", "kc", "Np_single_lb", "Vsa_single_lb", "cac_in",
+        "tau_bond_psi", "tau_cr_psi", "tau_uncr_psi", "phi_bond_N",
+        "shear_parallel_to_ca1",
         "phi_sa_N", "phi_sa_V", "phi_cb_N", "phi_cb_V", "phi_p_N", "phi_cp_V",
         "Nua_group_lb", "Vua_group_lb", "overturning",
     }
@@ -153,6 +155,44 @@ def check_concrete_anchors_aci318(data: object) -> dict[str, Any]:
     tension_modes = {"steel_tension": phi_Nsa, "concrete_breakout_tension": phi_Ncbg}
     if phi_Npn is not None:
         tension_modes["concrete_pullout"] = phi_Npn
+
+    # Adhesive bond strength in tension (ACI 318-19 §17.6.5)
+    bond_info = None
+    has_bond = any(k in data and data[k] is not None for k in ("tau_bond_psi", "tau_cr_psi", "tau_uncr_psi"))
+    if has_bond:
+        if "tau_bond_psi" in data and data["tau_bond_psi"] is not None:
+            tau_k = number(data["tau_bond_psi"], "tau_bond_psi")
+            tau_uncr_ref = number(data.get("tau_uncr_psi", tau_k), "tau_uncr_psi")
+        elif cracked:
+            if "tau_cr_psi" not in data or data["tau_cr_psi"] is None:
+                raise InputError("cracked_concrete: true with adhesive bond requires tau_cr_psi or tau_bond_psi")
+            tau_k = number(data["tau_cr_psi"], "tau_cr_psi")
+            tau_uncr_ref = number(data.get("tau_uncr_psi", tau_k * 1.4), "tau_uncr_psi")
+        else:
+            if "tau_uncr_psi" not in data or data["tau_uncr_psi"] is None:
+                raise InputError("cracked_concrete: false with adhesive bond requires tau_uncr_psi or tau_bond_psi")
+            tau_k = number(data["tau_uncr_psi"], "tau_uncr_psi")
+            tau_uncr_ref = tau_k
+        c_na = 10.0 * da * math.sqrt(tau_uncr_ref / 1100.0)
+        ana0 = 4.0 * (c_na ** 2)
+        ana = _projected_span(nx, sx, ca1, ca1_back, c_na) * _projected_span(ny, sy, ca2_neg, ca2_pos, c_na)
+        nba = lam * tau_k * math.pi * da * hef
+        psi_ed_na = 1.0 if ca_min >= c_na else (0.7 + 0.3 * (ca_min / c_na))
+        psi_ec_na = min(1.0, 1.0 / (1.0 + eN / c_na))
+        nag = (ana / ana0) * psi_ec_na * psi_ed_na * nba
+        phi_b_n = number(data.get("phi_bond_N", 0.65), "phi_bond_N")
+        phi_nag = phi_b_n * seismic_factor * nag
+        tension_modes["adhesive_bond_tension"] = phi_nag
+        bond_info = {
+            "tau_used_psi": tau_k,
+            "c_Na_in": round(c_na, 3),
+            "ANa_in2": round(ana, 2),
+            "ANa0_in2": round(ana0, 2),
+            "Nba_lb": round(nba, 2),
+            "psi_ed_Na": round(psi_ed_na, 4),
+            "phi_Nag_group_lb": round(phi_nag, 2),
+        }
+
     gov_tension_mode = min(tension_modes, key=tension_modes.get)  # type: ignore[arg-type]
     phi_Nn = tension_modes[gov_tension_mode]
 
@@ -177,12 +217,19 @@ def check_concrete_anchors_aci318(data: object) -> dict[str, Any]:
     psi_ec_V = min(1.0, 1.0 / (1.0 + 2.0 * eV / (3.0 * ca1)))
     psi_c_V = 1.0 if cracked else 1.4
     psi_h_V = max(1.0, math.sqrt((1.5 * ca1) / ha))
-    Vcbg = (AVc / AVc0) * psi_ec_V * psi_ed_V * psi_c_V * psi_h_V * Vb
+    par_edge = data.get("shear_parallel_to_ca1", False)
+    if not isinstance(par_edge, bool):
+        raise InputError("shear_parallel_to_ca1 must be a boolean")
+    if par_edge:
+        # ACI 318-19 §17.7.2.1(c): shear parallel to edge permits 2x Vcbg with psi_ed_V = 1.0
+        Vcbg = 2.0 * (AVc / AVc0) * psi_ec_V * 1.0 * psi_c_V * psi_h_V * Vb
+    else:
+        Vcbg = (AVc / AVc0) * psi_ec_V * psi_ed_V * psi_c_V * psi_h_V * Vb
     phi_Vcbg = phi_cb_V * Vcbg
 
-    # Concrete pryout (ACI 318 §17.7.3)
+    # Concrete pryout (ACI 318 §17.7.3; §17.7.3.1b uses min(Nag, Ncbg) for adhesive anchors)
     kcp = 1.0 if hef_eff < 2.5 else 2.0
-    Vcp = kcp * Ncbg
+    Vcp = kcp * (min(nag, Ncbg) if bond_info is not None else Ncbg)
     phi_Vcp = phi_cp_V * Vcp
 
     shear_modes = {
@@ -241,6 +288,7 @@ def check_concrete_anchors_aci318(data: object) -> dict[str, Any]:
             "psi_ec_N": round(psi_ec_N, 4), "psi_c_N": psi_c_N, "psi_cp_N": round(psi_cp_N, 4),
             "phi_Ncbg_lb": round(phi_Ncbg, 2),
             "pullout": pullout_info,
+            "adhesive_bond": bond_info,
             "governing_mode": gov_tension_mode,
             "phi_Nn_lb": round(phi_Nn, 2),
         },

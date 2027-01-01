@@ -96,19 +96,19 @@ TOOLS = [
     ),
     tool(
         "analyze_airside_psychrometrics_and_duct",
-        "Analyze ASHRAE moist-air psychrometrics and CRAH coil sensible/total capacity, CHW flow and "
-        "N+1 fan-wall affinity power, duct/plenum/radiator/diesel-exhaust static pressure drop, "
-        "raised-floor perforated tile airflow schedules, and Indirect Evaporative Cooler (IEC) weather-bin "
-        "energy and makeup-water demand. See engineering/mechanical/README.md.",
+        "Analyze ASHRAE moist-air psychrometrics and CRAH coil capacity/condensate, CHW flow and N+1 "
+        "fan-wall power, switchgear/transformer vault ventilation, louver free area and spot coolers, "
+        "duct/exhaust pressure drop, floor tile schedules, and IEC weather-bin energy/water. "
+        "See engineering/mechanical/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to air-side HVAC / psychrometrics / duct YAML."},
         output_path={"type": "string", "description": "Path for JSON report."},
     ),
     tool(
         "size_heat_exchanger_and_hydronic_loop",
-        "Size counterflow/parallel plate heat exchangers (LMTD/e-NTU, PG25/glycol flows, booster heat pump), "
-        "ASHRAE closed-loop bladder expansion tanks and chilled-water ride-through buffer tanks, "
-        "RDHx/coil balancing valve Cv and authority, and pump affinity-law TAB / suction-lift NPSHa. "
+        "Size counterflow/parallel plate heat exchangers (LMTD/e-NTU, glycol/PAO/ester/fluorocarbon "
+        "dielectric flows, booster heat pump), ASHRAE bladder expansion & buffer tanks, multi-branch "
+        "parallel CDU/immersion/RDHx manifold balancing Cv, and pump affinity TAB / NPSHa. "
         "See engineering/mechanical/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to plate HX / hydronic / pump YAML."},
@@ -136,30 +136,30 @@ TOOLS = [
     ),
     tool(
         "check_fire_suppression_and_smoke",
-        "Check NFPA 2001 Annex C clean-agent (FK-5-1-12, HFC-227ea, IG-55, IG-541) enclosure hold time "
-        "and agent mass from door-fan ELA, NFPA 72 VESDA aspirating pipe transport time and hole-dilution "
-        "sensitivity, and NFPA 855 battery-room off-gas LFL exhaust ventilation. See engineering/mechanical/README.md.",
+        "Check NFPA 2001 Annex C clean-agent & inert-gas (FK-5-1-12, HFC-227ea, IG-55, IG-541) enclosure "
+        "hold time, flooding mass, and overpressure relief-vent area, NFPA 72 VESDA pipe transport/dilution, "
+        "and NFPA 855 battery-room LFL exhaust ventilation. See engineering/mechanical/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to clean-agent / VESDA / LFL ventilation YAML."},
         output_path={"type": "string", "description": "Path for JSON report."},
     ),
     tool(
         "check_pipe_expansion_and_vibration",
-        "Check ASME B31.3 / Kellogg pipe thermal growth, U-loop/L-bend leg sizing, guide spacing and "
-        "anchor friction/bending/pressure thrust, and/or ASHRAE SDOF spring-isolator transmissibility, "
-        "static deflection, floor stiffness ratio and inertia-base mass ratio. See engineering/mechanical/README.md.",
+        "Check ASME B31.3 / Kellogg pipe thermal growth, U-loop/L-bend leg sizing, slide-shoe seating "
+        "and brace-gusset clearance, anchor thrust, and ASHRAE spring-isolator transmissibility, inertia "
+        "bases and braided flex-connector lateral offset. See engineering/mechanical/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to pipe expansion / vibration isolation YAML."},
         output_path={"type": "string", "description": "Path for JSON report."},
     ),
     tool(
         "analyze_thermal_stackup_and_condensation",
-        "Check direct-to-chip GPU cold-plate junction thermal-resistance stack-up (with TIM aging and "
-        "parallel flow maldistribution), cylindrical pipe-insulation minimum thickness against ambient "
-        "dew-point condensation, and closed-loop side-stream filtration turnover/decay. "
+        "Check GPU cold-plate thermal-resistance stack-up, sealed two-phase immersion pod NCG purging, "
+        "condenser-loss ride-through and API 520 rupture-disc relief sizing, quick-disconnect orifice "
+        "spray/drip-tray spill containment, dew-point pipe insulation, and side-stream filtration. "
         "See engineering/mechanical/README.md.",
         ["input_path", "output_path"],
-        input_path={"type": "string", "description": "Path to cold-plate / condensation / filtration YAML."},
+        input_path={"type": "string", "description": "Path to cold-plate / immersion / condensation YAML."},
         output_path={"type": "string", "description": "Path for JSON report."},
     ),
     tool(
@@ -174,16 +174,24 @@ TOOLS = [
 ]
 
 async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..., str]) -> str:
+    read_bytes = getattr(self, "read_bytes", self.session.read_file)
+    if "input_path" in args and "output_path" in args:
+      if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
+        raise InputError("output_path must differ from input_path")
     if name == "calculate_chiller_eir":
       from engineering.common.validation import check_keys, mapping, text
       from engineering.mechanical.hvac.chiller_eir import calculate_chiller_eir
 
-      raw = await self.session.read_file(args["input_path"])
+      raw = await read_bytes(args["input_path"])
       data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
       keys = {"idf_path", "object_name", "leaving_chilled_water_c", "entering_condenser_water_c", "load_w"}
       check_keys(data, keys, keys | {"small_load_w"}, "input")
       idf_path = text(data["idf_path"], "idf_path")
-      read_bytes = getattr(self, "read_bytes", self.session.read_file)
+      if posixpath.normpath(self.path(args["output_path"])) in {
+          posixpath.normpath(self.path(args["input_path"])),
+          posixpath.normpath(self.path(idf_path)),
+      }:
+        raise InputError("output_path must differ from input_path and idf_path")
       idf_bytes = await read_bytes(idf_path)
       report = await asyncio.to_thread(
           calculate_chiller_eir,
@@ -205,16 +213,22 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
       from engineering.common.validation import mapping, text
       from engineering.mechanical.cooling_towers.york_tower_annual import calculate_york_tower_annual
 
-      raw = await self.session.read_file(args["input_path"])
+      raw = await read_bytes(args["input_path"])
       data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
       coefficient_path = text(data.get("coefficient_path"), "coefficient_path")
-      coefficients = await self.session.read_file(coefficient_path)
+      protected = {
+          posixpath.normpath(self.path(args["input_path"])),
+          posixpath.normpath(self.path(coefficient_path)),
+      }
+      coefficients = await read_bytes(coefficient_path)
       chiller_bytes = None
       if "chiller_model" in data:
           chiller_data = mapping(data["chiller_model"], "chiller_model")
           chiller_path = text(chiller_data.get("idf_path"), "chiller_model.idf_path")
-          read_bytes = getattr(self, "read_bytes", self.session.read_file)
+          protected.add(posixpath.normpath(self.path(chiller_path)))
           chiller_bytes = await read_bytes(chiller_path)
+      if posixpath.normpath(self.path(args["output_path"])) in protected:
+          raise InputError("output_path must differ from input, coefficient and chiller IDF paths")
       report = await asyncio.to_thread(calculate_york_tower_annual, data, coefficients, chiller_bytes)
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)
@@ -229,7 +243,7 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
 
       if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
         raise InputError("output_path must differ from input_path")
-      raw = await self.session.read_file(args["input_path"])
+      raw = await read_bytes(args["input_path"])
       report = await asyncio.to_thread(check_pcw_flush_hydraulics, yaml.safe_load(raw.decode("utf-8")))
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)
@@ -239,7 +253,7 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
       from engineering.common.validation import mapping, sequence, text
       from engineering.mechanical.cooling_towers.federal_cooling_lcc import calculate_federal_cooling_lcc
 
-      raw = await self.session.read_file(args["input_path"])
+      raw = await read_bytes(args["input_path"])
       data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
       request = mapping(data.get("factor_request"), "factor_request")
       workbook_path = text(request.get("workbook_path"), "factor_request.workbook_path")
@@ -253,7 +267,7 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
               protected_paths.add(posixpath.normpath(self.path(path)))
       if output in protected_paths:
           raise InputError("output_path must differ from input, workbook and annual report paths")
-      workbook = await self.session.read_file(workbook_path)
+      workbook = await read_bytes(workbook_path)
       annual_reports = {}
       for index, raw_item in enumerate(sequence(data.get("alternatives"), "alternatives")):
           item = mapping(raw_item, f"alternatives[{index}]")
@@ -261,7 +275,7 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
               continue
           path = text(item["annual_report_path"], f"alternatives[{index}].annual_report_path")
           if path not in annual_reports:
-              annual_reports[path] = json.loads(await self.session.read_file(path))
+              annual_reports[path] = json.loads(await read_bytes(path))
       report = await asyncio.to_thread(calculate_federal_cooling_lcc, data, workbook, annual_reports)
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)
@@ -275,10 +289,15 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
       from engineering.common.validation import mapping, text
       from engineering.common.economics.federal_factor_report import calculate_federal_factor_report
 
-      raw = await self.session.read_file(args["input_path"])
+      raw = await read_bytes(args["input_path"])
       data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
       workbook_path = text(data.get("workbook_path"), "workbook_path")
-      workbook = await self.session.read_file(workbook_path)
+      if posixpath.normpath(self.path(args["output_path"])) in {
+          posixpath.normpath(self.path(args["input_path"])),
+          posixpath.normpath(self.path(workbook_path)),
+      }:
+        raise InputError("output_path must differ from input_path and workbook_path")
+      workbook = await read_bytes(workbook_path)
       report = await asyncio.to_thread(calculate_federal_factor_report, data, workbook)
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)
@@ -292,10 +311,15 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
       from engineering.common.validation import mapping, text
       from engineering.mechanical.cooling_towers.york_tower import calculate_york_tower_point
 
-      raw = await self.session.read_file(args["input_path"])
+      raw = await read_bytes(args["input_path"])
       data = mapping(yaml.safe_load(raw.decode("utf-8")), "input")
       coefficient_path = text(data.get("coefficient_path"), "coefficient_path")
-      coefficients = await self.session.read_file(coefficient_path)
+      if posixpath.normpath(self.path(args["output_path"])) in {
+          posixpath.normpath(self.path(args["input_path"])),
+          posixpath.normpath(self.path(coefficient_path)),
+      }:
+        raise InputError("output_path must differ from input_path and coefficient_path")
+      coefficients = await read_bytes(coefficient_path)
       report = await asyncio.to_thread(calculate_york_tower_point, data, coefficients)
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)
@@ -308,7 +332,9 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
     if name == "calculate_cooling_tower_lcc":
       from engineering.mechanical.cooling_towers.cooling_tower_lcc import calculate_cooling_tower_lcc
 
-      raw = await self.session.read_file(args["input_path"])
+      if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
+        raise InputError("output_path must differ from input_path")
+      raw = await read_bytes(args["input_path"])
       report = await asyncio.to_thread(calculate_cooling_tower_lcc, yaml.safe_load(raw.decode("utf-8")))
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)
@@ -346,7 +372,7 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
         from engineering.mechanical.thermal_stackup import analyze_thermal_stackup_and_condensation as calculate
       else:
         from engineering.mechanical.economizer_cascade_ashrae15 import analyze_economizer_cascade_and_ashrae15 as calculate
-      raw = await self.session.read_file(args["input_path"])
+      raw = await read_bytes(args["input_path"])
       report = await asyncio.to_thread(calculate, yaml.safe_load(raw.decode("utf-8")))
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)

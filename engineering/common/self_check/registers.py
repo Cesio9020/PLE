@@ -57,6 +57,11 @@ _DOC_MULTI_ID = re.compile(r"(?<![\w.\-])(?P<id>(?:[A-Z]{1,4}[.\-])?\d+(?:[.\-]\
 _DOC_HEADING_NUM = re.compile(r"(?m)^[ \t]*(?P<id>\d{1,3}[A-Z]?)[.):]?[ \t]+[^\W\d_]")
 _NUMBER_TOKEN = re.compile(r"(?<![A-Za-z0-9_.\-])(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)(?![A-Za-z0-9_.])")
 _PAREN_CONVERSION = re.compile(r"\d[^()\n]{0,24}\(\s*[-+]?(?:\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)")
+_BARE_SUBCLAUSE_RE = re.compile(r"^\s*\([A-Za-z0-9ivxIVX]+\)(?:\s*\([A-Za-z0-9ivxIVX]+\))*\s*$")
+_BOOLEAN_VALUE_RE = re.compile(
+    r"^(?:yes|no|true|false|ok|pass|passed|applied|compliant|included|checked|verified|required)$",
+    re.I,
+)
 _INDIRECT_REPLACES = re.compile(
     r"\b(?:supersed\w*|replac(?:es|ed\s+by)|cancels?|cancell?ed|withdraws?|withdrawn|rescind\w*|no\s+longer\s+(?:valid|current|applicable|in\s+effect))\b",
     re.I,
@@ -274,6 +279,16 @@ def _is_register_table(doc_name: str, place: str, header: list[str]) -> bool:
     return name_hit and (has_source or has_clause or has_req or has_id)
 
 
+def _headers_only_rows(base: str, place: str, non_empty: list[list[str]]) -> bool:
+    """Return True if non_empty holds only a register header row (optionally preceded by 1-2 single-cell title banners)."""
+    if len(non_empty) == 1:
+        return _is_register_table(base, place, non_empty[0])
+    if 2 <= len(non_empty) <= 3:
+        prior_banners = all(sum(1 for c in r if str(c).strip()) == 1 for r in non_empty[:-1])
+        return prior_banners and _is_register_table(base, place, non_empty[-1])
+    return False
+
+
 def _empty_register_issues(files: list[tuple[str, bytes, Any]]) -> list[str]:
     """Detect deliverable CSV/XLSX/JSON registers that exist with headers/keys but 0 data rows."""
     issues: list[str] = []
@@ -289,7 +304,7 @@ def _empty_register_issues(files: list[tuple[str, bytes, Any]]) -> list[str]:
                 non_empty = [r for r in rows if any(str(c).strip() for c in r)]
                 if len(non_empty) == 0 and name_hit:
                     issues.append(f"{base}: requirements register file is empty (0 rows)")
-                elif len(non_empty) == 1 and _is_register_table(base, "csv", non_empty[0]):
+                elif _headers_only_rows(base, "csv", non_empty):
                     issues.append(f"{base}: requirements register has headers only and 0 data rows")
             elif suffix in {".xlsx", ".xlsm"}:
                 wb = load_workbook(io.BytesIO(payload), read_only=True, data_only=True)
@@ -304,7 +319,7 @@ def _empty_register_issues(files: list[tuple[str, bytes, Any]]) -> list[str]:
                         sheet_hit = name_hit or bool(REGISTER_NAME.search(sheet.title))
                         if len(non_empty) == 0 and sheet_hit:
                             issues.append(f"{base} ({sheet.title}): requirements register sheet is empty (0 rows)")
-                        elif len(non_empty) == 1 and _is_register_table(base, sheet.title, non_empty[0]):
+                        elif _headers_only_rows(base, sheet.title, non_empty):
                             issues.append(f"{base} ({sheet.title}): requirements register has headers only and 0 data rows")
                 finally:
                     wb.close()
@@ -432,8 +447,11 @@ def register_issues(
             indirect_superseded_hits: list[str] = []
             unknown_docs: list[str] = []
             missing_clauses: list[str] = []
+            bare_clauses: list[str] = []
             unmatched_values: list[str] = []
             bundled_values: list[str] = []
+            boolean_values: list[str] = []
+            populated_value_rows = 0
             cited_governing: set[str] = set()
 
             for row_num, row in enumerate(data_rows, 1):
@@ -445,7 +463,12 @@ def register_issues(
                 src_text = str(row[src_col]).strip() if src_col is not None and src_col < len(row) and row[src_col] is not None else ""
                 clause_text = str(row[clause_col]).strip() if clause_col is not None and clause_col < len(row) and row[clause_col] is not None else ""
                 val_text = str(row[val_col]).strip() if val_col is not None and val_col < len(row) and row[val_col] is not None else ""
+                if clause_text and _BARE_SUBCLAUSE_RE.match(clause_text):
+                    bare_clauses.append(f"{row_tag} ({clause_text})")
                 if val_text:
+                    populated_value_rows += 1
+                    if _BOOLEAN_VALUE_RE.match(val_text):
+                        boolean_values.append(f"{row_tag} ({val_text})")
                     val_nums = [m.group(1) for m in _NUMBER_TOKEN.finditer(val_text)]
                     if (
                         (";" in val_text and len(val_nums) >= 2)
@@ -532,6 +555,12 @@ def register_issues(
                 issues.append(
                     f"{where}: cited clause(s) not found in the matched source text ({_summarize(missing_clauses)})"
                 )
+            if bare_clauses:
+                issues.append(
+                    f"{where}: bare parenthetical sub-paragraph in clause column on {_summarize(bare_clauses)} — "
+                    "include the full section or article number (e.g. '1926.451(a)(1)' or '3.2(a)', not bare '(a)(1)') "
+                    "so section-level clause matching succeeds"
+                )
             if unmatched_values:
                 col_label = table.header[val_col] if val_col is not None else "value"
                 issues.append(
@@ -544,6 +573,13 @@ def register_issues(
                     f"{where}: multi-limit or conversion-bundled '{col_label}' cell(s) on {_summarize(bundled_values)} — "
                     "split multi-limit clauses into separate 1-limit rows and keep each value cell to the single verbatim "
                     "number + unit printed in the clause (no semicolon lists, parenthetical conversions or derived values)"
+                )
+            if len(boolean_values) >= 3 and populated_value_rows and len(boolean_values) >= 0.25 * populated_value_rows:
+                col_label = table.header[val_col] if val_col is not None else "value"
+                issues.append(
+                    f"{where}: {len(boolean_values)} '{col_label}' cell(s) hold generic status words "
+                    f"({_summarize(boolean_values)}) instead of the clause's actual limit, parameter or governing "
+                    f"designation — record each clause's verbatim numeric threshold or specific rule value in '{col_label}'"
                 )
             if 1 <= len(data_rows) <= 3 and current_source_count >= 8:
                 issues.append(

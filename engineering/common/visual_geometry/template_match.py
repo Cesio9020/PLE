@@ -13,7 +13,8 @@ from engineering.common.validation import InputError
 TILE = 2000
 CERTAIN_SCORE, POSSIBLE_SCORE, VARIANT_SCORE = 0.85, 0.65, 0.78
 VARIANT_AREA = 6_000_000  # largest region searched at every angle and size
-VARIANT_SCALES = (0.7, 0.85, 1.0, 1.2, 1.45)
+VARIANT_SCALES = (0.55, 0.7, 0.85, 1.0, 1.2, 1.45, 1.7)
+VARIANT_ANGLES = tuple(a * 7.5 for a in range(48))
 
 
 def correlation(region: np.ndarray, template: np.ndarray) -> np.ndarray:
@@ -84,7 +85,7 @@ def _variants(template: np.ndarray, factor: float) -> list[tuple[np.ndarray, str
                 [max(5, round(side * scale * factor)) for side in image.size], Image.Resampling.BOX if factor < 0.5
                 else Image.Resampling.BILINEAR,
             )
-            for angle in range(0, 360, 15):
+            for angle in VARIANT_ANGLES:
                 turned = np.asarray(
                     image.rotate(angle, Image.Resampling.BICUBIC, expand=True, fillcolor=background), dtype=np.float32,
                 )
@@ -97,8 +98,9 @@ def _variants(template: np.ndarray, factor: float) -> list[tuple[np.ndarray, str
                 same_size.append(turned)
                 if scale == 1 and not mirrored and angle % 90 == 0:
                     continue  # already searched in full detail
+                angle_str = f"{angle:g}"
                 name = ", ".join(part for part in (
-                    "mirrored" if mirrored else "", f"turned {angle} degrees" if angle else "",
+                    "mirrored" if mirrored else "", f"turned {angle_str} degrees" if angle else "",
                     f"{scale:g} times the size" if scale != 1 else "",
                 ) if part)
                 kept.append((turned, name))

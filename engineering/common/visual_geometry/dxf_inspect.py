@@ -6,13 +6,16 @@ from collections import Counter, defaultdict
 import hashlib
 import math
 from pathlib import Path
+import re
 import tempfile
 from typing import Any
 
 import ezdxf
 from ezdxf import path as ezdxf_path, recover, units as dxf_units
+from ezdxf.tools.text import plain_mtext
+import shapely
 from shapely.geometry import LineString, MultiPolygon, Point, Polygon
-from shapely.ops import unary_union
+from shapely.ops import nearest_points, unary_union
 
 from engineering.common.validation import InputError, check_keys, mapping, number, sequence, text
 
@@ -34,6 +37,26 @@ def _load_dxf(source: bytes) -> ezdxf.document.Drawing:
     return doc
 
 
+def _adaptive_sagitta(path_obj: Any) -> float:
+    """Scale curve flattening tolerance with entity extent across mm, ft and m drawings."""
+    try:
+        ctrl = list(path_obj.control_vertices())
+    except Exception:
+        ctrl = []
+    if len(ctrl) < 2:
+        return 1e-4
+    xs = [float(v.x) for v in ctrl]
+    ys = [float(v.y) for v in ctrl]
+    spread = max(max(xs) - min(xs), max(ys) - min(ys), 1e-6)
+    return max(min(spread / 500.0, 0.05), 1e-5)
+
+
+def _vxy(v: Any) -> tuple[float, float]:
+    if hasattr(v, "x") and hasattr(v, "y"):
+        return (float(v.x), float(v.y))
+    return (float(v[0]), float(v[1]))
+
+
 def _entity_to_shapely(entity: Any) -> list[Any]:
     """Convert a DXF geometric entity to 2D Shapely geometry objects."""
     dxftype = entity.dxftype()
@@ -50,7 +73,7 @@ def _entity_to_shapely(entity: Any) -> list[Any]:
         r = float(entity.dxf.radius)
         if r <= 0:
             return []
-        return [Point(float(c.x), float(c.y)).buffer(r, quad_segs=32)]
+        return [Point(float(c.x), float(c.y)).buffer(r, quad_segs=64)]
     if dxftype in ("SOLID", "3DFACE", "TRACE"):
         pts = [(float(v.x), float(v.y)) for v in entity.wcs_vertices()]
         if len(pts) >= 3:
@@ -60,11 +83,25 @@ def _entity_to_shapely(entity: Any) -> list[Any]:
             if not poly.is_empty:
                 return [poly]
         return []
+    if dxftype == "LEADER":
+        pts = [_vxy(v) for v in getattr(entity, "vertices", ())]
+        if len(pts) >= 2:
+            return [LineString(pts)]
+        return []
+    if dxftype in ("MLEADER", "MULTILEADER"):
+        geoms_ml: list[Any] = []
+        ctx = getattr(entity, "context", None)
+        for leader in getattr(ctx, "leaders", ()) or ():
+            for lline in getattr(leader, "lines", ()) or ():
+                pts = [_vxy(v) for v in getattr(lline, "vertices", ()) or ()]
+                if len(pts) >= 2:
+                    geoms_ml.append(LineString(pts))
+        return geoms_ml
     if dxftype == "HATCH":
         geoms: list[Any] = []
         try:
             for p in ezdxf_path.from_hatch(entity):
-                pts = [(float(v.x), float(v.y)) for v in p.flattening(0.05)]
+                pts = [(float(v.x), float(v.y)) for v in p.flattening(_adaptive_sagitta(p))]
                 if len(pts) >= 3:
                     poly = Polygon(pts)
                     if not poly.is_valid:
@@ -77,7 +114,7 @@ def _entity_to_shapely(entity: Any) -> list[Any]:
     if dxftype in ("LWPOLYLINE", "POLYLINE", "ARC", "ELLIPSE", "SPLINE"):
         try:
             p = ezdxf_path.make_path(entity)
-            pts = [(float(v.x), float(v.y)) for v in p.flattening(0.05)]
+            pts = [(float(v.x), float(v.y)) for v in p.flattening(_adaptive_sagitta(p))]
         except Exception:
             return []
         if len(pts) < 2:
@@ -95,20 +132,47 @@ def _entity_to_shapely(entity: Any) -> list[Any]:
     return []
 
 
-def _clean_text(entity: Any) -> tuple[str, tuple[float, float]] | None:
+def _decode_dxf_codes(val: str) -> str:
+    return (
+        re.sub(r"%%c", "\u00d8", val, flags=re.I)
+        .replace("%%d", "\u00b0").replace("%%D", "\u00b0")
+        .replace("%%p", "\u00b1").replace("%%P", "\u00b1")
+    )
+
+
+def _clean_text(entity: Any) -> tuple[str, tuple[float, float], tuple[float, float] | None] | None:
     dxftype = entity.dxftype()
     if dxftype == "TEXT":
-        val = " ".join((entity.dxf.text or "").split())
+        val = _decode_dxf_codes(" ".join((entity.dxf.text or "").split()))
         pos = entity.dxf.insert
-        return (val, (float(pos.x), float(pos.y))) if val else None
+        return (val, (float(pos.x), float(pos.y)), None) if val else None
     if dxftype == "MTEXT":
         try:
             raw = entity.plain_text()
         except Exception:
             raw = getattr(entity, "text", "") or ""
-        val = " ".join(raw.split())
+        val = _decode_dxf_codes(" ".join(raw.split()))
         pos = entity.dxf.insert
-        return (val, (float(pos.x), float(pos.y))) if val else None
+        return (val, (float(pos.x), float(pos.y)), None) if val else None
+    if dxftype in ("MLEADER", "MULTILEADER"):
+        ctx = getattr(entity, "context", None)
+        mtext_data = getattr(ctx, "mtext", None) if ctx is not None else None
+        raw = getattr(mtext_data, "default_content", "") if mtext_data is not None else ""
+        val = _decode_dxf_codes(" ".join(plain_mtext(raw).split())) if raw else ""
+        if not val:
+            return None
+        ins = getattr(mtext_data, "insert", None) or getattr(ctx, "base_point", None)
+        xy = _vxy(ins) if ins is not None else (0.0, 0.0)
+        target_xy: tuple[float, float] | None = None
+        for leader in getattr(ctx, "leaders", ()) or ():
+            for lline in getattr(leader, "lines", ()) or ():
+                verts = list(getattr(lline, "vertices", ()) or ())
+                if verts:
+                    target_xy = _vxy(verts[0])
+                    break
+            if target_xy is not None:
+                break
+        return val, xy, target_xy
     if dxftype == "DIMENSION":
         override = (entity.dxf.text or "").strip()
         try:
@@ -116,14 +180,14 @@ def _clean_text(entity: Any) -> tuple[str, tuple[float, float]] | None:
         except Exception:
             meas = None
         if override and override != "<>":
-            val = override
+            val = _decode_dxf_codes(" ".join(override.split()))
         elif isinstance(meas, (int, float)) and math.isfinite(meas):
             val = f"{meas:.4g}"
         else:
             return None
         pos = getattr(entity.dxf, "text_midpoint", None) or getattr(entity.dxf, "defpoint", None)
         xy = (float(pos.x), float(pos.y)) if pos is not None else (0.0, 0.0)
-        return val, xy
+        return val, xy, None
     return None
 
 
@@ -191,71 +255,106 @@ def _run_spatial_check(
     hits: list[dict[str, Any]] = []
     seen_pairs: set[tuple[str, str]] = set()
     total_hits = 0
-    for i, (ha, la, ga) in enumerate(items_a):
-        ba = ga.bounds
-        start_j = i + 1 if same_set else 0
-        for j in range(start_j, len(items_b)):
-            hb, lb, gb = items_b[j]
-            if same_set and ha == hb and i == j:
-                continue
-            bb = gb.bounds
-            pad = min_clear if min_clear is not None else tol
-            if ba[2] + pad < bb[0] or bb[2] + pad < ba[0] or ba[3] + pad < bb[1] or bb[3] + pad < ba[1]:
-                continue
-            pk = (f"{ha}:{i}", f"{hb}:{j}") if not same_set else tuple(sorted((f"{ha}:{i}", f"{hb}:{j}")))
-            if pk in seen_pairs:
-                continue
-            dist = float(ga.distance(gb))
-            if mode == "overlap":
-                inter = ga.intersection(gb)
-                has_overlap = (
-                    (inter.area > tol * tol)
-                    or (inter.length > tol)
-                    or (isinstance(ga, LineString) and isinstance(gb, LineString) and not inter.is_empty and not ga.touches(gb))
-                )
-                if not has_overlap:
+    min_dist_observed: float | None = None
+    closest_pair_info: dict[str, Any] | None = None
+    pad = min_clear if min_clear is not None else tol
+
+    if items_a and items_b:
+        geoms_b = [g for _, _, g in items_b]
+        tree_b = shapely.STRtree(geoms_b)
+        for i, (ha, la, ga) in enumerate(items_a):
+            cand_indices = tree_b.query(ga, predicate="dwithin", distance=pad)
+            for raw_j in cand_indices:
+                j = int(raw_j)
+                if same_set and j <= i:
                     continue
-                seen_pairs.add(pk)
-                total_hits += 1
-                if len(hits) < MAX_SPATIAL_PAIRS:
-                    pt = inter.centroid
-                    hits.append({
+                hb, lb, gb = items_b[j]
+                if same_set and ha == hb and i == j:
+                    continue
+                pk = (f"{ha}:{i}", f"{hb}:{j}") if not same_set else tuple(sorted((f"{ha}:{i}", f"{hb}:{j}")))
+                if pk in seen_pairs:
+                    continue
+                dist = float(ga.distance(gb))
+                if min_dist_observed is None or dist < min_dist_observed:
+                    min_dist_observed = dist
+                    pa, pb = nearest_points(ga, gb)
+                    closest_pair_info = {
                         "handle_a": ha, "layer_a": la, "handle_b": hb, "layer_b": lb,
-                        "overlap_area": round(float(inter.area), 6),
-                        "overlap_length": round(float(inter.length), 6),
-                        "xy": [round(float(pt.x), 4), round(float(pt.y), 4)],
-                    })
-            elif mode == "touch":
-                if dist > tol:
-                    continue
-                seen_pairs.add(pk)
-                total_hits += 1
-                if len(hits) < MAX_SPATIAL_PAIRS:
+                        "distance": round(dist, 6),
+                        "xy_a": [round(float(pa.x), 4), round(float(pa.y), 4)],
+                        "xy_b": [round(float(pb.x), 4), round(float(pb.y), 4)],
+                    }
+                if mode == "overlap":
                     inter = ga.intersection(gb)
-                    pt = inter.centroid if not inter.is_empty else ga.centroid
-                    hits.append({
-                        "handle_a": ha, "layer_a": la, "handle_b": hb, "layer_b": lb,
-                        "distance": round(dist, 6),
-                        "overlap_area": round(float(inter.area), 6),
-                        "xy": [round(float(pt.x), 4), round(float(pt.y), 4)],
-                    })
-            else:  # clearance
-                if min_clear is None or dist >= min_clear:
-                    continue
-                seen_pairs.add(pk)
-                total_hits += 1
-                if len(hits) < MAX_SPATIAL_PAIRS:
-                    pt = ga.centroid
-                    hits.append({
-                        "handle_a": ha, "layer_a": la, "handle_b": hb, "layer_b": lb,
-                        "distance": round(dist, 6),
-                        "touching_or_overlapping": dist <= tol,
-                        "xy": [round(float(pt.x), 4), round(float(pt.y), 4)],
-                    })
+                    has_overlap = (
+                        (inter.area > tol * tol)
+                        or (inter.length > tol)
+                        or (isinstance(ga, LineString) and isinstance(gb, LineString) and not inter.is_empty and not ga.touches(gb))
+                    )
+                    if not has_overlap:
+                        continue
+                    seen_pairs.add(pk)
+                    total_hits += 1
+                    if len(hits) < MAX_SPATIAL_PAIRS:
+                        pt = inter.centroid
+                        hits.append({
+                            "handle_a": ha, "layer_a": la, "handle_b": hb, "layer_b": lb,
+                            "overlap_area": round(float(inter.area), 6),
+                            "overlap_length": round(float(inter.length), 6),
+                            "xy": [round(float(pt.x), 4), round(float(pt.y), 4)],
+                        })
+                elif mode == "touch":
+                    if dist > tol:
+                        continue
+                    seen_pairs.add(pk)
+                    total_hits += 1
+                    if len(hits) < MAX_SPATIAL_PAIRS:
+                        inter = ga.intersection(gb)
+                        pt = inter.centroid if not inter.is_empty else ga.centroid
+                        hits.append({
+                            "handle_a": ha, "layer_a": la, "handle_b": hb, "layer_b": lb,
+                            "distance": round(dist, 6),
+                            "overlap_area": round(float(inter.area), 6),
+                            "xy": [round(float(pt.x), 4), round(float(pt.y), 4)],
+                        })
+                else:  # clearance
+                    if min_clear is None or dist >= min_clear:
+                        continue
+                    seen_pairs.add(pk)
+                    total_hits += 1
+                    if len(hits) < MAX_SPATIAL_PAIRS:
+                        pt = ga.centroid
+                        hits.append({
+                            "handle_a": ha, "layer_a": la, "handle_b": hb, "layer_b": lb,
+                            "distance": round(dist, 6),
+                            "touching_or_overlapping": dist <= tol,
+                            "xy": [round(float(pt.x), 4), round(float(pt.y), 4)],
+                        })
+
+        # Even when 0 hits occur within `pad`, compute true minimum separation across distinct sets for margin reporting.
+        if min_dist_observed is None and not same_set and mode in ("clearance", "touch"):
+            idx_pairs, dists = tree_b.query_nearest([g for _, _, g in items_a], return_distance=True, all_matches=False)
+            if len(dists):
+                best_k = int(min(range(len(dists)), key=lambda k: float(dists[k])))
+                ia = int(idx_pairs[0, best_k])
+                ib = int(idx_pairs[1, best_k])
+                ha, la, ga = items_a[ia]
+                hb, lb, gb = items_b[ib]
+                min_dist_observed = float(dists[best_k])
+                pa, pb = nearest_points(ga, gb)
+                closest_pair_info = {
+                    "handle_a": ha, "layer_a": la, "handle_b": hb, "layer_b": lb,
+                    "distance": round(min_dist_observed, 6),
+                    "xy_a": [round(float(pa.x), 4), round(float(pa.y), 4)],
+                    "xy_b": [round(float(pb.x), 4), round(float(pb.y), 4)],
+                }
+
     return {
         "name": name, "mode": mode, "layers_a": layers_a, "layers_b": layers_b,
         "checked_a": len(items_a), "checked_b": len(items_b),
         **({"min_clearance": min_clear} if min_clear is not None else {}),
+        **({"min_distance": round(min_dist_observed, 6), "closest_pair": closest_pair_info}
+           if min_dist_observed is not None else {}),
         "hit_count": total_hits,
         "hits_truncated": total_hits > len(hits),
         "hits": hits,
@@ -328,6 +427,7 @@ def inspect_dxf_geometry(
     block_counts: Counter[str] = Counter()
     inserts: list[dict[str, Any]] = []
     texts: list[dict[str, Any]] = []
+    viewports: list[dict[str, Any]] = []
     min_x, min_y, max_x, max_y = math.inf, math.inf, -math.inf, -math.inf
 
     def update_extents(g: Any) -> None:
@@ -344,17 +444,36 @@ def inspect_dxf_geometry(
         dxftype = entity.dxftype()
         if depth == 0:
             layer_counts[lyr][dxftype] += 1
+        if dxftype == "VIEWPORT" and depth == 0:
+            vp_id = int(getattr(entity.dxf, "id", 0) or 0)
+            vp_w = float(getattr(entity.dxf, "width", 0.0) or 0.0)
+            vp_h = float(getattr(entity.dxf, "height", 0.0) or 0.0)
+            vh_model = float(getattr(entity.dxf, "view_height", 0.0) or 0.0)
+            if vp_id != 1 and vp_w > 0 and vp_h > 0 and vh_model > 0:
+                pc = entity.dxf.center
+                mc = getattr(entity.dxf, "view_center_point", None)
+                viewports.append({
+                    "id": vp_id,
+                    "layer": lyr,
+                    "paper_center_xy": [round(float(pc.x), 4), round(float(pc.y), 4)],
+                    "paper_size_xy": [round(vp_w, 4), round(vp_h, 4)],
+                    "model_view_center_xy": [round(float(mc.x), 4), round(float(mc.y), 4)] if mc is not None else [0.0, 0.0],
+                    "model_view_height": round(vh_model, 4),
+                    "paper_to_model_scale": round(vp_h / vh_model, 6),
+                })
+            return
         if not layer_active(lyr):
             return
 
         if dxftype == "INSERT":
             bname = entity.dxf.name
-            if depth == 0 and not bname.startswith("*"):
-                block_counts[bname] += max(1, int(getattr(entity, "mcount", 1) or 1))
+            if (depth == 0 or explode_blocks) and not bname.startswith("*"):
+                mcount = max(1, int(getattr(entity, "mcount", 1) or 1))
+                block_counts[bname] += mcount
                 attribs = {}
                 for att in getattr(entity, "attribs", []):
                     tag = (att.dxf.tag or "").strip()
-                    val = " ".join((att.dxf.text or "").split())
+                    val = _decode_dxf_codes(" ".join((att.dxf.text or "").split()))
                     if tag and val:
                         attribs[tag] = val
                         if len(texts) < max_text_items:
@@ -366,6 +485,15 @@ def inspect_dxf_geometry(
                             })
                 if len(inserts) < max_inserts:
                     pos = entity.dxf.insert
+                    array_meta = {}
+                    if mcount > 1:
+                        array_meta = {
+                            "count": mcount,
+                            "row_count": int(getattr(entity.dxf, "row_count", 1) or 1),
+                            "col_count": int(getattr(entity.dxf, "column_count", 1) or 1),
+                            "row_spacing": round(float(getattr(entity.dxf, "row_spacing", 0.0) or 0.0), 4),
+                            "col_spacing": round(float(getattr(entity.dxf, "column_spacing", 0.0) or 0.0), 4),
+                        }
                     inserts.append({
                         "name": bname, "layer": lyr, "handle": entity.dxf.handle,
                         "xy": [round(float(pos.x), 4), round(float(pos.y), 4)],
@@ -374,6 +502,8 @@ def inspect_dxf_geometry(
                             round(float(getattr(entity.dxf, "xscale", 1.0) or 1.0), 4),
                             round(float(getattr(entity.dxf, "yscale", 1.0) or 1.0), 4),
                         ],
+                        **({"nested_depth": depth} if depth > 0 else {}),
+                        **array_meta,
                         **({"attribs": attribs} if attribs else {}),
                     })
             if explode_blocks and depth < MAX_BLOCK_DEPTH:
@@ -386,12 +516,15 @@ def inspect_dxf_geometry(
 
         cleaned = _clean_text(entity)
         if cleaned is not None:
-            val, xy = cleaned
+            val, xy, target_xy = cleaned
             if len(texts) < max_text_items:
                 texts.append({
                     "layer": lyr, "type": dxftype, "text": val,
                     "xy": [round(xy[0], 4), round(xy[1], 4)],
+                    **({"target_xy": [round(target_xy[0], 4), round(target_xy[1], 4)]} if target_xy is not None else {}),
                 })
+        # Note: MLEADER also contributes leader line segments below when present.
+        if cleaned is not None and dxftype not in ("MLEADER", "MULTILEADER"):
             return
 
         handle = getattr(entity.dxf, "handle", "") or ""
@@ -452,5 +585,6 @@ def inspect_dxf_geometry(
         "inserts": inserts,
         "text_count": len(texts),
         "texts": texts,
+        **({"viewports": viewports} if viewports else {}),
         "spatial_results": spatial_results,
     }

@@ -841,3 +841,161 @@ as `"Pset_PipeSegmentCommon.NominalDiameter"`).
 rows and aligned multi-column tables (`header`, `rows`, `bbox_px`), and also
 returns PDF `/Annots` markup comments and `/AcroForm` field values.
 
+## Declarative 3D IFC4 authoring and routing
+
+`build_ifc_model` creates a new IFC4 file or extends an existing `base_ifc_path`
+on the serve side via `ifcopenshell` (even when the task container lacks
+`ifcopenshell`), and optionally emits a standalone Python 3 generator script at
+`output_script_path` (such as `output/solution.py` accepting `sys.argv[1]`).
+Supply `output_ifc_path` plus either inline `spec` or `input_path` YAML/JSON:
+
+```yaml
+length_unit: METRE          # METRE or MILLIMETRE (for new models)
+input_unit: auto            # auto (model unit), m, mm, ft, or in
+project_name: CampusPhase1
+elements:
+  - ifc_class: IfcBuilding
+    name: DataHall-1
+    shape: polygon
+    footprint_xy: [[0, 0], [60, 0], [60, 35], [0, 35]]
+    elevation_z: 0.0
+    height: 11.5
+    psets:
+      Pset_BuildingCommon: {NumberOfStoreys: 2}
+  - ifc_class: IfcDiscreteAccessory
+    name: Bollard-01
+    object_type: BOLLARD
+    shape: cylinder
+    base_xyz: [5.0, -4.0, 0.0]
+    diameter: 0.273
+    height: 1.0
+routes:
+  - name: CHW-Supply
+    system_name: CHW-S
+    ifc_class: IfcPipeSegment
+    fitting_class: IfcPipeFitting
+    insert_fittings: true
+    profile: {shape: circle, diameter: 0.15}
+    psets:
+      Pset_PipeSegmentCommon: {NominalDiameter: 150.0}
+    auto_route:
+      start_xyz: [0.3, 9.9, 3.3]
+      via_xyz: [[0.3, 3.2, 3.3]]
+      targets_xyz: [[8.0, 2.5, 2.2], [8.0, 7.5, 2.2]]
+      z_range: [3.1, 3.6]
+      trunk_z: 3.3
+      grid_step: 0.25
+      obstacle_clearance: 0.06
+      add_drops: true
+    supports:
+      spacing: 2.5
+      anchor_z: 4.2
+      diameter: 0.02
+```
+
+For explicit centerlines, pass `waypoints_xyz: [[x, y, z], ...]` (and optional
+`branches: [{waypoints_xyz: [...]}]`) instead of `auto_route`. When `validate`
+is `true` (default), the report includes EXPRESS schema, spatial containment,
+and whole-model solid-intersection clash counts. Always verify task-specific
+constraints, clearances, reach, and layout visually with `render_ifc_views`,
+`check_ifc_geometry_candidates`, and `check_ifc_connectivity`.
+
+## Declarative 2D DXF authoring
+
+`build_dxf_drawing` creates a new R2010+ DXF or edits an issued
+`template_dxf_path` on the serve side via `ezdxf` (preserving template layers,
+blocks, styles, `$INSUNITS`, and layouts) and verifies readback automatically.
+Supply `output_dxf_path` plus either inline `spec` or `input_path` YAML/JSON:
+
+```yaml
+units: MM
+layers:
+  - {name: M-CTWR-SCHD, color: 3}
+  - {name: E-CABL-PLAN, color: 1}
+update_attribs:
+  REV: "B"
+  DRAWN_BY: "EOR"
+schedule_tables:
+  - mode: lines
+    layer: M-CTWR-SCHD
+    origin_xy: [10, 200]
+    text_height: 2.5
+    records:
+      - tag: PLANT
+        values: {CELLS: 4, TOTAL_KW: 180}
+  - mode: grid
+    layer: E-CABL-PLAN
+    origin_xy: [10, 140]
+    title: CABLE SCHEDULE
+    headers: [CABLE_ID, CONDUCTOR, CONDUIT]
+    rows:
+      - [C-01, "3x500 kcmil Cu", "4 in EMT"]
+polylines:
+  - {layer: E-CABL-PLAN, points_xy: [[0, 0], [120, 0], [120, 80]], closed: false}
+rectangles:
+  - {layer: E-CABL-PLAN, min_xy: [140, 10], max_xy: [190, 50]}
+dimensions:
+  - {layer: E-CABL-PLAN, p1_xy: [140, 10], p2_xy: [190, 10], base_xy: [165, 0]}
+```
+
+Inspect finished drawings with `inspect_dxf_geometry` (including 2D Shapely
+`spatial_checks`) and `view_image`.
+
+## Global MILP and 2D site layout optimization
+
+`solve_engineering_optimization` solves coupled discrete combinatorial (`mode:
+"milp"`) or 2D parametric site/rooftop layout (`mode: "site_layout_2d"`)
+problems globally on the serve side via `scipy.optimize` (HiGHS MILP and
+multi-start differential evolution) and `shapely`.
+
+### MILP mode (`mode: "milp"`)
+
+Returns up to `num_solutions` (Top-K) distinct optimal feasible solutions with
+per-constraint slack margins, or an automatic L1 elastic `infeasibility_diagnosis`
+identifying conflicting constraints when infeasible:
+
+```yaml
+mode: milp
+sense: minimize
+num_solutions: 3
+variables:
+  - {name: opt_A, type: binary, cost: 120}
+  - {name: opt_B, type: binary, cost: 145}
+constraints:
+  - id: MIN_KW
+    terms: {opt_A: 500, opt_B: 750}
+    op: ">="
+    rhs: 600
+```
+
+### 2D site layout mode (`mode: "site_layout_2d"`)
+
+Places movable and fixed pads inside `site_boundary_xy` (or `site_bounds_xy`)
+under `default_boundary_setback`, `exclusion_zones`, pairwise `separations`,
+`point_distances` (such as distance to a road polyline), 3D `los_screening`
+(acoustic/visual barrier height above source-receiver sightline), and
+obstacle-avoiding 2D `corridors` (utilities/roads avoiding excluded pads and
+wetlands within `max_length`), returning `footprint_xy` polygons and
+`waypoints_xy` polylines ready for `build_ifc_model` or `build_dxf_drawing`:
+
+```yaml
+mode: site_layout_2d
+site_bounds_xy: [[0, 0], [160, 120]]
+default_boundary_setback: 8.0
+exclusion_zones:
+  - {id: WETLAND, polygon_xy: [[60, 40], [95, 40], [95, 75], [60, 75]]}
+pads:
+  - {id: DC1, size_xy: [40, 25], height_z: 12.0, phase: 1}
+  - {id: DC2, size_xy: [35, 22], height_z: 12.0, phase: 2}
+  - {id: GEN, size_xy: [12, 8], height_z: 3.5, phase: 1}
+  - {id: SUB, size_xy: [16, 14], height_z: 5.0, phase: 1}
+separations:
+  - {id: GEN_DC1, pad_a: GEN, pad_b: DC1, min_distance: 10.0}
+point_distances:
+  - {id: SUB_ROAD, pad: SUB, polyline_xy: [[0, 10], [160, 10]], max_distance: 18.0}
+los_screening:
+  - {id: GEN_NOISE, source_pad: GEN, source_z: 3.0, receiver_xy: [80, 120], receiver_z: 1.5, barrier_pads: [DC1]}
+corridors:
+  - {id: MV_P2, from_pad: SUB, to_pad: DC2, avoid_pads: [DC1, GEN], max_length: 170.0}
+```
+

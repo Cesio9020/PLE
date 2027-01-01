@@ -166,14 +166,143 @@ def _sidestream_filtration(spec: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _two_phase_immersion_relief(spec: dict[str, Any]) -> dict[str, Any]:
+    """Two-phase immersion pod NCG partial-pressure audit, condenser-loss ride-through & API 520 vapor relief sizing."""
+    req = {"it_load_kw", "latent_heat_hfg_kj_kg", "molecular_weight_g_mol", "set_pressure_kpa_g", "vapor_headspace_m3"}
+    opt = {
+        "operating_temp_C", "vapor_pressure_at_op_kpa_abs", "operating_headspace_kpa_abs",
+        "overpressure_pct", "backpressure_kpa_g", "p_atm_kpa",
+        "k_isentropic", "compressibility_Z", "kd_discharge_coeff",
+        "provided_orifice_area_cm2", "min_ride_through_s", "evidence",
+    }
+    check_keys(spec, req, req | opt, "two_phase_immersion_relief")
+    q_kw = number(spec["it_load_kw"], "two_phase_immersion_relief.it_load_kw")
+    hfg = number(spec["latent_heat_hfg_kj_kg"], "two_phase_immersion_relief.latent_heat_hfg_kj_kg")
+    mw_g = number(spec["molecular_weight_g_mol"], "two_phase_immersion_relief.molecular_weight_g_mol")
+    p_set_g = number(spec["set_pressure_kpa_g"], "two_phase_immersion_relief.set_pressure_kpa_g")
+    v_head = number(spec["vapor_headspace_m3"], "two_phase_immersion_relief.vapor_headspace_m3")
+    t_op_c = signed_number(spec.get("operating_temp_C", 50.0), "two_phase_immersion_relief.operating_temp_C")
+    p_atm = number(spec.get("p_atm_kpa", 101.325), "two_phase_immersion_relief.p_atm_kpa")
+    op_pct = number(spec.get("overpressure_pct", 10.0), "two_phase_immersion_relief.overpressure_pct", allow_zero=True)
+    p_back_g = number(spec.get("backpressure_kpa_g", 0.0), "two_phase_immersion_relief.backpressure_kpa_g", allow_zero=True)
+    k_iso = number(spec.get("k_isentropic", 1.08), "two_phase_immersion_relief.k_isentropic")
+    if k_iso <= 1.0:
+        raise InputError("k_isentropic must exceed 1.0")
+    z_fac = number(spec.get("compressibility_Z", 0.95), "two_phase_immersion_relief.compressibility_Z")
+    kd = number(spec.get("kd_discharge_coeff", 0.62), "two_phase_immersion_relief.kd_discharge_coeff")
+
+    m_dot_kg_s = q_kw / hfg
+    p_op_abs = number(spec.get("operating_headspace_kpa_abs", p_atm), "operating_headspace_kpa_abs")
+    p_lift_abs = p_atm + p_set_g
+    p1_rel_abs = p_atm + p_set_g * (1.0 + op_pct / 100.0)
+    p2_back_abs = p_atm + p_back_g
+    if p2_back_abs >= p1_rel_abs:
+        raise InputError("backpressure_kpa_g must be less than relieving pressure")
+
+    t_k = t_op_c + 273.15
+    mw_kg = mw_g / 1000.0
+    r_univ = 8.3144626
+    dp_pa = max(0.0, (p_lift_abs - p_op_abs) * 1000.0)
+    dm_head_kg = (dp_pa * v_head * mw_kg) / (z_fac * r_univ * t_k)
+    t_ride_s = dm_head_kg / m_dot_kg_s if m_dot_kg_s > 0 else math.inf
+
+    # API 520 / ASME Sec. VIII compressible vapor orifice flux
+    r_crit = (2.0 / (k_iso + 1.0)) ** (k_iso / (k_iso - 1.0))
+    r_act = p2_back_abs / p1_rel_abs
+    if r_act <= r_crit:
+        flow_regime = "choked_sonic"
+        c_exp = math.sqrt(k_iso * ((2.0 / (k_iso + 1.0)) ** ((k_iso + 1.0) / (k_iso - 1.0))))
+    else:
+        flow_regime = "subcritical"
+        c_exp = math.sqrt((2.0 * k_iso / (k_iso - 1.0)) * (r_act ** (2.0 / k_iso)) * (1.0 - (r_act ** ((k_iso - 1.0) / k_iso))))
+
+    flux_kg_m2_s = kd * c_exp * (p1_rel_abs * 1000.0) * math.sqrt(mw_kg / (z_fac * r_univ * t_k))
+    a_req_m2 = m_dot_kg_s / flux_kg_m2_s
+    a_req_cm2 = a_req_m2 * 1e4
+    d_req_mm = math.sqrt(4.0 * (a_req_m2 * 1e6) / math.pi)
+
+    out: dict[str, Any] = {
+        "boiloff_mass_rate_kg_s": round(m_dot_kg_s, 4),
+        "boiloff_mass_rate_kg_hr": round(m_dot_kg_s * 3600.0, 2),
+        "relieving_pressure_kpa_abs": round(p1_rel_abs, 2),
+        "flow_regime": flow_regime,
+        "headspace_ride_through_s": round(t_ride_s, 2),
+        "required_orifice_area_cm2": round(a_req_cm2, 3),
+        "min_orifice_diameter_mm": round(d_req_mm, 2),
+    }
+    if "vapor_pressure_at_op_kpa_abs" in spec:
+        p_vap = number(spec["vapor_pressure_at_op_kpa_abs"], "vapor_pressure_at_op_kpa_abs", allow_zero=True)
+        p_ncg = max(0.0, p_op_abs - p_vap)
+        ncg_mol_pct = 100.0 * p_ncg / p_op_abs if p_op_abs > 0 else 0.0
+        out["ncg_partial_pressure_kpa"] = round(p_ncg, 2)
+        out["ncg_mole_fraction_pct"] = round(ncg_mol_pct, 2)
+        out["ncg_purge_required"] = ncg_mol_pct > 1.0
+    if "min_ride_through_s" in spec:
+        min_rt = number(spec["min_ride_through_s"], "min_ride_through_s", allow_zero=True)
+        out["ride_through_status"] = "pass" if t_ride_s >= min_rt else "fail"
+    if "provided_orifice_area_cm2" in spec:
+        a_prov = number(spec["provided_orifice_area_cm2"], "provided_orifice_area_cm2")
+        out["provided_orifice_area_cm2"] = a_prov
+        out["relief_sizing_status"] = "pass" if a_prov >= a_req_cm2 else "fail_undersized"
+    return out
+
+
+def _liquid_leak_containment(spec: dict[str, Any]) -> dict[str, Any]:
+    """Quick-disconnect coupling orifice leak rate, ballistic spray trajectory onto busbars & drip-tray spill check."""
+    req = {"line_pressure_kpa_g", "leak_orifice_diameter_mm", "detection_plus_isolation_time_s", "drip_tray_capacity_L"}
+    opt = {
+        "fluid_density_kg_m3", "orifice_Cd", "residual_draindown_L",
+        "qd_elevation_above_busbar_m", "horizontal_distance_to_busbar_m", "evidence",
+    }
+    check_keys(spec, req, req | opt, "liquid_leak_containment")
+    dp_pa = number(spec["line_pressure_kpa_g"], "liquid_leak_containment.line_pressure_kpa_g") * 1000.0
+    d_m = number(spec["leak_orifice_diameter_mm"], "liquid_leak_containment.leak_orifice_diameter_mm") / 1000.0
+    t_iso = number(spec["detection_plus_isolation_time_s"], "liquid_leak_containment.detection_plus_isolation_time_s")
+    v_tray = number(spec["drip_tray_capacity_L"], "liquid_leak_containment.drip_tray_capacity_L")
+    rho = number(spec.get("fluid_density_kg_m3", 1020.0), "liquid_leak_containment.fluid_density_kg_m3")
+    cd = number(spec.get("orifice_Cd", 0.62), "liquid_leak_containment.orifice_Cd")
+    v_drain = number(spec.get("residual_draindown_L", 0.0), "liquid_leak_containment.residual_draindown_L", allow_zero=True)
+
+    area_m2 = 0.25 * math.pi * (d_m ** 2)
+    v_ideal = math.sqrt((2.0 * dp_pa) / rho)
+    q_m3_s = cd * area_m2 * v_ideal
+    q_l_s = q_m3_s * 1000.0
+    v_spill_l = q_l_s * t_iso + v_drain
+
+    out: dict[str, Any] = {
+        "jet_ideal_velocity_m_s": round(v_ideal, 2),
+        "leak_rate_L_per_s": round(q_l_s, 3),
+        "leak_rate_L_per_min": round(q_l_s * 60.0, 2),
+        "total_spill_volume_L": round(v_spill_l, 2),
+        "drip_tray_capacity_L": v_tray,
+        "containment_status": "pass" if v_tray >= v_spill_l else "fail_overflow",
+    }
+    if "qd_elevation_above_busbar_m" in spec:
+        dz = number(spec["qd_elevation_above_busbar_m"], "qd_elevation_above_busbar_m", allow_zero=True)
+        t_fall = math.sqrt((2.0 * dz) / 9.80665)
+        x_reach = v_ideal * t_fall
+        out["unshielded_horizontal_spray_reach_m"] = round(x_reach, 2)
+        if "horizontal_distance_to_busbar_m" in spec:
+            x_bus = number(spec["horizontal_distance_to_busbar_m"], "horizontal_distance_to_busbar_m", allow_zero=True)
+            out["busbar_spray_impingement_risk"] = x_reach >= x_bus
+    return out
+
+
 def analyze_thermal_stackup_and_condensation(data: object) -> dict[str, Any]:
-    """Screen GPU cold-plate thermal stack-up, pipe-insulation dew-point condensation, and side-stream filtration."""
+    """Screen GPU cold-plate stack-up, pipe condensation, filtration, two-phase immersion relief & QD leak containment."""
     data = mapping(data, "input")
-    allowed = {"system_id", "evidence", "cold_plate_stackup", "pipe_insulation_condensation", "sidestream_filtration"}
+    allowed = {
+        "system_id", "evidence", "cold_plate_stackup", "pipe_insulation_condensation",
+        "sidestream_filtration", "two_phase_immersion_relief", "liquid_leak_containment",
+    }
     check_keys(data, {"evidence"}, allowed, "input")
-    if not any(k in data for k in ("cold_plate_stackup", "pipe_insulation_condensation", "sidestream_filtration")):
-        raise InputError("provide at least one of cold_plate_stackup, pipe_insulation_condensation or sidestream_filtration")
-    return {
+    blocks = (
+        "cold_plate_stackup", "pipe_insulation_condensation", "sidestream_filtration",
+        "two_phase_immersion_relief", "liquid_leak_containment",
+    )
+    if not any(k in data for k in blocks):
+        raise InputError(f"provide at least one of {', '.join(blocks)}")
+    out: dict[str, Any] = {
         "status": "partial",
         "system_id": text(data.get("system_id", "liquid_thermal"), "system_id"),
         "evidence": text(data["evidence"], "evidence"),
@@ -187,8 +316,18 @@ def analyze_thermal_stackup_and_condensation(data: object) -> dict[str, Any]:
             if "sidestream_filtration" in data else None
         ),
         "limitations": (
-            "Applies 1-D steady-state thermal resistance stack-up, cylindrical radial conduction with uniform "
-            "surface film coefficient, and well-mixed exponential filtration decay. Cold-plate transient power "
-            "spikes, vapor-barrier seam continuity at valves/hangers, and filter cake DP loading require separate review."
+            "Applies 1-D steady-state thermal resistance stack-up, cylindrical radial conduction, exponential "
+            "filtration decay, API 520 ideal/Z-corrected vapor relief, and Bernoulli orifice leak kinematics. "
+            "Two-phase swell/foam two-phase relief (DIERS), vapor-barrier seam continuity, and cake DP loading "
+            "require separate review."
         ),
     }
+    if "two_phase_immersion_relief" in data:
+        out["two_phase_immersion_relief"] = _two_phase_immersion_relief(
+            mapping(data["two_phase_immersion_relief"], "two_phase_immersion_relief")
+        )
+    if "liquid_leak_containment" in data:
+        out["liquid_leak_containment"] = _liquid_leak_containment(
+            mapping(data["liquid_leak_containment"], "liquid_leak_containment")
+        )
+    return out

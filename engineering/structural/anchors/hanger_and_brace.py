@@ -246,13 +246,128 @@ def _threaded_rod(spec: dict[str, Any], default_gravity_lb: float | None = None,
     return out
 
 
+def _rooftop_curb_anchorage(spec: dict[str, Any]) -> dict[str, Any]:
+    """ASCE 7 §29.4 / Ch. 30 & §13.3 rooftop cooler/louver wind-zone uplift, seismic Fp & 2-tier curb load-path audit."""
+    req = {"unit_weight_lb", "unit_length_ft", "unit_width_ft", "unit_height_ft", "curb_height_ft", "qh_psf"}
+    opt = {
+        "curb_weight_lb", "roof_zone", "GCr_horizontal", "GCr_vertical", "wind_load_factor",
+        "sds", "ap", "rp", "ip", "z_over_h", "omega0", "seismic_load_factor", "dead_load_factor",
+        "unit_to_curb_fasteners_total", "unit_to_curb_fasteners_per_long_side",
+        "unit_to_curb_shear_cap_lb", "unit_to_curb_tension_cap_lb",
+        "curb_to_deck_anchors_total", "curb_to_deck_anchors_per_long_side",
+        "curb_to_deck_shear_cap_lb", "curb_to_deck_tension_cap_lb",
+        "evidence",
+    }
+    check_keys(spec, req, req | opt, "rooftop_curb_anchorage")
+    w_unit = number(spec["unit_weight_lb"], "rooftop_curb_anchorage.unit_weight_lb")
+    w_curb = number(spec.get("curb_weight_lb", 0.0), "rooftop_curb_anchorage.curb_weight_lb", allow_zero=True)
+    L_ft = number(spec["unit_length_ft"], "rooftop_curb_anchorage.unit_length_ft")
+    B_ft = number(spec["unit_width_ft"], "rooftop_curb_anchorage.unit_width_ft")
+    H_u = number(spec["unit_height_ft"], "rooftop_curb_anchorage.unit_height_ft")
+    H_c = number(spec["curb_height_ft"], "rooftop_curb_anchorage.curb_height_ft", allow_zero=True)
+    qh = number(spec["qh_psf"], "rooftop_curb_anchorage.qh_psf")
+
+    zone = text(spec.get("roof_zone", "zone_1_interior"), "rooftop_curb_anchorage.roof_zone").lower()
+    if zone not in ("zone_1_interior", "zone_2_edge", "zone_3_corner"):
+        raise InputError("roof_zone must be zone_1_interior, zone_2_edge or zone_3_corner")
+    zone_up_mult = 1.0 if zone == "zone_1_interior" else (1.33 if zone == "zone_2_edge" else 1.67)
+    gcr_h = number(spec.get("GCr_horizontal", 1.9), "rooftop_curb_anchorage.GCr_horizontal")
+    gcr_v = number(spec.get("GCr_vertical", 1.5 * zone_up_mult), "rooftop_curb_anchorage.GCr_vertical")
+    wl_fac = number(spec.get("wind_load_factor", 1.0), "rooftop_curb_anchorage.wind_load_factor")
+    dl_fac = number(spec.get("dead_load_factor", 0.9), "rooftop_curb_anchorage.dead_load_factor", allow_zero=True)
+
+    # Governing broadside projected area (L_ft * H_u) acting across narrow width B_ft
+    af_broad = L_ft * H_u
+    ar_top = L_ft * B_ft
+    fw_lat = wl_fac * qh * gcr_h * af_broad
+    fw_up = wl_fac * qh * gcr_v * ar_top
+
+    fp_seis = 0.0
+    ev_seis = 0.0
+    if "sds" in spec:
+        sds = number(spec["sds"], "rooftop_curb_anchorage.sds")
+        ap = number(spec.get("ap", 2.5), "rooftop_curb_anchorage.ap")
+        rp = number(spec.get("rp", 2.5), "rooftop_curb_anchorage.rp")
+        ip = number(spec.get("ip", 1.0), "rooftop_curb_anchorage.ip")
+        zh = number(spec.get("z_over_h", 1.0), "rooftop_curb_anchorage.z_over_h", allow_zero=True)
+        om0 = number(spec.get("omega0", 1.0), "rooftop_curb_anchorage.omega0")
+        sl_fac = number(spec.get("seismic_load_factor", 1.0), "rooftop_curb_anchorage.seismic_load_factor")
+        fp_raw = (0.4 * ap * sds * w_unit / (rp / ip)) * (1.0 + 2.0 * zh)
+        fp_clamped = max(0.3 * sds * ip * w_unit, min(1.6 * sds * ip * w_unit, fp_raw))
+        fp_seis = sl_fac * om0 * fp_clamped
+        ev_seis = sl_fac * 0.2 * sds * w_unit
+
+    def _interface_demands(lat_w: float, up_w: float, lat_s: float, ev_s: float, arm_ft: float, w_res_raw: float) -> tuple[float, float, str]:
+        # Wind overturning + roof-zone uplift across narrow base B_ft
+        m_ot_w = lat_w * arm_ft
+        m_res_w = max(0.0, dl_fac * w_res_raw - up_w) * (0.5 * B_ft)
+        t_row_w = max(0.0, (m_ot_w - m_res_w) / B_ft) + (0.5 * max(0.0, up_w - dl_fac * w_res_raw))
+        # Seismic overturning across narrow base B_ft
+        m_ot_s = lat_s * arm_ft
+        m_res_s = max(0.0, dl_fac * w_res_raw - ev_s) * (0.5 * B_ft)
+        t_row_s = max(0.0, (m_ot_s - m_res_s) / B_ft)
+        gov = "wind" if (t_row_w >= t_row_s and lat_w >= lat_s) else ("seismic" if t_row_s > t_row_w else "wind_uplift_and_seismic_shear")
+        return max(t_row_w, t_row_s), max(lat_w, lat_s), gov
+
+    t_u2c_row, v_u2c_tot, gov_u2c = _interface_demands(fw_lat, fw_up, fp_seis, ev_seis, 0.5 * H_u, w_unit)
+    t_c2d_row, v_c2d_tot, gov_c2d = _interface_demands(fw_lat, fw_up, fp_seis, ev_seis, H_c + 0.5 * H_u, w_unit + w_curb)
+
+    out: dict[str, Any] = {
+        "roof_zone": zone,
+        "GCr_horizontal_used": round(gcr_h, 3),
+        "GCr_vertical_used": round(gcr_v, 3),
+        "wind_lateral_lb": round(fw_lat, 1),
+        "wind_uplift_lb": round(fw_up, 1),
+        "seismic_lateral_Fp_lb": round(fp_seis, 1),
+        "unit_to_curb_interface": {
+            "lever_arm_ft": round(0.5 * H_u, 3),
+            "tension_line_demand_lb": round(t_u2c_row, 1),
+            "total_shear_demand_lb": round(v_u2c_tot, 1),
+            "governing_load": gov_u2c,
+        },
+        "curb_to_structure_interface": {
+            "lever_arm_ft": round(H_c + 0.5 * H_u, 3),
+            "tension_line_demand_lb": round(t_c2d_row, 1),
+            "total_shear_demand_lb": round(v_c2d_tot, 1),
+            "governing_load": gov_c2d,
+            "curb_load_path_verified": "curb_to_deck_anchors_total" in spec,
+        },
+    }
+    if "unit_to_curb_fasteners_total" in spec:
+        n_tot = number(spec["unit_to_curb_fasteners_total"], "unit_to_curb_fasteners_total")
+        n_side = number(spec.get("unit_to_curb_fasteners_per_long_side", 0.5 * n_tot), "unit_to_curb_fasteners_per_long_side")
+        t_each = t_u2c_row / n_side
+        v_each = v_u2c_tot / n_tot
+        out["unit_to_curb_interface"]["tension_per_fastener_lb"] = round(t_each, 1)
+        out["unit_to_curb_interface"]["shear_per_fastener_lb"] = round(v_each, 1)
+        if "unit_to_curb_tension_cap_lb" in spec and "unit_to_curb_shear_cap_lb" in spec:
+            tc = number(spec["unit_to_curb_tension_cap_lb"], "unit_to_curb_tension_cap_lb")
+            vc = number(spec["unit_to_curb_shear_cap_lb"], "unit_to_curb_shear_cap_lb")
+            dcr = max(t_each / tc, v_each / vc, (t_each / tc) + (v_each / vc) - 0.2)
+            out["unit_to_curb_interface"]["status"] = "pass" if (t_each <= tc and v_each <= vc and ((t_each / tc) + (v_each / vc) <= 1.2)) else "fail"
+            out["unit_to_curb_interface"]["interaction_dcr"] = round(dcr, 4)
+
+    if "curb_to_deck_anchors_total" in spec:
+        n_tot = number(spec["curb_to_deck_anchors_total"], "curb_to_deck_anchors_total")
+        n_side = number(spec.get("curb_to_deck_anchors_per_long_side", 0.5 * n_tot), "curb_to_deck_anchors_per_long_side")
+        t_each = t_c2d_row / n_side
+        v_each = v_c2d_tot / n_tot
+        out["curb_to_structure_interface"]["tension_per_anchor_lb"] = round(t_each, 1)
+        out["curb_to_structure_interface"]["shear_per_anchor_lb"] = round(v_each, 1)
+        if "curb_to_deck_tension_cap_lb" in spec and "curb_to_deck_shear_cap_lb" in spec:
+            tc = number(spec["curb_to_deck_tension_cap_lb"], "curb_to_deck_tension_cap_lb")
+            vc = number(spec["curb_to_deck_shear_cap_lb"], "curb_to_deck_shear_cap_lb")
+            out["curb_to_structure_interface"]["status"] = "pass" if (t_each <= tc and v_each <= vc and ((t_each / tc) + (v_each / vc) <= 1.2)) else "fail"
+    return out
+
+
 def check_suspended_hanger_and_brace(data: object) -> dict[str, Any]:
-    """Screen suspended trapeze struts, threaded hanger rods, and ASCE 7 Ch. 13 / NFPA 13 seismic sway braces."""
+    """Screen suspended trapeze struts, threaded hanger rods, seismic sway braces & rooftop equipment curb anchorage."""
     data = mapping(data, "input")
-    allowed = {"assembly_id", "evidence", "trapeze_strut", "sway_brace", "threaded_rod"}
+    allowed = {"assembly_id", "evidence", "trapeze_strut", "sway_brace", "threaded_rod", "rooftop_curb_anchorage"}
     check_keys(data, {"evidence"}, allowed, "input")
-    if not any(k in data for k in ("trapeze_strut", "sway_brace", "threaded_rod")):
-        raise InputError("provide at least one of trapeze_strut, sway_brace or threaded_rod")
+    if not any(k in data for k in ("trapeze_strut", "sway_brace", "threaded_rod", "rooftop_curb_anchorage")):
+        raise InputError("provide at least one of trapeze_strut, sway_brace, threaded_rod or rooftop_curb_anchorage")
 
     strut_res = _trapeze_strut(mapping(data["trapeze_strut"], "trapeze_strut")) if "trapeze_strut" in data else None
     brace_res = _sway_brace(mapping(data["sway_brace"], "sway_brace")) if "sway_brace" in data else None
@@ -264,7 +379,7 @@ def check_suspended_hanger_and_brace(data: object) -> dict[str, Any]:
         if "threaded_rod" in data else None
     )
 
-    return {
+    out: dict[str, Any] = {
         "status": "partial",
         "assembly_id": text(data.get("assembly_id", "suspended_hanger"), "assembly_id"),
         "evidence": text(data["evidence"], "evidence"),
@@ -273,8 +388,13 @@ def check_suspended_hanger_and_brace(data: object) -> dict[str, Any]:
         "threaded_rod": rod_res,
         "limitations": (
             "Applies elastic beam bending/deflection for simply supported trapeze struts, AISC 360 Table J3.2 / Ch. E3 "
-            "for threaded hanger rods, and trigonometric brace force decomposition per ASCE 7 Ch. 13 / NFPA 13. "
-            "Verify overhead deck/concrete fasteners (use check_concrete_anchors_aci318), strut local web crippling, "
-            "manufacturer swivel-fitting ratings, longitudinal bracing, and thermal expansion independently."
+            "for threaded hanger rods, trigonometric brace force decomposition per ASCE 7 Ch. 13 / NFPA 13, and "
+            "ASCE 7 §29.4 two-tier rooftop curb overturning equilibrium. Verify overhead deck/concrete fasteners "
+            "(use check_concrete_anchors_aci318), curb sheet-metal buckling, and roof framing adequacy independently."
         ),
     }
+    if "rooftop_curb_anchorage" in data:
+        out["rooftop_curb_anchorage"] = _rooftop_curb_anchorage(
+            mapping(data["rooftop_curb_anchorage"], "rooftop_curb_anchorage")
+        )
+    return out

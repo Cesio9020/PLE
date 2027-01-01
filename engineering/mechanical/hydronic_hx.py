@@ -7,13 +7,21 @@ from typing import Any
 
 from engineering.common.validation import InputError, check_keys, mapping, number, sequence, signed_number, text
 
-# Approximate fluid properties (sg, cp_btu_lb_F) at ~70 F
+# Approximate fluid properties (sg, cp_btu_lb_F) at ~70-95 F
 _FLUID_PROPS: dict[str, tuple[float, float]] = {
     "water": (1.000, 1.000),
     "pg25": (1.023, 0.945),
     "pg30": (1.029, 0.925),
     "pg35": (1.034, 0.905),
+    "pg40": (1.038, 0.885),
+    "pg50": (1.044, 0.850),
     "eg30": (1.045, 0.870),
+    "eg40": (1.058, 0.835),
+    "eg50": (1.072, 0.795),
+    "pao_dielectric": (0.800, 0.520),
+    "synthetic_ester": (0.920, 0.470),
+    "mineral_oil_dielectric": (0.850, 0.460),
+    "fluorocarbon": (1.620, 0.270),
     "diesel": (0.850, 0.450),
 }
 
@@ -276,14 +284,109 @@ def _valve_balancing_and_pump_tab(spec: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _parallel_manifold_balancing(spec: dict[str, Any]) -> dict[str, Any]:
+    """Multi-branch parallel CDU / immersion / RDHx / cold-plate manifold balancing solver."""
+    req = {"branches"}
+    opt = {
+        "arrangement", "fluid", "sg", "header_bay_dp_psi", "min_valve_dp_psi",
+        "min_authority", "evidence",
+    }
+    check_keys(spec, req, req | opt, "parallel_manifold_balancing")
+    arr = text(spec.get("arrangement", "direct_return"), "parallel_manifold_balancing.arrangement").lower()
+    if arr not in ("direct_return", "reverse_return"):
+        raise InputError("parallel_manifold_balancing.arrangement must be direct_return or reverse_return")
+    fl = text(spec.get("fluid", "water"), "parallel_manifold_balancing.fluid").lower()
+    sg_def, _ = _FLUID_PROPS.get(fl, (1.0, 1.0))
+    sg = number(spec.get("sg", sg_def), "parallel_manifold_balancing.sg")
+    bay_dp = number(spec.get("header_bay_dp_psi", 0.0), "parallel_manifold_balancing.header_bay_dp_psi", allow_zero=True)
+    min_v_dp = number(spec.get("min_valve_dp_psi", 1.0), "parallel_manifold_balancing.min_valve_dp_psi", allow_zero=True)
+    min_auth = number(spec["min_authority"], "parallel_manifold_balancing.min_authority") if "min_authority" in spec else None
+
+    raw_branches = sequence(spec["branches"], "parallel_manifold_balancing.branches")
+    if not raw_branches:
+        raise InputError("parallel_manifold_balancing.branches must not be empty")
+    n_br = len(raw_branches)
+
+    parsed: list[dict[str, Any]] = []
+    for idx, raw in enumerate(raw_branches):
+        lbl = f"branches[{idx}]"
+        item = mapping(raw, lbl)
+        check_keys(
+            item,
+            {"id", "flow_gpm", "unit_dp_psi"},
+            {"id", "flow_gpm", "unit_dp_psi", "branch_runout_dp_psi", "header_path_dp_psi"},
+            lbl,
+        )
+        hdr_dp = (
+            number(item["header_path_dp_psi"], f"{lbl}.header_path_dp_psi", allow_zero=True)
+            if "header_path_dp_psi" in item
+            else (2.0 * idx * bay_dp if arr == "direct_return" else (n_br - 1) * bay_dp)
+        )
+        u_dp = number(item["unit_dp_psi"], f"{lbl}.unit_dp_psi")
+        run_dp = number(item.get("branch_runout_dp_psi", 0.0), f"{lbl}.branch_runout_dp_psi", allow_zero=True)
+        parsed.append({
+            "id": text(item["id"], f"{lbl}.id"),
+            "flow_gpm": number(item["flow_gpm"], f"{lbl}.flow_gpm"),
+            "unit_dp_psi": u_dp,
+            "runout_dp_psi": run_dp,
+            "header_dp_psi": hdr_dp,
+            "path_dp_no_valve_psi": u_dp + run_dp + hdr_dp,
+        })
+
+    idx_branch = max(parsed, key=lambda b: b["path_dp_no_valve_psi"])
+    req_manifold_dp = idx_branch["path_dp_no_valve_psi"] + min_v_dp
+    total_gpm = sum(b["flow_gpm"] for b in parsed)
+
+    rows_out: list[dict[str, Any]] = []
+    for b in parsed:
+        v_dp = max(min_v_dp, req_manifold_dp - b["path_dp_no_valve_psi"])
+        cv = (b["flow_gpm"] * math.sqrt(sg / v_dp)) if v_dp > 0 else math.inf
+        auth = v_dp / (v_dp + b["unit_dp_psi"]) if (v_dp + b["unit_dp_psi"]) > 0 else 1.0
+        # Unbalanced natural flow ratio relative to design flow (sqrt(manifold_no_valve / path_dp))
+        unbal_ratio = math.sqrt(idx_branch["path_dp_no_valve_psi"] / max(b["path_dp_no_valve_psi"], 1e-6))
+        rec: dict[str, Any] = {
+            "id": b["id"],
+            "flow_gpm": round(b["flow_gpm"], 2),
+            "path_dp_without_valve_psi": round(b["path_dp_no_valve_psi"], 3),
+            "required_valve_dp_psi": round(v_dp, 3),
+            "required_Cv": round(cv, 3) if math.isfinite(cv) else None,
+            "valve_authority": round(auth, 3),
+            "unbalanced_flow_ratio": round(unbal_ratio, 3),
+        }
+        if min_auth is not None:
+            rec["authority_status"] = "pass" if auth >= min_auth else "fail"
+        rows_out.append(rec)
+
+    return {
+        "arrangement": arr,
+        "fluid": fl,
+        "sg": sg,
+        "branch_count": n_br,
+        "total_flow_gpm": round(total_gpm, 2),
+        "index_branch_id": idx_branch["id"],
+        "required_manifold_dp_psi": round(req_manifold_dp, 3),
+        "required_manifold_head_ft": round(req_manifold_dp * 2.3066587 / sg, 2),
+        "max_unbalanced_over_min_ratio": round(
+            max(r["unbalanced_flow_ratio"] for r in rows_out) / max(min(r["unbalanced_flow_ratio"] for r in rows_out), 1e-6),
+            3,
+        ),
+        "branches": rows_out,
+    }
+
+
 def size_heat_exchanger_and_hydronic_loop(data: object) -> dict[str, Any]:
     """Size plate heat exchangers (LMTD/e-NTU), expansion & thermal buffer tanks, valve Cv balancing & pump TAB/NPSHa."""
     data = mapping(data, "input")
-    allowed = {"system_id", "evidence", "plate_hx", "expansion_and_buffer_tank", "valve_balancing_and_pump_tab"}
+    allowed = {
+        "system_id", "evidence", "plate_hx", "expansion_and_buffer_tank",
+        "valve_balancing_and_pump_tab", "parallel_manifold_balancing",
+    }
     check_keys(data, {"evidence"}, allowed, "input")
-    if not any(k in data for k in ("plate_hx", "expansion_and_buffer_tank", "valve_balancing_and_pump_tab")):
-        raise InputError("provide at least one of plate_hx, expansion_and_buffer_tank or valve_balancing_and_pump_tab")
-    return {
+    if not any(k in data for k in ("plate_hx", "expansion_and_buffer_tank", "valve_balancing_and_pump_tab", "parallel_manifold_balancing")):
+        raise InputError(
+            "provide at least one of plate_hx, expansion_and_buffer_tank, valve_balancing_and_pump_tab or parallel_manifold_balancing"
+        )
+    out: dict[str, Any] = {
         "status": "partial",
         "system_id": text(data.get("system_id", "hydronic_loop"), "system_id"),
         "evidence": text(data["evidence"], "evidence"),
@@ -298,8 +401,13 @@ def size_heat_exchanger_and_hydronic_loop(data: object) -> dict[str, Any]:
         ),
         "limitations": (
             "Applies counterflow/parallel LMTD and e-NTU plate HX relations, ASHRAE closed-loop expansion and "
-            "stratified buffer-tank energy balance, Cv valve authority, and affinity-law/NPSHa equations. "
+            "stratified buffer-tank energy balance, Cv valve/manifold balancing, and affinity-law/NPSHa equations. "
             "Plate-port velocity/fouling curves, CFD tank baffle mixing, and VFD wire-to-water motor efficiency "
             "require independent verification."
         ),
     }
+    if "parallel_manifold_balancing" in data:
+        out["parallel_manifold_balancing"] = _parallel_manifold_balancing(
+            mapping(data["parallel_manifold_balancing"], "parallel_manifold_balancing")
+        )
+    return out

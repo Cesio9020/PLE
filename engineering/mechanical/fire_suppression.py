@@ -8,28 +8,30 @@ from typing import Any
 from engineering.common.validation import InputError, check_keys, mapping, number, sequence, signed_number, text
 
 
-def _agent_props(agent: str, t_c: float) -> tuple[float, float | None]:
-    """Return (pure_agent_vapor_density_kg_m3, specific_volume_s_m3_kg or None for inert)."""
+def _agent_props(agent: str, t_c: float) -> tuple[float, float | None, float | None]:
+    """Return (pure_agent_vapor_density_kg_m3, halocarbon_s_m3_kg_or_None, inert_std_density_20C_kg_m3_or_None)."""
     a = agent.lower().replace("-", "_")
     if a in ("fk_5_1_12", "novec_1230", "fk5112"):
         s = 0.0664 + 0.000274 * t_c
-        return 1.0 / s, s
+        return 1.0 / s, s, None
     if a in ("hfc_227ea", "fm_200", "hfc227ea"):
         s = 0.1269 + 0.000513 * t_c
-        return 1.0 / s, s
+        return 1.0 / s, s, None
     if a in ("ig_55", "ig55", "argonite"):
-        return 1.41 * (293.15 / (t_c + 273.15)), None
+        return 1.413 * (293.15 / (t_c + 273.15)), None, 1.413
     if a in ("ig_541", "ig541", "inergen"):
-        return 1.41 * (293.15 / (t_c + 273.15)), None
+        return 1.417 * (293.15 / (t_c + 273.15)), None, 1.417
     raise InputError(f"unsupported agent {agent!r}; use fk_5_1_12, hfc_227ea, ig_55, ig_541 or supply agent_density_kg_m3")
 
 
 def _clean_agent_hold_time(spec: dict[str, Any]) -> dict[str, Any]:
-    """NFPA 2001 Annex C enclosure descending-interface hold time, agent mass & ELA limit check."""
+    """NFPA 2001 Annex C enclosure descending-interface hold time, agent mass, pressure-relief vent & ELA check."""
     req = {"enclosure_volume_m3", "enclosure_height_m", "protected_height_m", "design_conc_pct", "ela_m2"}
     opt = {
         "agent", "agent_density_kg_m3", "temp_C", "lower_leakage_fraction",
-        "orifice_Cd", "min_hold_time_min", "evidence",
+        "orifice_Cd", "leakage_exponent_n", "ela_reference_pressure_pa",
+        "max_enclosure_pressure_pa", "discharge_time_s", "peak_flow_factor",
+        "min_hold_time_min", "evidence",
     }
     check_keys(spec, req, req | opt, "clean_agent_hold_time")
     V = number(spec["enclosure_volume_m3"], "clean_agent_hold_time.enclosure_volume_m3")
@@ -46,16 +48,21 @@ def _clean_agent_hold_time(spec: dict[str, Any]) -> dict[str, Any]:
     if not (0.0 < f_low < 1.0):
         raise InputError("lower_leakage_fraction must be strictly between 0 and 1")
     cd = number(spec.get("orifice_Cd", 0.61), "clean_agent_hold_time.orifice_Cd")
+    n_exp = number(spec.get("leakage_exponent_n", 0.5), "clean_agent_hold_time.leakage_exponent_n")
+    if not (0.40 <= n_exp <= 1.0):
+        raise InputError("leakage_exponent_n must be between 0.40 and 1.0")
+    dp_ref = number(spec.get("ela_reference_pressure_pa", 10.0), "clean_agent_hold_time.ela_reference_pressure_pa")
     min_hold = number(spec.get("min_hold_time_min", 10.0), "clean_agent_hold_time.min_hold_time_min")
 
     rho_air = 1.204 * (293.15 / (t_c + 273.15))
     if "agent_density_kg_m3" in spec:
         rho_ag = number(spec["agent_density_kg_m3"], "clean_agent_hold_time.agent_density_kg_m3")
         s_vol = None
+        inert_rho_std = None
         ag_name = text(spec.get("agent", "custom"), "clean_agent_hold_time.agent")
     else:
         ag_name = text(spec.get("agent", "fk_5_1_12"), "clean_agent_hold_time.agent")
-        rho_ag, s_vol = _agent_props(ag_name, t_c)
+        rho_ag, s_vol, inert_rho_std = _agent_props(ag_name, t_c)
 
     c_frac = C_pct / 100.0
     rho_mix = c_frac * rho_ag + (1.0 - c_frac) * rho_air
@@ -65,9 +72,19 @@ def _clean_agent_hold_time(spec: dict[str, Any]) -> dict[str, Any]:
     A_floor = V / H
     lla = f_low * ela
     ula = (1.0 - f_low) * ela
-    a_eff = 1.0 / math.sqrt((1.0 / (lla ** 2)) + ((rho_air / rho_mix) / (ula ** 2)))
-    g_eff = math.sqrt((2.0 * 9.80665 * (rho_mix - rho_air)) / rho_mix)
-    t_hold_s = (2.0 * A_floor * (math.sqrt(H) - math.sqrt(H_min))) / (cd * a_eff * g_eff)
+    if abs(n_exp - 0.5) < 1e-12:
+        a_eff = 1.0 / math.sqrt((1.0 / (lla ** 2)) + ((rho_air / rho_mix) / (ula ** 2)))
+        g_eff = math.sqrt((2.0 * 9.80665 * (rho_mix - rho_air)) / rho_mix)
+        t_hold_s = (2.0 * A_floor * (math.sqrt(H) - math.sqrt(H_min))) / (cd * a_eff * g_eff)
+    else:
+        inv_n = 1.0 / n_exp
+        a_eff = ((lla ** (-inv_n)) + ((math.sqrt(rho_air / rho_mix)) ** inv_n) * (ula ** (-inv_n))) ** (-n_exp)
+        k_flow = cd * a_eff * math.sqrt(2.0 * dp_ref / rho_mix) * (((rho_mix - rho_air) * 9.80665 / dp_ref) ** n_exp)
+        if abs(1.0 - n_exp) < 1e-9:
+            z_int = math.log(H / H_min)
+        else:
+            z_int = ((H ** (1.0 - n_exp)) - (H_min ** (1.0 - n_exp))) / (1.0 - n_exp)
+        t_hold_s = (A_floor * z_int) / k_flow
     t_hold_min = t_hold_s / 60.0
     max_allow_ela = ela * (t_hold_min / min_hold)
 
@@ -75,16 +92,44 @@ def _clean_agent_hold_time(spec: dict[str, Any]) -> dict[str, Any]:
         "agent": ag_name,
         "rho_air_kg_m3": round(rho_air, 4),
         "rho_mix_kg_m3": round(rho_mix, 4),
+        "leakage_exponent_n": round(n_exp, 4),
         "effective_leakage_area_m2": round(a_eff, 5),
         "hold_time_min": round(t_hold_min, 2),
         "min_hold_time_min": min_hold,
         "max_allowable_ela_m2": round(max_allow_ela, 5),
         "status": "pass" if t_hold_min >= min_hold else "fail",
     }
+    displaced_vol_m3: float | None = None
     if s_vol is not None:
         w_kg = (V / s_vol) * (C_pct / (100.0 - C_pct))
         out["required_agent_mass_kg"] = round(w_kg, 2)
         out["required_agent_mass_lb"] = round(w_kg * 2.20462, 2)
+        displaced_vol_m3 = w_kg * s_vol
+    elif inert_rho_std is not None:
+        # NFPA 2001 §5.5.2.3 inert-gas logarithmic total flooding factor (reference 20 C, 101.3 kPa)
+        x_actual_m3 = 2.302585093 * V * math.log10(100.0 / (100.0 - C_pct))
+        x_std_m3 = x_actual_m3 * (293.15 / (t_c + 273.15))
+        w_kg = x_std_m3 * inert_rho_std
+        out["required_inert_volume_std_m3"] = round(x_std_m3, 2)
+        out["required_agent_mass_kg"] = round(w_kg, 2)
+        out["required_agent_mass_lb"] = round(w_kg * 2.20462, 2)
+        displaced_vol_m3 = x_actual_m3
+
+    if "max_enclosure_pressure_pa" in spec or "discharge_time_s" in spec:
+        if "max_enclosure_pressure_pa" not in spec or "discharge_time_s" not in spec:
+            raise InputError("clean_agent_hold_time requires both max_enclosure_pressure_pa and discharge_time_s for relief vent sizing")
+        dp_max = number(spec["max_enclosure_pressure_pa"], "clean_agent_hold_time.max_enclosure_pressure_pa")
+        t_dis = number(spec["discharge_time_s"], "clean_agent_hold_time.discharge_time_s")
+        pk_fac = number(
+            spec.get("peak_flow_factor", 1.35 if inert_rho_std is not None else 1.0),
+            "clean_agent_hold_time.peak_flow_factor",
+        )
+        v_disp = displaced_vol_m3 if displaced_vol_m3 is not None else (V * c_frac)
+        q_peak_m3_s = pk_fac * (v_disp / t_dis)
+        a_vent_m2 = q_peak_m3_s / (cd * math.sqrt(2.0 * dp_max / rho_air))
+        out["peak_relief_flow_m3_s"] = round(q_peak_m3_s, 3)
+        out["min_pressure_relief_free_area_m2"] = round(a_vent_m2, 4)
+        out["min_pressure_relief_free_area_ft2"] = round(a_vent_m2 * 10.76391, 3)
     return out
 
 

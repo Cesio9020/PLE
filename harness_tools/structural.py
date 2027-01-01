@@ -186,12 +186,12 @@ TOOLS = [
     ),
     tool(
         "check_steel_member_and_composite",
-        "Check steel column flexural buckling (AISC 360 Ch. E3), combined axial-flexure interaction "
-        "(Ch. H1-1a/H1-1b), composite steel beam positive-moment strength and lower-bound deflection "
-        "(Ch. I3.2), Ch. J10 web local yielding/crippling, and moving monorail/hoist beams (impact, "
-        "bottom-flange local bending and Appendix 3 fatigue). See engineering/structural/README.md.",
+        "Check steel column flexural/torsional buckling (AISC 360 Ch. E3/E4/E7), I-beam Lateral-Torsional "
+        "Buckling (Ch. F2), axial-flexure interaction (Ch. H1), composite steel beams (Ch. I3.2), Ch. J10 "
+        "web crippling, monorail hoist beams, and ASCE 7 §12.8 multi-story ELF & P-Delta stability. "
+        "See engineering/structural/README.md.",
         ["input_path", "output_path"],
-        input_path={"type": "string", "description": "Path to steel member / composite / monorail YAML."},
+        input_path={"type": "string", "description": "Path to steel member / LTB / composite / ELF YAML."},
         output_path={"type": "string", "description": "Path for JSON report."},
     ),
     tool(
@@ -207,8 +207,8 @@ TOOLS = [
     tool(
         "check_concrete_anchors_aci318",
         "Check cast-in or post-installed concrete anchor groups per ACI 318 Ch. 17: steel strength, "
-        "concrete breakout in tension and shear (with 3-edge hef reduction and seismic 0.75 factor), "
-        "pullout, concrete pryout, tension-shear interaction, and optional rigid-base overturning demands. "
+        "concrete breakout in tension and shear (including parallel-to-edge 2x Vcbg), §17.6.5 adhesive "
+        "bond strength (Nag), pullout, pryout, tension-shear interaction, and overturning demands. "
         "See engineering/structural/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to ACI 318 concrete anchor YAML."},
@@ -216,9 +216,9 @@ TOOLS = [
     ),
     tool(
         "check_slab_on_grade",
-        "Check concrete slab-on-grade flexural stresses (Westergaard/PCA/ACI 360 interior, edge and corner), "
-        "radius of relative stiffness, joint load transfer, optional fiber reinforcement (Re3), elastic "
-        "deflection, and ACI 318 punching shear. See engineering/structural/README.md.",
+        "Check concrete slab-on-grade flexural stresses (Westergaard interior/edge/corner with Kelvin "
+        "adjacent rack-post or dual-wheel superposition), joint load transfer, Friberg dowel bearing, "
+        "fiber reinforcement (Re3), deflection, and ACI 318 punching shear. See engineering/structural/README.md.",
         ["input_path", "output_path"],
         input_path={"type": "string", "description": "Path to slab-on-grade YAML."},
         output_path={"type": "string", "description": "Path for JSON report."},
@@ -246,33 +246,37 @@ TOOLS = [
     ),
     tool(
         "check_suspended_hanger_and_brace",
-        "Check suspended MEP trapeze struts (bending, reactions, deflection), AISC 360 threaded hanger "
-        "rods (tension and uplift compression buckling / stiffener trigger), and ASCE 7 Ch. 13 / NFPA 13 "
-        "diagonal seismic sway-brace axial forces and vertical uplift. See engineering/structural/README.md.",
+        "Check suspended MEP trapeze struts, AISC 360 threaded hanger rods, ASCE 7 Ch. 13 / NFPA 13 "
+        "seismic sway braces, and ASCE 7 §29.4 rooftop cooler/louver roof-zone wind uplift and 2-tier "
+        "curb-to-structure anchorage load paths. See engineering/structural/README.md.",
         ["input_path", "output_path"],
-        input_path={"type": "string", "description": "Path to suspended hanger / sway brace YAML."},
+        input_path={"type": "string", "description": "Path to suspended hanger / sway brace / rooftop curb YAML."},
         output_path={"type": "string", "description": "Path for JSON report."},
     ),
 ]
 
 async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..., str]) -> str:
+    read_bytes = getattr(self, "read_bytes", self.session.read_file)
+    if "input_path" in args and "output_path" in args:
+      if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
+        raise InputError("output_path must differ from input_path")
     if name == "solve_roof_shear_model":
       from engineering.structural.diaphragms.roof_shear_model import solve_roof_shear_model
 
       if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
         raise InputError("output_path must differ from input_path")
-      raw = await self.session.read_file(args["input_path"])
+      raw = await read_bytes(args["input_path"])
       report = await asyncio.to_thread(solve_roof_shear_model, yaml.safe_load(raw.decode("utf-8")))
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)
       return clip(f"Wrote {size} bytes to {args['output_path']}\n"
-                  "Checker status: partial; inspect regularization, geometry and load-path limitations.\n")
+                  f"Checker status: partial; inspect regularization, geometry and load-path limitations.\n{contents}")
     if name == "calculate_roof_snow_drift":
       from engineering.structural.snow.roof_drift import calculate_roof_snow_drift
 
       if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
         raise InputError("output_path must differ from input_path")
-      raw = await self.session.read_file(args["input_path"])
+      raw = await read_bytes(args["input_path"])
       report = await asyncio.to_thread(calculate_roof_snow_drift, yaml.safe_load(raw.decode("utf-8")))
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)
@@ -283,7 +287,7 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
 
       if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
         raise InputError("output_path must differ from input_path")
-      raw = await self.session.read_file(args["input_path"])
+      raw = await read_bytes(args["input_path"])
       report = await asyncio.to_thread(analyze_jointed_wall_segment, yaml.safe_load(raw.decode("utf-8")))
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)
@@ -294,7 +298,7 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
 
       if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
         raise InputError("output_path must differ from input_path")
-      raw = await self.session.read_file(args["input_path"])
+      raw = await read_bytes(args["input_path"])
       report = await asyncio.to_thread(calculate_one_story_seismic_loads, yaml.safe_load(raw.decode("utf-8")))
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)
@@ -302,6 +306,8 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
                   "Checker status: partial; diaphragm design force is not selected.\n" + contents)
     if name in {"check_panel_connections", "screen_steel_bolt_group", "screen_eccentric_steel_bolt_group",
                 "calculate_equipment_seismic", "calculate_asce716_equipment_seismic"}:
+      if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
+        raise InputError("output_path must differ from input_path")
       if name == "check_panel_connections":
         from engineering.structural.diaphragms.panel_connections import check_panel_connections as calculate
       elif name == "screen_steel_bolt_group":
@@ -312,7 +318,7 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
         from engineering.structural.seismic.equipment_seismic import calculate_equipment_seismic as calculate
       else:
         from engineering.structural.seismic.equipment_seismic import calculate_asce716_equipment_seismic as calculate
-      raw = await self.session.read_file(args["input_path"])
+      raw = await read_bytes(args["input_path"])
       report = await asyncio.to_thread(calculate, yaml.safe_load(raw.decode("utf-8")))
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)
@@ -324,7 +330,9 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
     if name == "screen_anchor_demands":
       from engineering.structural.anchors.anchor_screen import screen_anchor_demands
 
-      raw = await self.session.read_file(args["input_path"])
+      if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
+        raise InputError("output_path must differ from input_path")
+      raw = await read_bytes(args["input_path"])
       report = await asyncio.to_thread(screen_anchor_demands, yaml.safe_load(raw.decode("utf-8")))
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)
@@ -337,7 +345,9 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
     if name == "calculate_equipment_wind":
       from engineering.structural.wind.equipment_wind import calculate_equipment_wind
 
-      raw = await self.session.read_file(args["input_path"])
+      if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
+        raise InputError("output_path must differ from input_path")
+      raw = await read_bytes(args["input_path"])
       report = await asyncio.to_thread(calculate_equipment_wind, yaml.safe_load(raw.decode("utf-8")))
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)
@@ -350,7 +360,9 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
     if name == "screen_roof_beam":
       from engineering.structural.steel_beams.roof_beam_screen import screen_roof_beam
 
-      raw = await self.session.read_file(args["input_path"])
+      if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
+        raise InputError("output_path must differ from input_path")
+      raw = await read_bytes(args["input_path"])
       report = await asyncio.to_thread(screen_roof_beam, yaml.safe_load(raw.decode("utf-8")))
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)
@@ -364,43 +376,60 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
       from engineering.structural.steel_beams.beam_checks import _mapping, _nonempty_text
       from engineering.structural.diaphragms.ifc_diaphragm_mesh import mesh_ifc_slab
 
-      read_bytes = getattr(self, "read_bytes", self.session.read_file)
-      raw = await self.session.read_file(args["input_path"])
+      raw = await read_bytes(args["input_path"])
       data = _mapping(yaml.safe_load(raw.decode("utf-8")), "input")
-      source = await read_bytes(self.path(_nonempty_text(data.get("ifc_path"), "ifc_path")))
+      ifc_p = _nonempty_text(data.get("ifc_path"), "ifc_path")
+      if posixpath.normpath(self.path(args["output_path"])) in {
+          posixpath.normpath(self.path(args["input_path"])),
+          posixpath.normpath(self.path(ifc_p)),
+      }:
+        raise InputError("output_path must differ from input_path and ifc_path")
+      source = await read_bytes(self.path(ifc_p))
       report = await asyncio.to_thread(mesh_ifc_slab, data, source)
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)
-      return f"Wrote {size} bytes to {args['output_path']}\nChecker status: {report['status']}"
+      return clip(f"Wrote {size} bytes to {args['output_path']}\nChecker status: {report['status']}\n{contents}")
     if name == "generate_wind_nodal_loads":
       from engineering.structural.steel_beams.beam_checks import _mapping, _nonempty_text
       from engineering.structural.diaphragms.wind_loads import calculate_wind_nodal_loads
 
-      raw = await self.session.read_file(args["input_path"])
+      raw = await read_bytes(args["input_path"])
       data = _mapping(yaml.safe_load(raw.decode("utf-8")), "input")
-      coefficients = await self.session.read_file(self.path(_nonempty_text(data.get("coefficient_path"), "coefficient_path")))
+      coeff_p = _nonempty_text(data.get("coefficient_path"), "coefficient_path")
+      if posixpath.normpath(self.path(args["output_path"])) in {
+          posixpath.normpath(self.path(args["input_path"])),
+          posixpath.normpath(self.path(coeff_p)),
+      }:
+        raise InputError("output_path must differ from input_path and coefficient_path")
+      coefficients = await read_bytes(self.path(coeff_p))
       report = await asyncio.to_thread(calculate_wind_nodal_loads, data, coefficients)
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)
-      return f"Wrote {size} bytes to {args['output_path']}\nChecker status: {report['status']}"
+      return clip(f"Wrote {size} bytes to {args['output_path']}\nChecker status: {report['status']}\n{contents}")
     if name == "solve_semirigid_diaphragm":
       from engineering.structural.diaphragms.semirigid_diaphragm import solve_semirigid_diaphragm
 
-      raw = await self.session.read_file(args["input_path"])
+      if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
+        raise InputError("output_path must differ from input_path")
+      raw = await read_bytes(args["input_path"])
       report = await asyncio.to_thread(solve_semirigid_diaphragm, yaml.safe_load(raw.decode("utf-8")))
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)
-      return f"Wrote {size} bytes to {args['output_path']}\nChecker status: {report['status']}"
+      return clip(f"Wrote {size} bytes to {args['output_path']}\nChecker status: {report['status']}\n{contents}")
     if name == "check_flexible_diaphragm":
       from engineering.structural.diaphragms.diaphragm import check_flexible_diaphragm
 
-      raw = await self.session.read_file(args["input_path"])
+      if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
+        raise InputError("output_path must differ from input_path")
+      raw = await read_bytes(args["input_path"])
       report = await asyncio.to_thread(check_flexible_diaphragm, yaml.safe_load(raw.decode("utf-8")))
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)
       return clip(f"Wrote {size} bytes to {args['output_path']}\nChecker status: {report['status']}\n{contents}")
     if name == "check_steel_beam":
-      raw = await self.session.read_file(args["input_path"])
+      if posixpath.normpath(self.path(args["output_path"])) == posixpath.normpath(self.path(args["input_path"])):
+        raise InputError("output_path must differ from input_path")
+      raw = await read_bytes(args["input_path"])
       data = yaml.safe_load(raw.decode("utf-8"))
       report = await asyncio.to_thread(lambda d: check_beam(beam_from_mapping(d)), data)
       contents = report_json(report) + "\n"
@@ -448,7 +477,7 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
         from engineering.structural.anchors.hanger_and_brace import (
             check_suspended_hanger_and_brace as calculate,
         )
-      raw = await self.session.read_file(args["input_path"])
+      raw = await read_bytes(args["input_path"])
       report = await asyncio.to_thread(calculate, yaml.safe_load(raw.decode("utf-8")))
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)

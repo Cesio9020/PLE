@@ -13,6 +13,8 @@ import ifcopenshell.geom
 import ifcopenshell.util.element
 import ifcopenshell.util.unit
 import ifcopenshell.validate
+import numpy as np
+import shapely
 
 from engineering.common.validation import InputError, check_keys, mapping, number, sequence, signed_number, text
 
@@ -153,12 +155,15 @@ def _placeholder_names(model: ifcopenshell.file) -> tuple[int, list[dict[str, st
 
 
 def review_ifc_schema(data: object, source: bytes) -> dict[str, Any]:
-    """Validate an IFC4 file without requiring a product or geometry selection."""
+    """Validate an IFC4 (or IFC2x3 with allow_ifc2x3: true) file without requiring a geometry selection."""
     data = mapping(data, "input")
-    check_keys(data, {"ifc_path", "evidence"}, {"ifc_path", "evidence"}, "input")
+    check_keys(data, {"ifc_path", "evidence"}, {"ifc_path", "evidence", "allow_ifc2x3"}, "input")
     path = text(data["ifc_path"], "ifc_path")
     evidence = text(data["evidence"], "evidence")
-    model = _read_ifc4(source)
+    allow_ifc2x3 = data.get("allow_ifc2x3", False)
+    if not isinstance(allow_ifc2x3, bool):
+        raise InputError("allow_ifc2x3 must be a boolean")
+    model = _read_ifc(source, require_ifc4=not allow_ifc2x3)
     logger = ifcopenshell.validate.json_logger()
     schema_validation_skipped = model.schema != "IFC4"
     if not schema_validation_skipped:
@@ -170,6 +175,7 @@ def review_ifc_schema(data: object, source: bytes) -> dict[str, Any]:
         "source_sha256": hashlib.sha256(source).hexdigest(),
         "evidence": evidence,
         "schema": str(model.schema),
+        "schema_validation_skipped": schema_validation_skipped,
         "length_unit": _length_unit(model),
         "schema_issue_count": len(logger.statements),
         "schema_issues": [
@@ -296,6 +302,13 @@ def _review_inventory(expectation: dict[str, Any], products: list[dict[str, Any]
                 expected = sorted(size["dimensions_mm"][:2]) + size["dimensions_mm"][2:]
                 if all(abs(a - b) <= expectation["size_tolerance_mm"] for a, b in zip(observed, expected)):
                     matches.append(size["name"])
+            if not matches and "obb_dimensions_m" in product:
+                obb_mm = [d * 1000 for d in product["obb_dimensions_m"]]
+                obb_observed = sorted(obb_mm[:2]) + obb_mm[2:]
+                for size in sizes:
+                    expected = sorted(size["dimensions_mm"][:2]) + size["dimensions_mm"][2:]
+                    if all(abs(a - b) <= expectation["size_tolerance_mm"] for a, b in zip(obb_observed, expected)):
+                        matches.append(size["name"])
             product_sizes[product["id"]] = matches
             if len(matches) == 1:
                 counts[matches[0]] += 1
@@ -416,6 +429,37 @@ def _select_group(model: ifcopenshell.file, spec: object, label: str, max_produc
     if any(not isinstance(gid, str) or not gid for gid in ids) or len(set(ids)) != len(ids):
         raise InputError(f"{label} selected products must have distinct nonempty IFC GlobalIds")
     return ids, truncated
+
+
+def _plan_obb(vertices: Any, lo: list[float], hi: list[float]) -> tuple[list[float], float]:
+    """Compute intrinsic plan-oriented bounding box [length_m, width_m, height_m] and yaw angle in [0, 180) deg."""
+    z_span = max(0.0, hi[2] - lo[2])
+    pts = np.unique(np.round(np.asarray(vertices, dtype=float).reshape(-1, 3)[:, :2], 6), axis=0)
+    if len(pts) < 2:
+        return [round(hi[0] - lo[0], 6), round(hi[1] - lo[1], 6), round(z_span, 6)], 0.0
+    with np.errstate(divide="ignore", invalid="ignore"):
+        mrr = shapely.MultiPoint(pts).minimum_rotated_rectangle
+    if isinstance(mrr, shapely.Polygon):
+        coords = list(mrr.exterior.coords)
+        if len(coords) >= 4:
+            dx0, dy0 = coords[1][0] - coords[0][0], coords[1][1] - coords[0][1]
+            dx1, dy1 = coords[2][0] - coords[1][0], coords[2][1] - coords[1][1]
+            len0, len1 = math.hypot(dx0, dy0), math.hypot(dx1, dy1)
+            if len0 >= len1:
+                major, minor, mdx, mdy = len0, len1, dx0, dy0
+            else:
+                major, minor, mdx, mdy = len1, len0, dx1, dy1
+            yaw = (math.degrees(math.atan2(mdy, mdx)) % 180.0) if major > 1e-9 else 0.0
+            if yaw >= 179.995:
+                yaw = 0.0
+            return [round(major, 6), round(minor, 6), round(z_span, 6)], round(yaw, 2)
+    if isinstance(mrr, shapely.LineString):
+        coords = list(mrr.coords)
+        dx, dy = coords[-1][0] - coords[0][0], coords[-1][1] - coords[0][1]
+        major = math.hypot(dx, dy)
+        yaw = (math.degrees(math.atan2(dy, dx)) % 180.0) if major > 1e-9 else 0.0
+        return [round(major, 6), 0.0, round(z_span, 6)], round(yaw, 2)
+    return [round(hi[0] - lo[0], 6), round(hi[1] - lo[1], 6), round(z_span, 6)], 0.0
 
 
 def _sweep_aabb_pairs(
@@ -617,9 +661,11 @@ def check_ifc_geometry_candidates(data: object, source: bytes) -> dict[str, Any]
                 raise InputError(f"IFC geometry has invalid vertices: {identifier}")
             lo = [min(vertices[i::3]) for i in range(3)]
             hi = [max(vertices[i::3]) for i in range(3)]
+            obb_dims, yaw_deg = _plan_obb(vertices, lo, hi)
             products_by_id[identifier] = {
                 "id": identifier, "ifc_class": product.is_a(), "name": product.Name or "",
                 "bounds_min_m": lo, "bounds_max_m": hi,
+                "obb_dimensions_m": obb_dims, "plan_rotation_deg": yaw_deg,
             }
             if need_tree:
                 entities_by_id[identifier] = product
