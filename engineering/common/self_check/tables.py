@@ -1377,3 +1377,261 @@ def physics_status_contradictions(documents: list[Document]) -> list[str]:
                 + "; ".join(contradictions[:5])
             )
     return issues[:8]
+
+
+_DRAWING_INDEX_TITLE_RE = re.compile(
+    r"\b(?:drawing|sheet)\s+(?:index|list|register|schedule)\b|\bindex\s+of\s+(?:drawings|sheets)\b",
+    re.I,
+)
+_ROSTER_CHANGE_ACTION_RE = re.compile(
+    r"^\s*(?:add(?:ed)?|new|insert(?:ed)?|delet(?:e|ed)|remov(?:e|ed)|omit(?:ted)?)\s*$",
+    re.I,
+)
+_ACTIVE_ISSUE_RE = re.compile(
+    r"^\s*(?:yes|true|1|replace(?:d)?|revis(?:e|ed)|reissue(?:d)?|add(?:ed)?|new|updat(?:e|ed))\s*$",
+    re.I,
+)
+_INACTIVE_ISSUE_RE = re.compile(
+    r"^\s*(?:no|false|0|unchanged|none|keep|existing|n/?a|not\s+issued|-+)\s*$",
+    re.I,
+)
+_METHOD_KEY_RE = re.compile(
+    r"\b(?:analysis[_ ]?method|idealiz\w+|idealis\w+|model(?:ing)?[_ ]?(?:method|type|approach|basis|assumption)|"
+    r"design[_ ]?(?:method|basis)|turbulence[_ ]?model|flow[_ ]?regime|formulation)\b",
+    re.I,
+)
+_CLASSIFICATION_TERMS_RE = re.compile(
+    r"\b(?:semi[- ]?rigid|rigid|flexible|tributary|linear|nonlinear|non[- ]?linear|elastic|plastic|inelastic|"
+    r"orthotropic|isotropic|finite[- ]?element|fem|membrane|plate|shell|dynamic|static|modal|"
+    r"response[- ]?spectrum|time[- ]?history|steady[- ]?state|transient|les|rans|urans|laminar|turbulent|"
+    r"asd|lrfd|allowable[- ]?stress|strength[- ]?design)\b",
+    re.I,
+)
+_REV_MARKS_JSON_RE = re.compile(r'"revision_marks_usd"\s*:\s*([0-9]+(?:\.[0-9]+)?)')
+
+
+def drawing_index_and_ledger_issues(documents: list[Document]) -> list[str]:
+    """Check drawing-index transitive closure when sheets are added/removed, and revision-mark ledger counts."""
+    issues: list[str] = []
+    own = [grid for grid in grids(documents, 80) if [c.name for c in grid.columns] != LIST_HEADER]
+
+    # Track per-package replaced/added counts from sheet index tables and revision-log counts
+    index_pkg_counts: dict[str, tuple[int, int, str]] = {}  # pkg -> (n_replaced, n_added, grid_name)
+    rev_log_pkg_counts: dict[str, tuple[int, str]] = {}  # pkg -> (n_rows, grid_name)
+
+    for grid in own:
+        pkg_col = next((c for c in grid.columns if not c.numeric and bool(c.words & {"package", "pkg", "volume", "bid"})), None)
+        sheet_col = next(
+            (c for c in grid.columns if not c.numeric and not c.free and bool(c.words & {"sheet", "drawing"}) and not bool(c.words & {"name", "title"})),
+            None,
+        )
+        title_col = next(
+            (c for c in grid.columns if not c.numeric and bool(c.words & {"name", "title", "description"}) and c is not sheet_col),
+            None,
+        )
+        action_cols = [
+            c for c in grid.columns
+            if not c.numeric and c not in (pkg_col, sheet_col, title_col)
+            and bool(c.words & {"action", "issue", "status", "disposition", "included"})
+        ]
+
+        # Track revision_log rows per package
+        if "revision" in grid.name.lower() and "log" in grid.name.lower() and sheet_col is not None:
+            by_pkg_rev: dict[str, set[str]] = defaultdict(set)
+            for r in range(grid.rows):
+                if _is_summary_row(grid, r) or not sheet_col.keys[r]:
+                    continue
+                pk = str(pkg_col.cells[r]).strip().upper() if (pkg_col is not None and pkg_col.cells[r] not in (None, "")) else "ALL"
+                by_pkg_rev[pk].add(sheet_col.keys[r])
+            for pk, sset in by_pkg_rev.items():
+                rev_log_pkg_counts[pk] = (len(sset), grid.name)
+
+        if sheet_col is None or title_col is None or not action_cols:
+            continue
+
+        by_pkg_added: dict[str, list[str]] = defaultdict(list)
+        by_pkg_replaced: dict[str, int] = defaultdict(int)
+        by_pkg_index_rows: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
+
+        for r in range(grid.rows):
+            if _is_summary_row(grid, r) or not sheet_col.keys[r]:
+                continue
+            pk = str(pkg_col.cells[r]).strip().upper() if (pkg_col is not None and pkg_col.cells[r] not in (None, "")) else "ALL"
+            s_no = str(sheet_col.cells[r]).strip()
+            s_title = str(title_col.cells[r] or "").strip()
+            act_vals = [str(ac.cells[r] or "").strip() for ac in action_cols]
+
+            is_roster_change = any(_ROSTER_CHANGE_ACTION_RE.match(v) for v in act_vals)
+            is_active = is_roster_change or any(_ACTIVE_ISSUE_RE.match(v) for v in act_vals)
+            is_inactive = not is_active and all(_INACTIVE_ISSUE_RE.match(v) for v in act_vals if v)
+
+            if is_roster_change:
+                by_pkg_added[pk].append(s_no)
+            elif is_active:
+                by_pkg_replaced[pk] += 1
+
+            if _DRAWING_INDEX_TITLE_RE.search(s_title) and is_inactive:
+                shown_state = "/".join(v for v in act_vals if v) or "UNCHANGED"
+                by_pkg_index_rows[pk].append((s_no, s_title, shown_state))
+
+        for pk, added_list in sorted(by_pkg_added.items()):
+            index_pkg_counts[pk] = (by_pkg_replaced[pk], len(added_list), grid.name)
+            for idx_no, idx_title, idx_state in by_pkg_index_rows.get(pk, []):
+                pkg_label = f"package {pk} " if pk != "ALL" else ""
+                issues.append(
+                    f"{grid.name}: {pkg_label}adds/removes sheet(s) ({', '.join(added_list[:4])}), which changes the "
+                    f"contract drawing list, yet Drawing/Sheet Index row {idx_no!r} ({idx_title!r}) is marked "
+                    f"{idx_state!r} — verify whether {idx_no!r} itself must be re-issued (REPLACE / YES) and included "
+                    "in the issue plan, revision log, and sheet/mark fee counts"
+                )
+
+    # Reconcile revision_marks_usd in JSON/prose ledgers against (replaced + added) revision_log counts
+    if index_pkg_counts:
+        multi_pkg = [pk for pk in index_pkg_counts if pk != "ALL"]
+        for doc in documents:
+            if not doc.text or "revision_marks_usd" not in doc.text:
+                continue
+            matches = [float(m.group(1)) for m in _REV_MARKS_JSON_RE.finditer(doc.text)]
+            for amount in matches:
+                if amount <= 0:
+                    continue
+                for pk, (n_rep, n_add, idx_gname) in sorted(index_pkg_counts.items()):
+                    if n_rep <= 0 or n_add <= 0:
+                        continue
+                    n_tot = rev_log_pkg_counts.get(pk, (n_rep + n_add, idx_gname))[0]
+                    if n_tot <= n_rep:
+                        continue
+                    unit_if_rep = amount / n_rep
+                    unit_if_tot = amount / n_tot
+                    is_rep_int = unit_if_rep >= 20.0 and abs(unit_if_rep - round(unit_if_rep)) <= 1e-5
+                    is_tot_int = abs(unit_if_tot - round(unit_if_tot)) <= 1e-5
+                    if is_rep_int and (
+                        not is_tot_int
+                        or (int(round(unit_if_rep)) % 10 == 0 and int(round(unit_if_tot)) % 5 != 0)
+                    ):
+                        rate_int = int(round(unit_if_rep))
+                        # Avoid cross-package false match if multiple packages exist and pk isn't mentioned in doc
+                        if len(multi_pkg) >= 2 and pk not in doc.text.upper():
+                            continue
+                        pkg_note = f" ({pk})" if pk != "ALL" else ""
+                        issues.append(
+                            f"{doc.name}{pkg_note}: revision_marks_usd ({amount:,.2f}) equals {n_rep} * {rate_int} "
+                            f"(replaced sheets only), whereas {n_tot} sheets ({n_rep} replaced + {n_add} added) carry "
+                            f"revision marks ({n_tot} * {rate_int} = {n_tot * rate_int:,.2f}) — verify whether the "
+                            "revision-mark fee applies to all issued sheets in the amendment (replaced + added)"
+                        )
+    return issues[:6]
+
+
+def entity_set_parity_issues(documents: list[Document]) -> list[str]:
+    """Flag sibling deliverable tables that list nearly identical unique coded primary-key sets but differ by 1-3 items."""
+    own = [grid for grid in grids(documents, 80) if [c.name for c in grid.columns] != LIST_HEADER]
+    issues: list[str] = []
+    subset_name_hint = re.compile(
+        r"\b(?:tie[-_ ]?down|exception|violation|clash|conflict|fail|defect|outlier|gap|missing|added|new|overflow|non[-_ ]?concur)\b",
+        re.I,
+    )
+    register_col_hint = re.compile(r"\b(?:clause|section|citation|requirement|criterion)\b", re.I)
+
+    def primary_id_set(grid: Grid) -> tuple[Column | None, Column | None, dict[tuple[str, ...], str]]:
+        if grid.rows < 4 or subset_name_hint.search(grid.name):
+            return None, None, {}
+        if any(bool(c.words & CASE_WORDS) or register_col_hint.search(c.name) for c in grid.columns):
+            return None, None, {}
+        pkg_col = next(
+            (c for c in grid.columns[:3] if not c.numeric and not c.free and bool(c.words & {"package", "pkg"})),
+            None,
+        )
+        for col in grid.columns[:3]:
+            if col is pkg_col or col.numeric or col.free or not (col.words - GENERIC):
+                continue
+            entries: dict[tuple[str, ...], str] = {}
+            coded = 0
+            unique = True
+            for r in range(grid.rows):
+                if _is_summary_row(grid, r) or not col.keys[r]:
+                    continue
+                raw_id = str(col.cells[r]).strip()
+                pk = str(pkg_col.cells[r]).strip().upper() if (pkg_col is not None and pkg_col.cells[r] not in (None, "")) else ""
+                k_tuple = (pk, col.keys[r]) if pkg_col is not None else (col.keys[r],)
+                if k_tuple in entries:
+                    unique = False
+                    break
+                entries[k_tuple] = f"{pk}:{raw_id}" if pk else raw_id
+                if _MARK_ID_RE.match(raw_id):
+                    coded += 1
+            if unique and len(entries) >= 5 and coded >= 0.85 * len(entries):
+                return pkg_col, col, entries
+        return None, None, {}
+
+    extracted = [(g, *primary_id_set(g)) for g in own]
+    extracted = [(g, pcol, icol, ents) for g, pcol, icol, ents in extracted if icol is not None]
+
+    for (g1, p1, c1, e1), (g2, p2, c2, e2) in combinations(extracted, 2):
+        if g1.name == g2.name or _one_word_apart(g1.name, g2.name):
+            continue
+        if (p1 is None) != (p2 is None):
+            continue
+        if not (c1.words and c2.words and (c1.words == c2.words or bool((c1.words - GENERIC) & (c2.words - GENERIC)))):
+            continue
+        s1, s2 = set(e1), set(e2)
+        shared = s1 & s2
+        larger = max(len(s1), len(s2))
+        sym_diff = s1 ^ s2
+        if len(shared) >= 0.85 * larger and 1 <= len(sym_diff) <= min(3, max(1, int(0.15 * larger))):
+            only_1 = [e1[k] for k in sorted(s1 - s2)]
+            only_2 = [e2[k] for k in sorted(s2 - s1)]
+            parts = []
+            if only_1:
+                parts.append(f"only in {g1.name}: {', '.join(only_1)}")
+            if only_2:
+                parts.append(f"only in {g2.name}: {', '.join(only_2)}")
+            issues.append(
+                f"{g1.name} and {g2.name} list nearly identical {c1.name} sets ({len(s1)} vs {len(s2)} items, "
+                f"{len(shared)} shared) but differ by {len(sym_diff)} item(s) ({'; '.join(parts)}) — verify whether "
+                "both tables must cover the exact same item set"
+            )
+            if len(issues) >= 6:
+                break
+    return issues
+
+
+def basis_summary_value_issues(documents: list[Document]) -> list[str]:
+    """Flag key-value summary/basis rows where engineering classification keywords appear only in source/notes, not value."""
+    issues: list[str] = []
+    key_hdr_re = re.compile(r"^\s*(?:item|parameter|property|field|metric|criterion|attribute|setting|key)\s*$", re.I)
+    val_hdr_re = re.compile(r"^\s*(?:value|result|selection|selected|adopted|design|setting)\s*$", re.I)
+    src_hdr_re = re.compile(r"\b(?:source|reference|basis|note|notes|evidence|citation|comment|remark)\b", re.I)
+
+    for doc in documents:
+        for table in doc.tables:
+            hdr = [str(h or "").strip() for h in table.header]
+            if not 3 <= len(hdr) <= 5:
+                continue
+            if not (key_hdr_re.match(hdr[0]) and val_hdr_re.match(hdr[1]) and any(src_hdr_re.search(h) for h in hdr[2:])):
+                continue
+            for row in table.rows[:200]:
+                if len(row) < 3 or row[0] in (None, "") or row[1] in (None, ""):
+                    continue
+                k_txt = str(row[0]).strip()
+                v_txt = str(row[1]).strip()
+                s_txt = " ".join(str(c) for c in row[2:] if c not in (None, "")).strip()
+                if not k_txt or not v_txt or not s_txt:
+                    continue
+                if not _METHOD_KEY_RE.search(k_txt):
+                    continue
+                if _CLASSIFICATION_TERMS_RE.search(v_txt):
+                    continue
+                found_in_src = list(dict.fromkeys(m.group(0) for m in _CLASSIFICATION_TERMS_RE.finditer(s_txt)))
+                if found_in_src:
+                    shown_terms = ", ".join(repr(t) for t in found_in_src[:3])
+                    issues.append(
+                        f"{PurePosixPath(doc.name).name} ({table.place}): summary row {k_txt!r} has value {v_txt!r} "
+                        f"while standard engineering classification term(s) ({shown_terms}) appear only in the "
+                        f"'{hdr[2]}' column — automated basis-table parsers read only the '{hdr[1]}' column, so "
+                        f"include the engineering classification term directly inside '{hdr[1]}' (e.g. "
+                        f"'{found_in_src[0]} ({v_txt})')"
+                    )
+                    if len(issues) >= 6:
+                        return issues
+    return issues

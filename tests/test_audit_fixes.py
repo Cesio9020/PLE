@@ -3895,6 +3895,377 @@ class PreSubmissionFinalAuditTests(unittest.TestCase):
         r_issues = register_issues([], [], [("requirements_register.xlsx", wb_reg_b.getvalue(), None)])
         self.assertTrue(any("headers only and 0 data rows" in msg for msg in r_issues), r_issues)
 
+    def test_vm_sweep_general_safeguards_all_5_fixes(self):
+        from engineering.common.register_review import review_register
+        from engineering.common.self_check.documents import Document, Table, read_document
+        from engineering.common.self_check.registers import index_source_documents, register_issues
+        from engineering.common.self_check.tables import (
+            basis_summary_value_issues,
+            drawing_index_and_ledger_issues,
+            entity_set_parity_issues,
+        )
+        from engineering.structural.diaphragms.wind_loads import calculate_wind_nodal_loads
+
+        # 1) Aerodynamic co-oriented wall downwind-drag sign check in wind_loads.py
+        cp_csv = (
+            "patch_id,azimuth_deg,cp\n"
+            "W1-B1,90,-0.55\nE1-B1,90,0.80\nE201-B1,90,-0.54\n"
+            "W1-B1,270,0.80\nE1-B1,270,-0.55\nE201-B1,270,0.55\n"
+        ).encode()
+        wind_data = {
+            "evidence": "wind test",
+            "coefficient_path": "cp.csv",
+            "velocity": {
+                "wind_speed_mph": 115, "kzt": 1.0, "kd": 0.85, "ground_elevation_ft": 0,
+                "mean_roof_height_ft": 20, "pressure_constant": 0.00256, "kz_coefficient": 1.0,
+                "kz_reference_height_ft": 30, "kz_exponent": 0.2, "minimum_height_ft": 15,
+                "elevation_coefficient": 0, "evidence": "vel",
+            },
+            "deck_height_ft": 20,
+            "bands": [{"id": "B1", "bottom_ft": 0, "top_ft": 20}],
+            "walls": [
+                {"id": "W", "axis": "y", "fixed_ft": 0, "start_ft": 0, "end_ft": 10, "inward_sign": 1, "evidence": "w"},
+                {"id": "E", "axis": "y", "fixed_ft": 10, "start_ft": 0, "end_ft": 5, "inward_sign": -1, "evidence": "e"},
+                {"id": "E2", "axis": "y", "fixed_ft": 5, "start_ft": 5, "end_ft": 10, "inward_sign": -1, "evidence": "e2"},
+            ],
+            "panels": [
+                {"id": "W1", "wall_id": "W", "start_ft": 0, "end_ft": 10, "top_ft": 20, "evidence": "pw"},
+                {"id": "E1", "wall_id": "E", "start_ft": 0, "end_ft": 5, "top_ft": 20, "evidence": "pe"},
+                {"id": "E201", "wall_id": "E2", "start_ft": 5, "end_ft": 10, "top_ft": 20, "evidence": "pe2"},
+            ],
+            "cases": [
+                {"name": "C90", "azimuth_deg": 90, "wind_factor": 0.6, "case_factor": 1.0, "evidence": "c90"},
+                {"name": "C270", "azimuth_deg": 270, "wind_factor": 0.6, "case_factor": 1.0, "evidence": "c270"},
+            ],
+            "mesh": {"mesh_size_ft": 5, "cells": [[0, 0], [1, 0], [0, 1]]},
+        }
+        res_flipped = calculate_wind_nodal_loads(wind_data, cp_csv)
+        self.assertIn("sign_warnings", res_flipped)
+        self.assertIn("'E2'", res_flipped["sign_warnings"][0])
+        wind_data["walls"][2]["inward_sign"] = 1
+        res_aligned = calculate_wind_nodal_loads(wind_data, cp_csv)
+        self.assertNotIn("sign_warnings", res_aligned)
+
+        # 2) Register IFC, XLSX, XML, scientific-notation & signed-constant validation
+        ifc_bytes = (
+            b"ISO-10303-21;\nDATA;\n"
+            b"#10=IFCSLAB('guid',$,'ROOF-A2',$,$,$,$,$,.ROOF.);\n"
+            b"#20=IFCPROPERTYSET('guid2',$,'Pset_RoofCommon',$,(#21));\n"
+            b"#21=IFCPROPERTYSINGLEVALUE('Elevation',$,IFCLENGTHMEASURE(28.0),$);\n"
+            b"ENDSEC;\n"
+        )
+        wb_sched = Workbook()
+        ws_s = wb_sched.active
+        ws_s.title = "Schedule"
+        ws_s.append(["Mark", "Section", "Note"])
+        ws_s.append(["J1", "26K9", "Note 2: min bearing 4 in"])
+        sched_buf = io.BytesIO()
+        wb_sched.save(sched_buf)
+        sched_bytes = sched_buf.getvalue()
+
+        xml_bytes = (
+            b'<?xml version="1.0"?><DIV8 N="1926.704"><HEAD>\xc2\xa7 1926.704 Precast concrete.</HEAD>'
+            b"<P>(a) Bracing requirements for panels exceeding 12 ft height.</P></DIV8>"
+        )
+        crit_bytes = (
+            b"Structural Design Criteria\n4.4 Ground Elevation Factor\n"
+            b"Compute Ke = exp(-0.0000362 * zg) for site elevation zg = 3940 ft.\n"
+        )
+        reg_csv = (
+            "id,document,clause,value\n"
+            "R1,Model.ifc,ROOF-A2,28.0\n"
+            "R2,Model.ifc,Pset_RoofCommon,28.0\n"
+            "R3,Joist_Schedule.xlsx,26K9,4\n"
+            "R4,Joist_Schedule.xlsx,Sheet Schedule Note 2,4\n"
+            "R5,OSHA_1926_704.xml,1926.704(a),12\n"
+            "R6,Criteria.txt,4.4,-3.62e-05\n"
+            "R7,Criteria.txt,4.4,3.62e-05\n"
+        ).encode()
+        rr = review_register(
+            {
+                "register": {"path": "reg.csv", "document_column": "document", "clause_column": "clause", "value_column": "value"},
+                "documents": [
+                    {"path": "Model.ifc"},
+                    {"path": "Joist_Schedule.xlsx"},
+                    {"path": "OSHA_1926_704.xml"},
+                    {"path": "Criteria.txt"},
+                ],
+            },
+            {
+                "reg.csv": reg_csv,
+                "Model.ifc": ifc_bytes,
+                "Joist_Schedule.xlsx": sched_bytes,
+                "OSHA_1926_704.xml": xml_bytes,
+                "Criteria.txt": crit_bytes,
+            },
+        )
+        rows_by_num = {r["row"]: r for r in rr["rows"]}
+        self.assertTrue(rows_by_num[2].get("ifc_instance_tag_as_clause"))
+        self.assertFalse(rows_by_num[3].get("ifc_instance_tag_as_clause"))
+        self.assertTrue(rows_by_num[4].get("spreadsheet_mark_as_clause"))
+        self.assertFalse(rows_by_num[5].get("spreadsheet_mark_as_clause"))
+        self.assertEqual(rows_by_num[6].get("xml_clause_not_verbatim_in_text"), ["1926.704(a)"])
+        self.assertTrue(rows_by_num[7].get("negative_sign_on_formula_constant"))
+        self.assertNotIn("numbers_not_near_clause", rows_by_num[8])
+        self.assertFalse(rows_by_num[8].get("negative_sign_on_formula_constant"))
+
+        src_docs = index_source_documents([
+            read_document("Joist_Schedule.xlsx", sched_bytes),
+            read_document("OSHA_1926_704.xml", xml_bytes),
+            read_document("Criteria.txt", crit_bytes),
+        ])
+        sc_reg_issues = "\n".join(register_issues([read_document("requirements_register.csv", reg_csv)], src_docs))
+        self.assertIn("IFC citation(s) put element instance tag(s)", sc_reg_issues)
+        self.assertIn("spreadsheet citation(s) put catalog/part mark(s)", sc_reg_issues)
+        self.assertIn("XML citation(s) use combined parenthetical section string(s)", sc_reg_issues)
+        self.assertIn("leading minus sign on small constant/exponent", sc_reg_issues)
+        self.assertNotIn("not in Criteria.txt", sc_reg_issues)
+
+        # 3) Drawing-index transitive closure & revision_marks_usd count check
+        idx_rows = [
+            ["BP-2", "1", "G-001", "COVER SHEET", "UNCHANGED", "NO"],
+            ["BP-2", "2", "GI-001", "DRAWING INDEX", "UNCHANGED", "NO"],
+            *[["BP-2", str(i + 2), f"S-10{i}", f"FRAMING PLAN {i}", "REPLACE", "YES"] for i in range(1, 14)],
+            ["BP-2", "16", "S-201A", "ADDED BRACED BAY", "ADD", "YES"],
+            ["BP-2", "17", "M-502A", "ADDED CHILLER PAD", "ADD", "YES"],
+        ]
+        sheet_idx_doc = Document(
+            "sheet_index.csv",
+            "",
+            [Table("csv", ["PACKAGE", "INDEX_ORDER", "SHEET_NUMBER", "SHEET_NAME", "ISSUE_ACTION", "IN_THIS_ISSUE"], idx_rows)],
+        )
+        basis_ledger_bad = Document(
+            "design_basis.md",
+            'BP-2 Summary:\n```json\n{"revision_marks_usd": 3120.0}\n```\n',
+            [],
+        )
+        idx_issues = "\n".join(drawing_index_and_ledger_issues([sheet_idx_doc, basis_ledger_bad]))
+        self.assertIn("GI-001", idx_issues)
+        self.assertIn("revision_marks_usd (3,120.00) equals 13 * 240", idx_issues)
+
+        idx_rows_fixed = [list(r) for r in idx_rows]
+        idx_rows_fixed[1] = ["BP-2", "2", "GI-001", "DRAWING INDEX", "REPLACE", "YES"]
+        sheet_idx_fixed = Document(
+            "sheet_index.csv",
+            "",
+            [Table("csv", ["PACKAGE", "INDEX_ORDER", "SHEET_NUMBER", "SHEET_NAME", "ISSUE_ACTION", "IN_THIS_ISSUE"], idx_rows_fixed)],
+        )
+        basis_ledger_fixed = Document(
+            "design_basis.md",
+            'BP-2 Summary:\n```json\n{"revision_marks_usd": 3840.0}\n```\n',
+            [],
+        )
+        self.assertEqual(drawing_index_and_ledger_issues([sheet_idx_fixed, basis_ledger_fixed]), [])
+
+        # 4) Single-key sibling table entity-set parity check
+        plan_rows = [["BP-2", f"S-10{i}", "B1"] for i in range(1, 14)] + [
+            ["BP-2", "S-201A", "B2"], ["BP-2", "M-502A", "B2"], ["BP-2", "GI-001", "B1"]
+        ]
+        rev_rows = [["BP-2", f"S-10{i}", "3"] for i in range(1, 14)] + [
+            ["BP-2", "S-201A", "3"], ["BP-2", "M-502A", "3"]
+        ]
+        plan_doc = Document("issue_plan.csv", "", [Table("csv", ["PACKAGE", "SHEET_NUMBER", "BUNDLE"], plan_rows)])
+        rev_doc = Document("revision_log.csv", "", [Table("csv", ["PACKAGE", "SHEET_NUMBER", "REV"], rev_rows)])
+        parity_issues = "\n".join(entity_set_parity_issues([plan_doc, rev_doc]))
+        self.assertIn("GI-001", parity_issues)
+        rev_doc_fixed = Document(
+            "revision_log.csv", "", [Table("csv", ["PACKAGE", "SHEET_NUMBER", "REV"], rev_rows + [["BP-2", "GI-001", "3"]])]
+        )
+        self.assertEqual(entity_set_parity_issues([plan_doc, rev_doc_fixed]), [])
+
+        # 5) Self-contained key-value summary/basis value check
+        basis_bad = Document(
+            "design_basis.md",
+            "",
+            [Table(
+                "table 1",
+                ["item", "value", "source"],
+                [
+                    ["Kzt", "1.19", "TS-2026-02 Sec. 4"],
+                    ["analysis_method", "DIAPH-MT 1.0", "EOR-NDDC-A2-S01 Sec. 9 (2D semi-rigid 4-node membrane)"],
+                ],
+            )],
+        )
+        b_issues = "\n".join(basis_summary_value_issues([basis_bad]))
+        self.assertIn("analysis_method", b_issues)
+        self.assertIn("semi-rigid", b_issues)
+        basis_good = Document(
+            "design_basis.md",
+            "",
+            [Table(
+                "table 1",
+                ["item", "value", "source"],
+                [
+                    ["Kzt", "1.19", "TS-2026-02 Sec. 4"],
+                    ["analysis_method", "Semi-rigid 2D membrane FEM (DIAPH-MT 1.0)", "EOR-NDDC-A2-S01 Sec. 9"],
+                ],
+            )],
+        )
+        self.assertEqual(basis_summary_value_issues([basis_good]), [])
+
+    def test_register_recall_vertical_stack_gap_and_dxf_notes(self):
+        from engineering.common.register_review import review_register
+        from engineering.common.self_check.documents import read_document
+        from engineering.common.self_check.registers import _clause_present, _is_governing_doc, index_source_documents
+        from engineering.common.visual_geometry.ifc_builder import build_ifc_model
+        from engineering.common.visual_geometry.ifc_connectivity import check_ifc_connectivity
+
+        # 1) Register recall (uncited docs, uncited numbered clauses/notes, unregistered 2nd number in cited clause)
+        obd_txt = (
+            "Owner Basis of Design\n"
+            "4.7 Cost Cap and Unit Pricing\n"
+            "Total installed lateral package cost shall not exceed $310,000. "
+            "Fabricated chord steel shall be priced at $2.85 per pound.\n"
+        ).encode()
+        wind_txt = (
+            "Boundary Layer Wind Study\n"
+            "6.1 Basic Wind Speed\n"
+            "Design wind speed shall be 115 mph.\n"
+            "6.3 Parapet Wind Loads\n"
+            "Combined net parapet pressure coefficient GCpn shall be 1.5 on windward parapets.\n"
+        ).encode()
+        a301_dxf = self._dxf_bytes(
+            ["A-ANNO-NOTE"],
+            [(
+                "A-ANNO-NOTE",
+                "GENERAL NOTES:\n"
+                "1. ALL EXTERIOR DIMENSIONS ARE TO FACE OF PRECAST CONCRETE PANEL.\n"
+                "2. TOP OF PRECAST PANEL ELEVATION SHALL BE +31.0 FT ABOVE FINISHED FLOOR U.N.O.\n"
+                "3. VERIFY ALL FIELD OPENINGS PRIOR TO PANEL FABRICATION AND ERECTION.\n",
+            )],
+        )
+        geom_only_dxf = self._dxf_bytes(["S-GRID"], [("S-GRID", "GRID A") for _ in range(40)])
+
+        reg_partial = (
+            "id,document,clause,value\n"
+            "R1,OBD.txt,4.7,310000\n"
+            "R2,WindStudy.txt,6.1,115\n"
+        ).encode()
+        rep = review_register(
+            {
+                "register": {"path": "reg.csv", "document_column": "document", "clause_column": "clause", "value_column": "value"},
+                "documents": [
+                    {"path": "OBD.txt", "use": "governing"},
+                    {"path": "WindStudy.txt", "use": "governing"},
+                    {"path": "A-301.dxf", "use": "governing"},
+                ],
+            },
+            {"reg.csv": reg_partial, "OBD.txt": obd_txt, "WindStudy.txt": wind_txt, "A-301.dxf": a301_dxf},
+        )
+        gaps = rep["coverage_gaps"]
+        self.assertEqual(gaps["uncited_governing_documents"], ["A-301.dxf"])
+        uncited_clauses = {(c["document"], c["clause"]) for c in gaps["uncited_clauses_in_governing_docs"]}
+        self.assertIn(("WindStudy.txt", "6.3"), uncited_clauses)
+        self.assertIn(("A-301.dxf", "Note 2"), uncited_clauses)
+        partial = {c["clause"]: c["unregistered_numbers"] for c in gaps["unregistered_numbers_in_cited_clauses"]}
+        self.assertEqual(partial.get("4.7"), ["2.85"])
+
+        # Add the missing rows (including Note 2 against numbered DXF GENERAL NOTES block) -> 0 gaps & Note 2 found!
+        reg_complete = (
+            "id,document,clause,value\n"
+            "R1,OBD.txt,4.7,310000\n"
+            "R2,OBD.txt,4.7,2.85\n"
+            "R3,WindStudy.txt,6.1,115\n"
+            "R4,WindStudy.txt,6.3,1.5\n"
+            "R5,A-301.dxf,Note 1,\n"
+            "R6,A-301.dxf,Note 2,31.0\n"
+            "R7,A-301.dxf,Note 3,\n"
+        ).encode()
+        rep_full = review_register(
+            {
+                "register": {"path": "reg.csv", "document_column": "document", "clause_column": "clause", "value_column": "value"},
+                "documents": [
+                    {"path": "OBD.txt", "use": "governing"},
+                    {"path": "WindStudy.txt", "use": "governing"},
+                    {"path": "A-301.dxf", "use": "governing"},
+                ],
+            },
+            {"reg.csv": reg_complete, "OBD.txt": obd_txt, "WindStudy.txt": wind_txt, "A-301.dxf": a301_dxf},
+        )
+        self.assertEqual(rep_full["needs_review"], 0, rep_full["rows"])
+        self.assertEqual(rep_full["coverage_gaps"]["uncited_governing_documents"], [])
+        self.assertEqual(rep_full["coverage_gaps"]["unregistered_numbers_in_cited_clauses"], [])
+
+        # 3) DXF drawing notes indexed for clause lookup without inflating governing_docs ratio on multi-sheet CAD sets
+        from engineering.common.self_check.registers import _NEG_SMALL_CONST_RE
+
+        indexed_dxf = index_source_documents([
+            read_document("A-301.dxf", a301_dxf),
+            read_document("GridOnly.dxf", geom_only_dxf),
+            read_document("eor_markup_log_BP-2.xml", ("<markup_log>" + ("<item id='1'>comment text</item>" * 20) + "</markup_log>").encode()),
+        ])
+        self.assertTrue(_clause_present(indexed_dxf[0], "note", "2"))
+        self.assertFalse(_is_governing_doc(indexed_dxf[0]))
+        self.assertFalse(_is_governing_doc(indexed_dxf[1]))
+        self.assertFalse(_is_governing_doc(indexed_dxf[2]))
+        self.assertIsNone(_NEG_SMALL_CONST_RE.match("-0.05"))
+        self.assertIsNone(_NEG_SMALL_CONST_RE.match("-0.003"))
+        self.assertIsNotNone(_NEG_SMALL_CONST_RE.match("-0.0000362"))
+        self.assertIsNotNone(_NEG_SMALL_CONST_RE.match("-3.62e-05"))
+
+        # 2) 3D vertical stack-headroom check in check_ifc_connectivity
+        built_tight = build_ifc_model({
+            "length_unit": "METRE",
+            "input_unit": "m",
+            "project_name": "StackTest",
+            "elements": [
+                # CHW pipe box: x=0..6, y=1.9..2.1, z=-0.59..-0.39 (top at -0.39 m)
+                {
+                    "ifc_class": "IfcPipeSegment",
+                    "name": "CHW-SEG-03",
+                    "shape": "box",
+                    "size_xyz": [6.0, 0.2, 0.2],
+                    "center_xyz": [3.0, 2.0, -0.49],
+                },
+                # Busway crossing overhead: x=2.85..3.15, y=0..4, z=-0.35..-0.15 (bottom at -0.35 m -> 40 mm gap!)
+                {
+                    "ifc_class": "IfcCableCarrierSegment",
+                    "name": "BW-SEG-04",
+                    "shape": "box",
+                    "size_xyz": [0.3, 4.0, 0.2],
+                    "center_xyz": [3.0, 2.0, -0.25],
+                },
+            ],
+        })
+        conn_tight = check_ifc_connectivity("tight.ifc", built_tight["ifc_bytes"], min_vertical_stack_gap_mm=300.0)
+        self.assertAlmostEqual(conn_tight["min_achieved_vertical_stack_gap_mm"], 40.0, places=1)
+        self.assertEqual(conn_tight["vertical_stack_violation_count"], 1)
+        self.assertEqual(conn_tight["vertical_stack_violations"][0]["lower_name"], "CHW-SEG-03")
+        self.assertEqual(conn_tight["vertical_stack_violations"][0]["upper_name"], "BW-SEG-04")
+
+        built_clear = build_ifc_model({
+            "length_unit": "METRE",
+            "input_unit": "m",
+            "project_name": "StackClear",
+            "elements": [
+                {
+                    "ifc_class": "IfcPipeSegment",
+                    "name": "CHW-SEG-03",
+                    "shape": "box",
+                    "size_xyz": [6.0, 0.2, 0.2],
+                    "center_xyz": [3.0, 2.0, -0.79],
+                },
+                {
+                    "ifc_class": "IfcCableCarrierSegment",
+                    "name": "BW-SEG-04",
+                    "shape": "box",
+                    "size_xyz": [0.3, 4.0, 0.2],
+                    "center_xyz": [3.0, 2.0, -0.25],
+                },
+                # Co-elevation perpendicular branch at same Z=-0.25 m overlapping corner: must NOT be flagged as stacked!
+                {
+                    "ifc_class": "IfcCableCarrierSegment",
+                    "name": "BW-BRANCH-SAME-Z",
+                    "shape": "box",
+                    "size_xyz": [2.0, 0.3, 0.2],
+                    "center_xyz": [4.05, 0.15, -0.25],
+                },
+            ],
+        })
+        conn_clear = check_ifc_connectivity("clear.ifc", built_clear["ifc_bytes"], min_vertical_stack_gap_mm=300.0)
+        self.assertAlmostEqual(conn_clear["min_achieved_vertical_stack_gap_mm"], 340.0, places=1)
+        self.assertEqual(conn_clear["vertical_stack_violation_count"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

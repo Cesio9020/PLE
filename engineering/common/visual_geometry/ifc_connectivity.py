@@ -12,6 +12,7 @@ import ifcopenshell.geom
 import ifcopenshell.util.element
 import ifcopenshell.util.unit
 import numpy as np
+from shapely.geometry import MultiPoint
 
 from engineering.common.validation import InputError, mapping, number, sequence, text
 
@@ -216,15 +217,20 @@ def check_ifc_connectivity(
     min_slope_pct: float | None = None,
     max_slope_pct: float | None = None,
     forbidden_z_band_m: list[float] | None = None,
+    min_vertical_stack_gap_mm: float | None = None,
     target_classes: list[str] | None = None,
     target_points_m: list[dict[str, Any]] | None = None,
     max_reach_mm: float = 2500.0,
     max_elements: int = 2000,
 ) -> dict[str, Any]:
-    """Audit 3D IFC element connectivity, disconnected islands, open ends, slopes, elevations, target reach and property sets."""
+    """Audit 3D IFC element connectivity, disconnected islands, open ends, slopes, elevations, vertical stacking headroom, target reach and property sets."""
     ifc_path = text(ifc_path, "ifc_path")
     gap_mm = number(gap_tolerance_mm, "gap_tolerance_mm", allow_zero=True)
     reach_mm = number(max_reach_mm, "max_reach_mm", allow_zero=False)
+    req_stack_mm = (
+        number(min_vertical_stack_gap_mm, "min_vertical_stack_gap_mm", allow_zero=True)
+        if min_vertical_stack_gap_mm is not None else None
+    )
     if not isinstance(use_solid_distance, bool):
         raise InputError("use_solid_distance must be a boolean")
     if isinstance(max_elements, bool) or not isinstance(max_elements, int) or not 1 <= max_elements <= HARD_MAX_ELEMENTS:
@@ -342,6 +348,7 @@ def check_ifc_connectivity(
 
             lo = hi = center = None
             axis_metrics = None
+            xy_hull = None
             if el.Representation is not None:
                 try:
                     shape = ifcopenshell.geom.create_shape(settings, el)
@@ -351,6 +358,11 @@ def check_ifc_connectivity(
                         hi = verts.max(axis=0)
                         center = 0.5 * (lo + hi)
                         axis_metrics = _principal_axis_metrics(verts)
+                        try:
+                            hull_pts = verts[::max(1, len(verts) // 128), :2]
+                            xy_hull = MultiPoint(hull_pts).convex_hull
+                        except Exception:  # pylint: disable=broad-exception-caught
+                            xy_hull = None
                         if tgt_classes or tgt_points:
                             faces = np.asarray(shape.geometry.faces, dtype=int).reshape(-1, 3)
                             if len(faces) > 2048:
@@ -374,6 +386,7 @@ def check_ifc_connectivity(
                 "hi": hi,
                 "center_m": [round(float(v), 4) for v in center] if center is not None else None,
                 "metrics": axis_metrics,
+                "xy_hull": xy_hull,
             }
 
     # Build graph edges: explicit IFC port/element connections + geometric proximity.
@@ -588,6 +601,63 @@ def check_ifc_connectivity(
         for cls_name, vals in sorted(class_z_bounds.items())
     }
 
+    # Vertical stacking access headroom between plan-overlapping non-adjacent horizontal segments
+    horiz_Linear = [
+        info[gid] for gid in sorted(info)
+        if info[gid]["lo"] is not None
+        and info[gid]["metrics"] is not None
+        and (info[gid]["ifc_class"].endswith("Segment") or info[gid]["metrics"]["aspect_ratio"] >= 2.5)
+        and info[gid]["metrics"]["slope_deg"] < 75.0
+    ]
+    horiz_Linear.sort(key=lambda it: float(it["lo"][0]))
+    stacked_pairs: list[dict[str, Any]] = []
+    for idx_a, seg_a in enumerate(horiz_Linear):
+        alo, ahi = seg_a["lo"], seg_a["hi"]
+        ga = seg_a["id"]
+        for idx_b in range(idx_a + 1, len(horiz_Linear)):
+            seg_b = horiz_Linear[idx_b]
+            blo, bhi = seg_b["lo"], seg_b["hi"]
+            if float(blo[0]) >= float(ahi[0]) - 0.01:
+                break
+            gb = seg_b["id"]
+            if gb in adj.get(ga, ()) or (adj.get(ga, set()) & adj.get(gb, set())):
+                continue
+            dx_ov = min(float(ahi[0]), float(bhi[0])) - max(float(alo[0]), float(blo[0]))
+            dy_ov = min(float(ahi[1]), float(bhi[1])) - max(float(alo[1]), float(blo[1]))
+            if dx_ov <= 0.01 or dy_ov <= 0.01:
+                continue
+            mid_za = 0.5 * (float(alo[2]) + float(ahi[2]))
+            mid_zb = 0.5 * (float(blo[2]) + float(bhi[2]))
+            lower, upper = (seg_a, seg_b) if mid_za <= mid_zb else (seg_b, seg_a)
+            v_gap_mm = round((float(upper["lo"][2]) - float(lower["hi"][2])) * 1000.0, 1)
+            # Only vertically stacked non-intersecting runs (upper above lower); solid overlaps belong to clash checks.
+            if v_gap_mm < -0.5:
+                continue
+            ha, hb = seg_a.get("xy_hull"), seg_b.get("xy_hull")
+            if ha is not None and hb is not None:
+                try:
+                    if not ha.intersects(hb) or ha.intersection(hb).area <= 1e-4:
+                        continue
+                except Exception:  # pylint: disable=broad-exception-caught
+                    pass
+            stacked_pairs.append({
+                "lower_id": lower["id"],
+                "lower_name": lower["name"],
+                "lower_class": lower["ifc_class"],
+                "lower_z_max_m": round(float(lower["hi"][2]), 4),
+                "upper_id": upper["id"],
+                "upper_name": upper["name"],
+                "upper_class": upper["ifc_class"],
+                "upper_z_min_m": round(float(upper["lo"][2]), 4),
+                "vertical_gap_mm": v_gap_mm,
+            })
+    stacked_pairs.sort(key=lambda r: (r["vertical_gap_mm"], r["lower_id"], r["upper_id"]))
+    min_achieved_stack_mm = stacked_pairs[0]["vertical_gap_mm"] if stacked_pairs else None
+    stack_violations = (
+        [p for p in stacked_pairs if p["vertical_gap_mm"] < req_stack_mm - 0.05]
+        if req_stack_mm is not None else None
+    )
+
     # Optional 3D consumer / service-entry reach audit
     reach_audit: dict[str, Any] | None = None
     if tgt_classes or tgt_points:
@@ -705,6 +775,12 @@ def check_ifc_connectivity(
         "z_band_violation_count": len(z_band_violations) if z_band is not None else None,
         "z_band_violations_by_class": dict(z_band_by_class) if z_band is not None else None,
         "z_band_violations": z_band_violations[:MAX_REPORTED] if z_band is not None else None,
+        "stacked_pair_count": len(stacked_pairs),
+        "min_achieved_vertical_stack_gap_mm": min_achieved_stack_mm,
+        "tightest_stacked_pairs": [p for p in stacked_pairs if p["vertical_gap_mm"] <= 1000.0][:15],
+        "min_vertical_stack_gap_mm": req_stack_mm,
+        "vertical_stack_violation_count": len(stack_violations) if stack_violations is not None else None,
+        "vertical_stack_violations": stack_violations[:MAX_REPORTED] if stack_violations is not None else None,
         "reach_audit": reach_audit,
         "port_or_rel_connection_count": len(explicit_edges),
         "geometric_connection_count": len(geom_edges),

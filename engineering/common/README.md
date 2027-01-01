@@ -829,9 +829,13 @@ Optional `spatial_checks` run exact 2D Shapely comparisons between `layer_a` and
 within `gap_tolerance_mm`. It reports connected components (exposing disconnected
 islands), degree-0 isolated elements, degree-1 open ends, per-class world-Z
 elevation bounds (`elevation_by_class` and optional clear-height intrusion
-screening via `forbidden_z_band_m: [z_low_m, z_high_m]`), principal-axis segment
+screening via `forbidden_z_band_m: [z_low_m, z_high_m]`), clear vertical
+stacking access headroom between plan-overlapping horizontal runs
+(`min_achieved_vertical_stack_gap_mm`, `tightest_stacked_pairs`, and optional
+`min_vertical_stack_gap_mm` violation checks), principal-axis segment
 lengths and slopes (`%` / `deg`, with optional `min_slope_pct` / `max_slope_pct`
-outlier checks), and `Pset_*`/`Qto_*` coverage (including `required_psets` such
+outlier checks), 3D consumer/entry reach (`target_classes`, `target_points_m`,
+`max_reach_mm`), and `Pset_*`/`Qto_*` coverage (including `required_psets` such
 as `"Pset_PipeSegmentCommon.NominalDiameter"`).
 
 ## Coordinate-based PDF table, annotation and form extraction

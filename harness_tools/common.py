@@ -279,6 +279,10 @@ TOOLS = [
             "type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2,
             "description": "Optional [z_low_m, z_high_m] clear-height / keep-out elevation band in meters to check for intrusions.",
         },
+        min_vertical_stack_gap_mm={
+            "type": "number", "minimum": 0,
+            "description": "Optional minimum clear vertical access headroom in mm between vertically stacked horizontal runs that overlap in plan (e.g. 300 for tray/busway/pipe stack access).",
+        },
         target_classes={
             "type": "array", "items": {"type": "string"},
             "description": "Optional consumer/equipment IFC classes (e.g. ['IfcFlowTerminal', 'IfcUnitaryEquipment']) to verify 3D reach from the network.",
@@ -381,12 +385,20 @@ async def review_register_citations(self: Any, data: Any, args: dict[str, Any], 
     contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
     size = await self.session.write_file(args["output_path"], contents)
     flagged = [row for row in report["rows"] if needs_review(row)]
+    gaps = report.get("coverage_gaps") or {}
+    gap_note = ""
+    if any(gaps.get(k) for k in ("uncited_governing_documents", "uncited_clauses_in_governing_docs", "unregistered_numbers_in_cited_clauses")):
+      gap_note = (
+          f" Coverage candidates: {len(gaps.get('uncited_governing_documents', []))} uncited governing doc(s), "
+          f"{len(gaps.get('uncited_clauses_in_governing_docs', []))} uncited clause(s)/note(s), "
+          f"{len(gaps.get('unregistered_numbers_in_cited_clauses', []))} multi-value clause(s) with unregistered numbers."
+      )
     return clip(
         f"Wrote {size} bytes to {args['output_path']}\n"
-        f"Checker status: partial; {report['needs_review']} of {report['row_count']} register rows need review; "
-        "found clauses are not verified as governing or correct.\n"
+        f"Checker status: partial; {report['needs_review']} of {report['row_count']} register rows need review;"
+        f"{gap_note} found clauses are not verified as governing or correct.\n"
         + json.dumps({"status_counts": report["status_counts"], "documents": report["documents"],
-                      "rows_needing_review": flagged}, indent=2)
+                      "coverage_gaps": gaps, "rows_needing_review": flagged}, indent=2)
     )
 
 
@@ -900,6 +912,7 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
           min_slope_pct=args.get("min_slope_pct"),
           max_slope_pct=args.get("max_slope_pct"),
           forbidden_z_band_m=args.get("forbidden_z_band_m"),
+          min_vertical_stack_gap_mm=args.get("min_vertical_stack_gap_mm"),
           target_classes=args.get("target_classes"),
           target_points_m=args.get("target_points_m"),
           max_reach_mm=args.get("max_reach_mm", 2500.0),
@@ -918,6 +931,15 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
           f" Z-band intrusions: {report['z_band_violation_count']}."
           if report["z_band_violation_count"] is not None else ""
       )
+      if report.get("vertical_stack_violation_count") is not None:
+        stack_note = (
+            f" Vertical stack violations (<{report['min_vertical_stack_gap_mm']:g} mm): "
+            f"{report['vertical_stack_violation_count']} (min gap: {report['min_achieved_vertical_stack_gap_mm']} mm)."
+        )
+      elif report.get("min_achieved_vertical_stack_gap_mm") is not None:
+        stack_note = f" Min vertical gap between stacked runs: {report['min_achieved_vertical_stack_gap_mm']} mm."
+      else:
+        stack_note = ""
       reach = report.get("reach_audit")
       reach_note = (
           f" Unreached targets: {reach['unreached_count']}/{reach['target_count']}."
@@ -928,7 +950,7 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
           f"{report['element_count']} element(s), {report['component_count']} connected component(s), "
           f"{report['isolated_count']} isolated, {report['open_end_count']} open end(s), "
           f"{report['port_or_rel_connection_count']} explicit / {report['geometric_connection_count']} geometric edge(s)."
-          f"{slope_note}{z_note}{reach_note}\n{contents}"
+          f"{slope_note}{z_note}{stack_note}{reach_note}\n{contents}"
       )
     if name == "extract_pdf_tables":
       from engineering.common.visual_geometry.pdf_tables import extract_pdf_tables

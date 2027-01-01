@@ -358,7 +358,8 @@ def _extract_dxf_segments(payload: bytes) -> tuple[list[tuple[str, str]], dict[s
                         raw_m = entity.plain_text()
                     except Exception:
                         raw_m = getattr(entity, "text", "") or ""
-                    txt = _decode_dxf_codes(" ".join(raw_m.split()))
+                    mtext_lines = [" ".join(ln.split()) for ln in str(raw_m).replace("\\P", "\n").splitlines() if ln.strip()]
+                    txt = _decode_dxf_codes("\n".join(mtext_lines))
                     if txt:
                         segments.append((f"{layout_name}/{lyr} MTEXT", txt))
                 elif dt in ("MLEADER", "MULTILEADER"):

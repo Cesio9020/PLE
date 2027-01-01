@@ -30,7 +30,7 @@ VALUE_WINDOW = 4000
 TEXT_SUFFIXES = {
     ".txt", ".md", ".csv", ".json", ".xml", ".sec", ".html", ".htm",
     ".yaml", ".yml", ".log", ".idf", ".fds", ".inp", ".dat", ".cfg",
-    ".ini", ".conf", ".out", ".dict", ".foam",
+    ".ini", ".conf", ".out", ".dict", ".foam", ".ifc",
 }
 WORD = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 XLSX_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
@@ -47,7 +47,149 @@ SPECIFIC = re.compile(r"\d[.\-]\d|[A-Z][.\-]?\d", re.I)
 # "6.g" cites paragraph g of clause 6, which documents usually print as "g." alone.
 LETTERED = re.compile(r"(?<=\d)\.[A-Z](?![\w.\-])", re.I)
 RANGE = re.compile(r"(\d+(?:\.\d+)+)\s*-\s*(\d+(?:\.\d+)+)")
-NUMBER = re.compile(r"(?<![\w.])\d[\d,]*(?:\.\d+)?(?![\w]*\.\d)")
+NUMBER = re.compile(
+    r"(?<![\w.])\d[\d,]*(?:\.\d+)?(?:[eE][+-]\d{1,2}|(?<=\.\d)[eE]\d{1,2})?(?![A-Za-z0-9_]|\.\d)"
+)
+_XML_COMBINED_SUBCLAUSE_RE = re.compile(r"\b\d+(?:\.\d+)+(?:\([A-Za-z0-9ivxIVX]+\))+")
+_IFC_SCHEMA_CLAUSE_RE = re.compile(r"\b(?:pset_\w+|qto_\w+|ifc[a-z]\w+)\b", re.I)
+_XLSX_LOCATOR_WORD_RE = re.compile(
+    r"\b(?:sheet\d*|tab\d*|table\d*|tbl\d*|note|sec|section|clause|row|col|column|cell|header|schedule|summary|part|appendix|annex|item|line|page)\b",
+    re.I,
+)
+_PART_MARK_CLAUSE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9./xX\-]{1,18}$")
+_NEG_SMALL_CONST_RE = re.compile(r"^\s*-\s*(?:0\.0{3,}\d+|\d+(?:\.\d+)?[eE]-0*(?:[4-9]|\d{2,}))\b")
+_HEADING_SCAN_RE = re.compile(
+    r"(?m)^[ \t]*(?:"
+    r"(?P<lkind>Note|Table)s?\.?[ \t]+(?P<lid>\d{1,3}[A-Z]?)\b[.: \t-]*(?P<ltitle>[^\n]{0,120})"
+    r"|(?:(?:Section|Sect|Sec|Clause|Article|Art)\.?\s+|§\s*)?(?P<sid>\d{1,2}(?:\.\d{1,3}){1,3}|\d{1,2})(?:[.):])?[ \t]+(?P<stitle>[A-Z][^\n]{2,120})"
+    r")"
+)
+_GOVERNING_MODAL_RE = re.compile(
+    r"\b(?:shall|must|required|minimum|maximum|not\s+exceed|at\s+least|no\s+more\s+than|limit|allowable|govern\w*|adopt\w*|supersed\w*|semi[- ]?rigid|rigid)\b",
+    re.I,
+)
+_CROSSREF_NUM_CLEAN_RE = re.compile(
+    r"\b(?:section|sect|sec|clause|table|tbl|figure|fig|note|page|pg|rev(?:ision)?|asce|sei|ibc|aci|aisc|aisi|nfpa|osha|cfr|ufc|astm|ul|ansi|tia|ieee)\.?\s*\d[\d.\-/]*",
+    re.I,
+)
+
+
+def _norm_clause_key(label: str | None, identifier: str) -> str:
+    base = re.sub(r"\(.*", "", _plain(identifier).strip()).lower()
+    if base.isdigit():
+        base = str(int(base))
+    return f"{label}:{base}" if label else base
+
+
+def _fmt_decimal(d: Decimal) -> str:
+    s = format(d, "f")
+    return s.rstrip("0").rstrip(".") if "." in s else s
+
+
+def _clause_body_quant_numbers(body: str, own_id: str) -> list[Decimal]:
+    """Extract candidate quantitative parameter/limit numbers from a single clause body, stripping citations/years."""
+    cleaned = _CROSSREF_NUM_CLEAN_RE.sub(" ", body)
+    # Strip hyphenated codes/dates like 2026-08-14, A-101, 7-16
+    cleaned = re.sub(r"\b[A-Za-z]+-\d+[A-Za-z0-9\-]*\b|\b\d+-\d+(?:-\d+)?\b", " ", cleaned)
+    own_nums = _numbers(own_id)
+    found: list[Decimal] = []
+    for dec in sorted(_numbers(cleaned)):
+        if dec in own_nums or dec <= 0:
+            continue
+        if dec == dec.to_integral_value() and (dec in {Decimal(1)} or Decimal(1900) <= dec <= Decimal(2100)):
+            continue
+        found.append(dec)
+    return found
+
+
+def _compute_coverage_gaps(
+    documents: list[dict[str, Any]],
+    cited_doc_paths: set[str],
+    cited_clauses_by_doc: dict[str, set[str]],
+    reg_nums_by_clause: dict[tuple[str, str], set[Decimal]],
+) -> dict[str, Any]:
+    """Audit governing documents for uncited files, uncited numbered clauses/notes, and uncovered multi-value numbers."""
+    uncited_docs = [
+        doc["path"] for doc in documents
+        if doc["use"] == "governing" and not doc["error"] and doc["path"] not in cited_doc_paths
+    ]
+    uncited_clauses: list[dict[str, Any]] = []
+    partial_clauses: list[dict[str, Any]] = []
+
+    for doc in documents:
+        if doc["use"] != "governing" or doc["error"]:
+            continue
+        path = doc["path"]
+        ext = PurePosixPath(path).suffix.lower()
+        # Skip raw tabular/model formats and huge (>180 KB) external codebooks
+        if ext in {".xlsx", ".xlsm", ".csv", ".ifc", ".json"}:
+            continue
+        txt = doc.get("text") or ""
+        if not 40 <= len(txt) <= 180_000:
+            continue
+
+        matches = [
+            m for m in _HEADING_SCAN_RE.finditer(txt)
+            if "...." not in txt[m.start():m.start() + 140].split("\n", 1)[0]
+        ]
+        if not matches:
+            continue
+        doc_cited = cited_clauses_by_doc.get(path, set())
+
+        for idx, m in enumerate(matches):
+            next_pos = matches[idx + 1].start() if idx + 1 < len(matches) else len(txt)
+            body = txt[m.start():min(next_pos, m.start() + 1800)].strip()
+            if m.group("lkind"):
+                kind_lower = m.group("lkind").lower()
+                raw_id = m.group("lid")
+                ckey = _norm_clause_key(kind_lower, raw_id)
+                alt_key = _norm_clause_key(None, raw_id)
+                disp_clause = f"{m.group('lkind').title()} {raw_id}"
+            else:
+                raw_id = m.group("sid")
+                in_dxf_notes = ext == ".dxf" and "." not in raw_id and bool(
+                    re.search(r"\bnotes?\b", txt[max(0, m.start() - 1200):m.start() + 40], re.I)
+                )
+                if in_dxf_notes:
+                    ckey = _norm_clause_key("note", raw_id)
+                    alt_key = _norm_clause_key(None, raw_id)
+                    disp_clause = f"Note {raw_id}"
+                else:
+                    ckey = _norm_clause_key(None, raw_id)
+                    alt_key = f"section:{ckey}"
+                    disp_clause = raw_id
+
+            q_nums = _clause_body_quant_numbers(body, raw_id)
+            is_cited = (ckey in doc_cited) or (alt_key in doc_cited)
+
+            if not is_cited:
+                if (q_nums or _GOVERNING_MODAL_RE.search(body)) and len(uncited_clauses) < 25:
+                    uncited_clauses.append({
+                        "document": path,
+                        "clause": disp_clause,
+                        "numbers_in_clause": [_fmt_decimal(d) for d in q_nums[:8]],
+                        "excerpt": " ".join(body.split())[:150],
+                    })
+            else:
+                reg_nums = set(reg_nums_by_clause.get((path, ckey), set())) | set(
+                    reg_nums_by_clause.get((path, alt_key), set())
+                )
+                if reg_nums and q_nums:
+                    missing_q = [d for d in q_nums if d not in reg_nums]
+                    if 1 <= len(missing_q) <= 4 and len(partial_clauses) < 20:
+                        partial_clauses.append({
+                            "document": path,
+                            "clause": disp_clause,
+                            "registered_numbers": [_fmt_decimal(d) for d in sorted(reg_nums)[:8]],
+                            "unregistered_numbers": [_fmt_decimal(d) for d in missing_q],
+                            "excerpt": " ".join(body.split())[:150],
+                        })
+
+    return {
+        "uncited_governing_documents": uncited_docs,
+        "uncited_clauses_in_governing_docs": uncited_clauses,
+        "unregistered_numbers_in_cited_clauses": partial_clauses,
+    }
 
 
 def _plain(value: str) -> str:
@@ -304,11 +446,26 @@ def _occurrences(contents: str, label: str | None, identifier: str) -> tuple[lis
         # Contents-page entries carry dot leaders; prefer the clause itself.
         body = [start for start in at_start if "...." not in contents[start:start + 160].split("\n", 1)[0]]
         return body or at_start, True
-    return [match.start() for match in re.finditer(pattern, contents, re.I)], False
+    inline = [match.start() for match in re.finditer(pattern, contents, re.I)]
+    if inline:
+        return inline, False
+    # Drawings commonly print "GENERAL NOTES:\n1. ...\n2. ..." without repeating "NOTE" on each item.
+    if label == "note" and re.search(r"\bnotes?\b", contents, re.I):
+        note_item = rf"(?m)^[ \t]*(?:\({base}\)|{base}[.):])[ \t]+\S"
+        note_hits = [match.start() for match in re.finditer(note_item, contents, re.I)]
+        if note_hits:
+            return note_hits, True
+    return [], False
 
 
 def _numbers(value: str) -> set[Decimal]:
-    return {Decimal(match.replace(",", "")) for match in NUMBER.findall(_plain(value))}
+    out: set[Decimal] = set()
+    for match in NUMBER.findall(_plain(value)):
+        try:
+            out.add(Decimal(match.replace(",", "")).normalize())
+        except Exception:  # pylint: disable=broad-exception-caught
+            continue
+    return out
 
 
 def _match_document(cell: str, documents: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -327,6 +484,7 @@ def _match_document(cell: str, documents: list[dict[str, Any]]) -> list[dict[str
 
 def _review_clause(clause: str, value: str, document: dict[str, Any]) -> dict[str, Any]:
     contents = document["text"]
+    doc_path_lower = str(document.get("path", "")).lower()
     references = _references(clause)
     missing, positions, in_text = [], [], []
     if references:
@@ -344,6 +502,28 @@ def _review_clause(clause: str, value: str, document: dict[str, Any]) -> dict[st
             return {"status": "clause_not_recognized"}
         positions, in_text = [start], [clause.strip()]
     result: dict[str, Any] = {}
+    if doc_path_lower.endswith(".ifc") and not _IFC_SCHEMA_CLAUSE_RE.search(clause):
+        result["ifc_instance_tag_as_clause"] = True
+    if doc_path_lower.endswith((".xlsx", ".xlsm")):
+        c_clean = clause.strip()
+        c_tok = _tokens(c_clean)
+        sheet_names = document.get("sheet_names") or []
+        matches_sheet = any(sn and (sn in c_tok or c_tok in sn) for sn in sheet_names)
+        if (
+            _PART_MARK_CLAUSE_RE.match(c_clean)
+            and any(ch.isalpha() for ch in c_clean)
+            and any(ch.isdigit() for ch in c_clean)
+            and not _XLSX_LOCATOR_WORD_RE.search(c_clean)
+            and not matches_sheet
+        ):
+            result["spreadsheet_mark_as_clause"] = True
+    if doc_path_lower.endswith(".xml"):
+        missing_xml = [
+            tok for tok in _XML_COMBINED_SUBCLAUSE_RE.findall(_plain(clause))
+            if tok.casefold() not in contents.casefold()
+        ]
+        if missing_xml:
+            result["xml_clause_not_verbatim_in_text"] = missing_xml
     if missing:
         result["missing_clauses"] = missing
         if document["gap"]:
@@ -354,6 +534,8 @@ def _review_clause(clause: str, value: str, document: dict[str, Any]) -> dict[st
     if references and LETTERED.search(_plain(clause)):
         result["subparagraph_not_checked"] = True
     result["excerpt"] = " ".join(contents[positions[0]:positions[0] + 240].split())
+    if value and _NEG_SMALL_CONST_RE.match(_plain(value)):
+        result["negative_sign_on_formula_constant"] = True
     wanted = _numbers(value)
     if wanted:
         nearby: set[Decimal] = set()
@@ -361,13 +543,25 @@ def _review_clause(clause: str, value: str, document: dict[str, Any]) -> dict[st
             nearby |= _numbers(contents[start:start + VALUE_WINDOW])
         absent = sorted(wanted - nearby)
         if absent:
-            result["numbers_not_near_clause"] = [str(item) for item in absent]
+            def _fmt_dec(d: Decimal) -> str:
+                s = format(d, "f")
+                return s.rstrip("0").rstrip(".") if "." in s else s
+
+            result["numbers_not_near_clause"] = [_fmt_dec(item) for item in absent]
     return {"status": "clause_found_unverified", **result}
 
 
 def needs_review(row: dict[str, Any]) -> bool:
     return row["status"] != "clause_found_unverified" or any(
-        key in row for key in ("numbers_not_near_clause", "only_mentioned_in_text", "subparagraph_not_checked"))
+        key in row for key in (
+            "numbers_not_near_clause",
+            "only_mentioned_in_text",
+            "subparagraph_not_checked",
+            "ifc_instance_tag_as_clause",
+            "spreadsheet_mark_as_clause",
+            "xml_clause_not_verbatim_in_text",
+            "negative_sign_on_formula_constant",
+        ))
 
 
 def review_register(data: object, sources: dict[str, bytes | None]) -> dict[str, Any]:
@@ -441,6 +635,12 @@ def review_register(data: object, sources: dict[str, bytes | None]) -> dict[str,
         else:
             document["sha256"] = hashlib.sha256(contents).hexdigest()
             try:
+                if PurePosixPath(path).suffix.lower() in {".xlsx", ".xlsm"}:
+                    wb_meta = load_workbook(io.BytesIO(contents), read_only=True, data_only=True)
+                    try:
+                        document["sheet_names"] = [_tokens(ws.title) for ws in wb_meta.worksheets if ws.title]
+                    finally:
+                        wb_meta.close()
                 found, document["gap"] = _document_text(path, contents)
                 document["text"] = _plain(found)
                 if not found.strip():
@@ -456,6 +656,9 @@ def review_register(data: object, sources: dict[str, bytes | None]) -> dict[str,
         return "" if value is None else str(value).strip()
 
     results = []
+    cited_doc_paths: set[str] = set()
+    cited_clauses_by_doc: dict[str, set[str]] = {}
+    reg_nums_by_clause: dict[tuple[str, str], set[Decimal]] = {}
     for number, row in enumerate(data_rows, header_row_idx + 2):
         if not any(value is not None and str(value).strip() for value in row):
             continue
@@ -476,17 +679,28 @@ def review_register(data: object, sources: dict[str, bytes | None]) -> dict[str,
             elif document["error"]:
                 result.update(status="document_unreadable", reason=document["error"])
             else:
-                result.update(_review_clause(clause, cell(row, "value_column"), document))
+                val_str = cell(row, "value_column")
+                cited_doc_paths.add(document["path"])
+                row_nums = _numbers(val_str)
+                for lbl, ident in _references(clause):
+                    ck = _norm_clause_key(lbl, ident)
+                    cited_clauses_by_doc.setdefault(document["path"], set()).add(ck)
+                    reg_nums_by_clause.setdefault((document["path"], ck), set()).update(row_nums)
+                    if lbl is None:
+                        cited_clauses_by_doc[document["path"]].add(f"section:{ck}")
+                result.update(_review_clause(clause, val_str, document))
         results.append(result)
     counts: dict[str, int] = {}
     for result in results:
         counts[result["status"]] = counts.get(result["status"], 0) + 1
+    coverage_gaps = _compute_coverage_gaps(documents, cited_doc_paths, cited_clauses_by_doc, reg_nums_by_clause)
     return {
         "status": "partial",
         "register": {"path": register_path, "file": name, "sha256": hashlib.sha256(payload).hexdigest()},
         "documents": [{key: item.get(key) for key in ("path", "use", "sha256", "gap", "error")} for item in documents],
         "row_count": len(results), "status_counts": counts,
         "needs_review": sum(needs_review(row) for row in results),
+        "coverage_gaps": coverage_gaps,
         "rows": results,
         "limitations": (
             "Finds clause identifiers in extracted text only. A found clause may not govern, may not state the "

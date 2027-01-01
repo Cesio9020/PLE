@@ -566,19 +566,28 @@ source file and clause or sheet, where the deliverable meets it, and status. Inc
 column, row set, exact name, unit, limit, load case, requested conclusion and requested action. Expand row sets fully, \
 for example every item at every level in every case, with names copied exactly from the source.
 - When a deliverable includes a requirements register, sweep every governing document so no hard requirement is missed: \
-file one atomic row per distinct quantitative rule, parameter, factor, formula basis and limit—as well as every \
+file one atomic row per distinct quantitative rule, parameter, factor, unit rate, formula basis and limit—as well as every \
 mandatory governing qualitative or procedural rule (permitted systems, precedence, mandatory sequencing, bracing, \
-planking or exclusivity)—used anywhere in your work so every touched constraint family is registered. Put at most one \
-quantitative limit per row (if one clause states multiple limits, file separate rows citing that clause). Always put \
-the complete section/table/article identifier in the clause column (e.g. '1926.451(c)(1)(ii)', 'Table 3-1', '10.2'—never \
-a bare parenthetical sub-item like '(c)(1)(ii)' split off from the document name). In any value/limit column write the \
-clause's verbatim numeric threshold (and unit when there is no separate unit column) or specific governing designation—\
-never generic filler like 'Yes'/'Applied', semicolon-bundled lists, parenthetical unit conversions (e.g. '6 ft (72 in)'), \
-standard edition numbers, or derived/calculated results. Record only requirements directly stated in a current, \
-governing project source; never invent rows, never guess external code clauses absent from the project packet, never \
-cite superseded or other-project text, and never leave a required register empty. Before finishing, call \
-review_source_claims with register and documents (listing superseded and non-applicable files as not_governing) to \
-verify every citation against the actual source text, fixing or removing any ungrounded row.
+planking, analysis idealization or exclusivity), parent section rule, and drawing general/sheet note—used anywhere in \
+your work so every touched constraint family is registered. Put at most one \
+quantitative limit per row (if one clause states multiple numbers, such as both a total budget cap and a unit price rate, \
+file a separate atomic row for each number citing that clause). Always put \
+the complete section/table/article identifier in the clause column (e.g. '1926.451(c)(1)(ii)', 'Table 3-1', '10.2', \
+'Note 2'—never a bare parenthetical sub-item like '(c)(1)(ii)' split off from the document name): for IFC models cite \
+the IFC property set or entity class in clause (e.g. 'Pset_RoofCommon', 'Pset_PrecastPanel', 'IfcOpeningElement', \
+putting element instance tags in items/applies_to); for Excel/CSV schedules cite the worksheet title or note/table \
+heading in clause (never a row's catalog/member mark like 'W24x62'); and when an external standard XML stores section \
+numbers in XML tags separate from '(a)' paragraphs, cite the adopting project criteria clause or only verbatim text \
+present in the file. In any value/limit column write the \
+clause's verbatim positive printed threshold/constant magnitude (e.g. '0.0000362' or '3.62e-5' from exp(-0.0000362*z), \
+never '-3.62e-5' unless the threshold itself is negative, and include the unit when there is no separate unit column) \
+or specific governing designation—never generic filler like 'Yes'/'Applied', semicolon-bundled lists, parenthetical \
+unit conversions (e.g. '6 ft (72 in)'), standard edition numbers, or derived/calculated results. Record only \
+requirements directly stated in a current, governing project source; never invent rows, never guess external code \
+clauses absent from the project packet, never cite superseded or other-project text, and never leave a required \
+register empty. Before finishing, call review_source_claims with register and documents (listing superseded and \
+non-applicable files as not_governing) to verify every citation against the actual source text, fixing or removing any \
+ungrounded row.
 - When a table must have a definite set of rows, also save {required} so that it can be checked automatically: a JSON \
 list of objects such as {{"file": "schedule.xlsx", "sheet": "Loads", "columns": ["Level", "Wall"], "combinations": \
 [["L1", "L2"], ["W-A", "W-B"]]}}, or with "rows": [["L1", "W-A"]] when not every combination applies. Copy the names \
@@ -663,16 +672,24 @@ rather than jogging away immediately at a single point. Validate IFC models agai
 whole-model and cross-set clash, touching (0 mm contact) and required clearance screening (check_ifc_geometry_candidates \
 with solid_intersections, check_touching and min_clearance_mm)—do not leave newly routed or placed elements in \
 unintended 0 mm face contact with walls, slabs, structure or other services where clearance is required—verify \
-per-service elevation and clear-height/headroom bands (z_min/z_max per system via check_ifc_connectivity's \
-elevation_by_class and forbidden_z_band_m), consumer and service-entry reach (target_classes, target_points_m and \
-max_reach_mm), required auxiliary elements (drops, supports, fittings, sleeves) and \
+per-service elevation, clear-height/headroom bands and vertical stacking access headroom between plan-overlapping runs \
+(z_min/z_max per system via check_ifc_connectivity's elevation_by_class, forbidden_z_band_m and min_vertical_stack_gap_mm), \
+consumer and service-entry reach (target_classes, target_points_m and max_reach_mm), required auxiliary elements (drops, supports, fittings, sleeves) and \
 companion logs/reconciliation schedules, audit routing continuity, disconnected islands, slopes and property sets with \
 check_ifc_connectivity, and visually inspect plan, elevation and isometric views with render_ifc_views to catch clashes, \
 missing geometry, floating parts, wrong units or uninterpolated placeholder names. When delivering a standalone IFC \
 generator script, execute it cleanly from scratch and inspect the generated IFC.
 - Keep every number, equipment ID and schedule dependency consistent wherever it appears: calculations, schedules, \
 drawings, models and reports (verifying that scheduled activities never start before their predecessors finish and \
-match companion plan durations/equipment bookings).
+match companion plan durations/equipment bookings). In key-value design-basis or summary tables (e.g. item | value | \
+source), make every value cell self-contained with the standard engineering classification term (such as \
+'Semi-rigid membrane (DIAPH-MT 1.0)', never putting only an internal solver/code label in value while burying \
+'semi-rigid' in the source column). On multi-wall wind or lateral models (especially re-entrant/courtyard walls), \
+verify that every wall's Cp and normal sign convention produces downwind force consistent with co-oriented walls \
+(checking generate_wind_nodal_loads sign_warnings). Whenever a drawing package adds, removes or retitles sheets, \
+re-issue the Drawing/Sheet Index sheet itself (REPLACE / IN_THIS_ISSUE=YES) and include it consistently across the \
+sheet index, bundle/issue plan, revision log and fee ledger (verifying whether amendment/revision-mark unit fees apply \
+to all issued sheets carrying the revision mark, replaced + added).
 - Before you finish, call check_deliverables and settle what it raises. In multi-sheet calculation or estimate \
 workbooks, keep formulas live end-to-end from rate/input sheets through takeoff/detail sheets to summary rollups \
 (rather than hardcoding intermediate numbers), verify whether *_pct / (%) columns expect percentage points (9.5) or \
@@ -793,11 +810,15 @@ under /tmp only when a tool requires it), and never invoke mutating actions.
 requested conclusions.
 - Open every deliverable. Look for missing or extra rows, names or identifiers that differ from the source, wrong \
 units, uninterpolated placeholder strings, uniform default grid bays/locations instead of per-item drawing coordinates, \
-group-by rollup or active-pair census mismatches across summary/location/BOM tables, missing or stale table grand totals \
-in companion basis/narrative documents, and results that disagree between files. For closed-catalogue takeoffs or \
-bills of materials, verify every required assembly component uses an actual supplied-catalogue SKU (never omitting a \
-required box/ring/mounting component or inventing uncatalogued SKUs outside explicit allowances) while documenting any \
-spec-vs-catalogue discrepancy.
+group-by rollup, single-key item-set or active-pair census mismatches across summary/location/BOM/plan/log tables, \
+drawing packages that add/remove sheets while leaving the Drawing/Sheet Index sheet itself marked UNCHANGED or omitted \
+from the issue plan/revision log, fee/cost ledgers whose implied counts (amount / unit_rate) omit newly added sheets or \
+items carrying revision marks, key-value summary/basis rows whose value column holds only a code nickname while \
+engineering classification keywords ('semi-rigid', 'nonlinear', etc.) sit only in the source column, missing or stale \
+table grand totals in companion basis/narrative documents, and results that disagree between files. For \
+closed-catalogue takeoffs or bills of materials, verify every required assembly component uses an actual \
+supplied-catalogue SKU (never omitting a required box/ring/mounting component or inventing uncatalogued SKUs outside \
+explicit allowances) while documenting any spec-vs-catalogue discrepancy.
 - Check whether any project file or connected MCP store/wiki/tracker exposes a hidden blocker, equipment substitution, \
 physical code violation, prerequisite, required amendment, or inapplicable test/curve that flips or expands the \
 findings—when read-only MCP tools are available, directly query the remote wiki, document store or tracker yourself to \
@@ -816,8 +837,10 @@ summary claims) that every hard requirement and constraint family passes with ma
 solve_engineering_optimization or code if a lower-cost feasible design was missed; confirm CPM/activity schedules \
 respect predecessor finish times and companion equipment bookings.
 - If a deliverable includes a requirements register, verify that it is non-empty, files an atomic row for every \
-quantitative parameter, factor, hard constraint family and mandatory procedural rule used in the work (with complete \
-section+subparagraph clause identifiers rather than bare '(a)(1)', and verbatim limits rather than generic 'Yes' filler, \
+quantitative parameter, factor, unit rate, parent section rule, drawing note, hard constraint family and mandatory \
+procedural rule used in the work (citing IFC Pset_*/Ifc* classes rather than instance tags, spreadsheet worksheet/note \
+names rather than part marks, adopting criteria clauses rather than unindexed XML tag attributes, and positive printed \
+formula constants like 3.62e-5 rather than -3.62e-5, with verbatim limits rather than generic 'Yes' filler, \
 semicolon-bundled lists, parenthetical unit conversions, or derived values), and contains no wrong, superseded or \
 ungrounded rows.
 - For XLSX deliverables (including inside ZIP packages), verify formula cells propagate end-to-end from rate/input \
@@ -827,8 +850,9 @@ than only layer '0'; for PDF deliverables (forms, memos or drawing sheets), insp
 extract_pdf_tables to confirm filled fields, annotations and tables are visible and unclipped.
 - For IFC models, verify EXPRESS validity, non-null geometry on physical elements/buildings, solid clash freedom, \
 zero unintended 0 mm touching or clearance violations between routed/placed elements and walls, slabs, structure or \
-other services, starter-IFC vs 2D-drawing coordinate reconciliation, per-service elevation/clear-height bands and consumer/service-entry \
-reach (check_ifc_connectivity forbidden_z_band_m, target_classes, target_points_m, max_reach_mm), required \
+other services, starter-IFC vs 2D-drawing coordinate reconciliation, per-service elevation/clear-height bands, vertical stacking \
+access headroom between plan-overlapping runs, and consumer/service-entry reach (check_ifc_connectivity \
+forbidden_z_band_m, min_vertical_stack_gap_mm, target_classes, target_points_m, max_reach_mm), required \
 drops/supports/fittings, and companion reconciliation logs.
 - Trace the inputs and results that matter most back to the governing, current document, and recompute key results \
 with code. Read values taken from drawings again yourself, from close view_image crops of the current sheet. \
@@ -2954,6 +2978,9 @@ class Agent:
       issues += tables.percent_scale_anomalies(documents)
       issues += tables.dxf_schedule_conflicts(documents)
       issues += tables.physics_status_contradictions(documents)
+      issues += tables.drawing_index_and_ledger_issues(documents)
+      issues += tables.entity_set_parity_issues(documents)
+      issues += tables.basis_summary_value_issues(documents)
       issues += tables.incomplete_grids(documents)
       issues += tables.items_left_out(documents, self.sources, self.source_marks)
       if self.source_numbers:

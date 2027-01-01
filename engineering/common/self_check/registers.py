@@ -55,7 +55,22 @@ _DOC_SEC_REF = re.compile(
 )
 _DOC_MULTI_ID = re.compile(r"(?<![\w.\-])(?P<id>(?:[A-Z]{1,4}[.\-])?\d+(?:[.\-]\d+)+[A-Z]?)(?!\w|[.\-]\d)", re.I)
 _DOC_HEADING_NUM = re.compile(r"(?m)^[ \t]*(?P<id>\d{1,3}[A-Z]?)[.):]?[ \t]+[^\W\d_]")
-_NUMBER_TOKEN = re.compile(r"(?<![A-Za-z0-9_.\-])(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)(?![A-Za-z0-9_.])")
+_NUMBER_TOKEN = re.compile(
+    r"(?<![A-Za-z0-9_.])(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)(?:[eE][+-]\d{1,2}|(?<=\.\d)[eE]\d{1,2})?(?![A-Za-z0-9_.])"
+)
+
+
+def _is_hyphenated_code_number(text: str, start: int) -> bool:
+    """Return True when a number is preceded by an identifier/date hyphen (e.g. P-101, 7-16), False for unary minus (e.g. (-0.0000362)."""
+    return start >= 2 and text[start - 1] == "-" and text[start - 2].isalnum()
+_XML_COMBINED_SUBCLAUSE_RE = re.compile(r"\b\d+(?:\.\d+)+(?:\([A-Za-z0-9ivxIVX]+\))+")
+_IFC_SCHEMA_CLAUSE_RE = re.compile(r"\b(?:pset_\w+|qto_\w+|ifc[a-z]\w+)\b", re.I)
+_XLSX_LOCATOR_WORD_RE = re.compile(
+    r"\b(?:sheet\d*|tab\d*|table\d*|tbl\d*|note|sec|section|clause|row|col|column|cell|header|schedule|summary|part|appendix|annex|item|line|page)\b",
+    re.I,
+)
+_PART_MARK_CLAUSE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9./xX\-]{1,18}$")
+_NEG_SMALL_CONST_RE = re.compile(r"^\s*-\s*(?:0\.0{3,}\d+|\d+(?:\.\d+)?[eE]-0*(?:[4-9]|\d{2,}))\b")
 _PAREN_CONVERSION = re.compile(r"\d[^()\n]{0,24}\(\s*[-+]?(?:\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)")
 _BARE_SUBCLAUSE_RE = re.compile(r"^\s*\([A-Za-z0-9ivxIVX]+\)(?:\s*\([A-Za-z0-9ivxIVX]+\))*\s*$")
 _BOOLEAN_VALUE_RE = re.compile(
@@ -90,6 +105,8 @@ class SourceDocIndex(NamedTuple):
     clause_ids: frozenset[str]
     superseded_by: str = ""  # another current project doc explicitly declaring this doc superseded/withdrawn
     numbers: frozenset[str] = frozenset()  # canonical significant numeric strings found in doc text
+    sheet_names: frozenset[str] = frozenset()  # normalized worksheet titles for .xlsx/.xlsm sources
+    xml_text: str = ""  # lowercased plain text for .xml sources to check contiguous section(sub) strings
 
 
 def _norm_id(identifier: str) -> str:
@@ -120,11 +137,14 @@ def _extract_clause_ids(text: str) -> frozenset[str]:
         ident = _norm_id(match.group("id"))
         if ident:
             found.add(ident)
+    has_notes_block = bool(re.search(r"\bnotes?\b", plain, re.I))
     for match in _DOC_HEADING_NUM.finditer(plain):
         ident = _norm_id(match.group("id"))
         if ident:
             found.add(f"section:{ident}")
             found.add(ident)
+            if has_notes_block:
+                found.add(f"note:{ident}")
     return frozenset(found)
 
 
@@ -150,7 +170,9 @@ def _extract_significant_numbers(text: str) -> frozenset[str]:
     """Extract normalized significant numeric values from source text (skipping years and tiny integers)."""
     found: set[str] = set()
     for match in _NUMBER_TOKEN.finditer(text):
-        raw = match.group(1).replace(",", "")
+        if _is_hyphenated_code_number(text, match.start()):
+            continue
+        raw = match.group(0).replace(",", "")
         try:
             val = float(raw)
         except ValueError:
@@ -248,6 +270,12 @@ def index_source_documents(documents: list[Document]) -> list[SourceDocIndex]:
         path_match = STATUS.search(path_words)
         status_flag = path_match.group(1).lower() if path_match else _head_self_status(doc, all_aliases)
         stripped_len = len(doc.text.strip())
+        suffix_lower = PurePosixPath(doc.name).suffix.lower()
+        sheets = (
+            frozenset(_tokens(t.place) for t in doc.tables if t.place and _tokens(t.place))
+            if suffix_lower in {".xlsx", ".xlsm"} else frozenset()
+        )
+        xml_plain = _plain(doc.text[:300_000]).casefold() if suffix_lower == ".xml" else ""
         indexed.append(SourceDocIndex(
             name=doc.name,
             aliases=aliases,
@@ -255,6 +283,8 @@ def index_source_documents(documents: list[Document]) -> list[SourceDocIndex]:
             text_chars=stripped_len,
             clause_ids=_extract_clause_ids(doc.text) if stripped_len >= 100 else frozenset(),
             numbers=_extract_significant_numbers(doc.text) if stripped_len >= 100 else frozenset(),
+            sheet_names=sheets,
+            xml_text=xml_plain,
         ))
     indirect = _detect_indirect_supersession(documents, indexed, all_aliases)
     if indirect:
@@ -448,6 +478,10 @@ def register_issues(
             unknown_docs: list[str] = []
             missing_clauses: list[str] = []
             bare_clauses: list[str] = []
+            bad_ifc_clauses: list[str] = []
+            bad_xlsx_clauses: list[str] = []
+            bad_xml_clauses: list[str] = []
+            signed_constant_values: list[str] = []
             unmatched_values: list[str] = []
             bundled_values: list[str] = []
             boolean_values: list[str] = []
@@ -465,11 +499,31 @@ def register_issues(
                 val_text = str(row[val_col]).strip() if val_col is not None and val_col < len(row) and row[val_col] is not None else ""
                 if clause_text and _BARE_SUBCLAUSE_RE.match(clause_text):
                     bare_clauses.append(f"{row_tag} ({clause_text})")
+                if (
+                    clause_text
+                    and src_text
+                    and not PLACEHOLDER.search(clause_text)
+                    and (
+                        re.search(r"\.ifc\b", src_text, re.I)
+                        or (
+                            re.search(r"\bfederated[_ ]model\b", src_text, re.I)
+                            and not _XLSX_LOCATOR_WORD_RE.search(clause_text)
+                            and not re.fullmatch(r"\d+(?:\.\d+)+", clause_text.strip())
+                        )
+                    )
+                ):
+                    if not _IFC_SCHEMA_CLAUSE_RE.search(clause_text):
+                        bad_ifc_clauses.append(f"{row_tag} ({clause_text})")
                 if val_text:
                     populated_value_rows += 1
                     if _BOOLEAN_VALUE_RE.match(val_text):
                         boolean_values.append(f"{row_tag} ({val_text})")
-                    val_nums = [m.group(1) for m in _NUMBER_TOKEN.finditer(val_text)]
+                    if _NEG_SMALL_CONST_RE.match(_plain(val_text)):
+                        signed_constant_values.append(f"{row_tag} ({val_text[:32]})")
+                    val_nums = [
+                        m.group(0) for m in _NUMBER_TOKEN.finditer(val_text)
+                        if not _is_hyphenated_code_number(val_text, m.start())
+                    ]
                     if (
                         (";" in val_text and len(val_nums) >= 2)
                         or len(val_nums) >= 3
@@ -503,8 +557,37 @@ def register_issues(
                             else:
                                 for d in current:
                                     cited_governing.add(d.name)
+                                if len(current) == 1:
+                                    doc_ext = PurePosixPath(current[0].name).suffix.lower()
+                                    if clause_text and doc_ext == ".ifc" and not _IFC_SCHEMA_CLAUSE_RE.search(clause_text):
+                                        entry = f"{row_tag} ({clause_text})"
+                                        if entry not in bad_ifc_clauses:
+                                            bad_ifc_clauses.append(entry)
+                                    elif clause_text and doc_ext in {".xlsx", ".xlsm"}:
+                                        c_clean = clause_text.strip()
+                                        c_tok = _tokens(c_clean)
+                                        matches_sheet = any(
+                                            sn and (sn in c_tok or c_tok in sn) for sn in current[0].sheet_names
+                                        )
+                                        if (
+                                            _PART_MARK_CLAUSE_RE.match(c_clean)
+                                            and any(ch.isalpha() for ch in c_clean)
+                                            and any(ch.isdigit() for ch in c_clean)
+                                            and not _XLSX_LOCATOR_WORD_RE.search(c_clean)
+                                            and not matches_sheet
+                                        ):
+                                            bad_xlsx_clauses.append(
+                                                f"{row_tag} ({c_clean} in {PurePosixPath(current[0].name).name})"
+                                            )
+                                    elif clause_text and doc_ext == ".xml" and current[0].xml_text:
+                                        for comb in _XML_COMBINED_SUBCLAUSE_RE.findall(_plain(clause_text)):
+                                            if comb.casefold() not in current[0].xml_text:
+                                                bad_xml_clauses.append(
+                                                    f"{row_tag} ({comb} not contiguous in {PurePosixPath(current[0].name).name})"
+                                                )
                                 if len(current) == 1 and current[0].text_chars >= 100:
-                                    if clause_text and current[0].clause_ids:
+                                    doc_ext = PurePosixPath(current[0].name).suffix.lower()
+                                    if clause_text and current[0].clause_ids and doc_ext not in {".xlsx", ".xlsm"}:
                                         refs = _references(clause_text)
                                         absent = [
                                             (f"{lbl} {ident}" if lbl else ident)
@@ -519,7 +602,9 @@ def register_issues(
                                     if val_text and current[0].numbers:
                                         missing_nums: list[str] = []
                                         for m in _NUMBER_TOKEN.finditer(val_text):
-                                            raw_num = m.group(1).replace(",", "")
+                                            if _is_hyphenated_code_number(val_text, m.start()):
+                                                continue
+                                            raw_num = m.group(0).replace(",", "")
                                             try:
                                                 num = float(raw_num)
                                             except ValueError:
@@ -527,7 +612,7 @@ def register_issues(
                                             if num <= 0 or (num == int(num) and (num < 10 or 1900 <= num <= 2100)):
                                                 continue
                                             if not _number_grounded(num, current[0].numbers):
-                                                missing_nums.append(m.group(1))
+                                                missing_nums.append(m.group(0))
                                         if missing_nums:
                                             unmatched_values.append(
                                                 f"{row_tag} ({', '.join(missing_nums[:2])} not in {PurePosixPath(current[0].name).name})"
@@ -560,6 +645,31 @@ def register_issues(
                     f"{where}: bare parenthetical sub-paragraph in clause column on {_summarize(bare_clauses)} — "
                     "include the full section or article number (e.g. '1926.451(a)(1)' or '3.2(a)', not bare '(a)(1)') "
                     "so section-level clause matching succeeds"
+                )
+            if bad_ifc_clauses:
+                issues.append(
+                    f"{where}: IFC citation(s) put element instance tag(s) in the clause column on {_summarize(bad_ifc_clauses)} — "
+                    "cite the IFC property set or entity class in 'clause' (e.g. 'Pset_RoofCommon', 'Pset_PrecastPanel', "
+                    "'IfcOpeningElement') and put element tags in 'items'/'applies_to'"
+                )
+            if bad_xlsx_clauses:
+                issues.append(
+                    f"{where}: spreadsheet citation(s) put catalog/part mark(s) in the clause column on {_summarize(bad_xlsx_clauses)} — "
+                    "cite the worksheet name or note/table heading (e.g. 'Sheet Notes, Note 2' or worksheet title) in 'clause' "
+                    "and put part marks in 'items'/'value'"
+                )
+            if bad_xml_clauses:
+                issues.append(
+                    f"{where}: XML citation(s) use combined parenthetical section string(s) not present verbatim in stripped XML text "
+                    f"({_summarize(bad_xml_clauses)}) — eCFR/XML files store the section number in <HEAD> and '(a)' in separate <P> tags, "
+                    "so cite the adopting project criteria clause (or only the verbatim section heading printed in the XML)"
+                )
+            if signed_constant_values:
+                col_label = table.header[val_col] if val_col is not None else "value"
+                issues.append(
+                    f"{where}: leading minus sign on small constant/exponent in '{col_label}' column on "
+                    f"{_summarize(signed_constant_values)} — when a formula prints exp(-c * x) or 1 - c * x, record the "
+                    "positive printed constant magnitude (e.g. '0.0000362' or '3.62e-05') unless the limit itself is negative"
                 )
             if unmatched_values:
                 col_label = table.header[val_col] if val_col is not None else "value"

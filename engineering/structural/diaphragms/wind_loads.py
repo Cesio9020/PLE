@@ -292,11 +292,58 @@ def calculate_wind_nodal_loads(data: object, coefficient_bytes: bytes) -> dict[s
                                         for point, values in sorted(nodal.items())]})
     if not reports:
         raise InputError("cases must not be empty")
-    return {"status": "partial", "evidence": evidence, "velocity_evidence": velocity_evidence,
+
+    # Aerodynamic co-oriented wall drag-sign consistency check:
+    # Under external windward pressure (+Cp) and leeward suction (-Cp), all exterior walls sharing a normal
+    # axis contribute force in the same downwind direction. If one wall's signed force strongly opposes the
+    # combined force of the other co-oriented walls across cases, its inward_sign likely contradicts the CSV/model normal.
+    wall_opposing_cases: dict[str, list[str]] = {}
+    wall_supporting_cases: dict[str, int] = {wid: 0 for wid in walls}
+    for rep in reports:
+        by_wall_force: dict[str, float] = {wid: 0.0 for wid in walls}
+        by_wall_abs_cp: dict[str, list[float]] = {wid: [] for wid in walls}
+        for p_item in rep["patches"]:
+            wid = p_item["wall_id"]
+            by_wall_force[wid] += (p_item["roof_force_lb"] / 1000.0) * walls[wid]["sign"]
+            by_wall_abs_cp[wid].append(abs(p_item["coefficient"]))
+        for wall_axis in ("x", "y"):
+            axis_wids = [wid for wid, winfo in walls.items() if winfo["axis"] == wall_axis]
+            if len(axis_wids) < 2:
+                continue
+            total_axis_force = sum(by_wall_force[wid] for wid in axis_wids)
+            for wid in axis_wids:
+                fw = by_wall_force[wid]
+                others = total_axis_force - fw
+                mean_abs_cp = (sum(by_wall_abs_cp[wid]) / len(by_wall_abs_cp[wid])) if by_wall_abs_cp[wid] else 0.0
+                if mean_abs_cp < 0.20 or abs(fw) < 0.25 or abs(others) < 1.0:
+                    continue
+                if fw * others < 0 and abs(fw) >= 0.05 * abs(others):
+                    force_dir = "Y" if wall_axis == "x" else "X"
+                    wall_opposing_cases.setdefault(wid, []).append(
+                        f"{rep['name']} (az={rep['azimuth_deg']} deg: {wid} F_{force_dir}={fw:+.2f} kips vs other walls={others:+.2f} kips)"
+                    )
+                elif fw * others > 0:
+                    wall_supporting_cases[wid] += 1
+
+    sign_warnings: list[str] = []
+    for wid, bad_cases in sorted(wall_opposing_cases.items()):
+        if len(bad_cases) >= max(1, wall_supporting_cases.get(wid, 0)):
+            sign_warnings.append(
+                f"Wall {wid!r} (inward_sign={walls[wid]['sign']:+d}) produces roof wind force opposing the net "
+                f"downwind force of the other {walls[wid]['axis']}-aligned walls in {len(bad_cases)} case(s): "
+                f"{'; '.join(bad_cases[:4])}. Verify that inward_sign for {wid!r} matches the Cp sign/normal "
+                "convention in the wind study CSV and structural criteria (especially on re-entrant or courtyard walls)."
+            )
+
+    out: dict[str, Any] = {
+            "status": "partial", "evidence": evidence, "velocity_evidence": velocity_evidence,
             "coefficient_source": {"path": path, "sha256": hashlib.sha256(coefficient_bytes).hexdigest()},
-            "roof_velocity_pressure_psf": roof_pressure, "load_cases": reports,
+            "roof_velocity_pressure_psf": roof_pressure,
+            **({"sign_warnings": sign_warnings} if sign_warnings else {}),
+            "load_cases": reports,
             "limitations": "Applies supplied wind coefficients, pressure parameters, wall bands, panel geometry, "
                            "normals and factors; their authenticity, applicability and completeness are not verified. "
                            "Torsion is generated only when explicitly supplied. No internal pressure, "
                            "out-of-plane design, capacity checks or "
                            "overall code compliance. Only supplied panels are included; not an approval."}
+    return out

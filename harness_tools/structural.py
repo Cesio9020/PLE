@@ -405,7 +405,10 @@ async def dispatch(self: Any, name: str, args: dict[str, Any], clip: Callable[..
       report = await asyncio.to_thread(calculate_wind_nodal_loads, data, coefficients)
       contents = json.dumps(report, indent=2, allow_nan=False) + "\n"
       size = await self.session.write_file(args["output_path"], contents)
-      return clip(f"Wrote {size} bytes to {args['output_path']}\nChecker status: {report['status']}\n{contents}")
+      warn_banner = ""
+      if report.get("sign_warnings"):
+        warn_banner = "SIGN CONVENTION WARNING:\n" + "\n".join(f"- {w}" for w in report["sign_warnings"]) + "\n"
+      return clip(f"Wrote {size} bytes to {args['output_path']}\nChecker status: {report['status']}\n{warn_banner}{contents}")
     if name == "solve_semirigid_diaphragm":
       from engineering.structural.diaphragms.semirigid_diaphragm import solve_semirigid_diaphragm
 
